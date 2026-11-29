@@ -64,6 +64,13 @@ uint32_t pl_shared_font_handle(void);                   // 新的 KERN_TMEM copy
 void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
 void irs_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
 
+// 《健身环大冒险》适配：系统通知/闹钟服务（ipc_system.c）。
+// notif:a / notif:s 共用；ListAlarmSettings 固定返回数量 0，其余命令安全成功。
+void notif_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
+// 次要系统服务（bcat / acc / friend / prepo / caps / time / set / apm / nifm 等）的
+// 统一安全存根：未识别命令打印 [HLE_WARN] 后返回 ResultSuccess 和全零输出。
+void system_stub_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
+
 // One server object. Every kernel handle to it (the first one, CloneCurrentObject copies) holds a reference; the
 // last CloseHandle calls close(state).
 struct IpcSession {

@@ -2,8 +2,10 @@
 // contributors). Message framing per libnx sf/hipc.h, cmif.h, tipc.h (ISC), read for the layout only.
 // In-process Horizon IPC: SVCs 0x15, 0x1F, 0x21, 0x22, the sm: service manager
 // and the service table. The SDK client code runs unchanged: requests are read from the calling thread's message
-// buffer (TLR, or the user buffer of 0x22) and answered in place. Unknown ports, services and commands stop with their
-// name and id instead of returning a fake success. Also --probe-ipc.
+// buffer (TLR, or the user buffer of 0x22) and answered in place.
+// 《健身环大冒险》适配：未注册的系统服务不再直接终止，而是得到 ipc_system.c 的通用安全存根
+// （命令返回 ResultSuccess + 全零输出）；未识别的命令打印 [HLE_WARN] 后放行。只有 sm: 自身的
+// 未实现控制命令仍会明确报错。Also --probe-ipc.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +24,8 @@
 enum { T_CLOSE = 2, T_REQUEST = 4, T_CONTROL = 5, T_REQUEST_CTX = 6, T_CONTROL_CTX = 7, T_TIPC_CLOSE = 15,
        T_TIPC_BASE = 16 };
 
-// Services sm: hands out. Anything else is a named fatal.
+// Services sm: hands out. 《健身环大冒险》适配：表中没有的名字由 sm_handler 创建通用
+// system_stub_handler 会话，不再 named fatal；这里登记的是有专用后端或需要提前放行的服务。
 static const struct { const char *name; IpcHandler handler; } services[] = {
     {"audren:u", audren_manager_handler},
     // 《健身环大冒险》适配：nn::hid::InitializeDebugPad 通过 sm: 打开 "hid"；
@@ -38,6 +41,36 @@ static const struct { const char *name; IpcHandler handler; } services[] = {
     {"irs:sys", irs_server_handler},
     {"hid:sys", hid_server_handler},
     {"hid:dbg", hid_server_handler},
+
+    // 《健身环大冒险》适配：系统闹钟/通知。游戏启动后第一件事是
+    // nn::notification::ListAlarmSettings()，SDK 会打开 "notif:a"；notif:s 是系统别名。
+    // 后端在 ipc_system.c：列表固定 0 条，注册得到 id 0，删除/更新/初始化直接成功。
+    {"notif:a", notif_server_handler},
+    {"notif:s", notif_server_handler},
+
+    // 《健身环大冒险》适配：主菜单、运动模式、结算/排行榜常会探测的次要系统服务。
+    // 这些后端统一使用 system_stub_handler：返回 ResultSuccess + 全零输出，
+    // 未识别命令只打印 [HLE_WARN]，不会再因一个可选服务缺失而 rt_fatal 终止游戏。
+    // 账号/网络/时间/截图/报告/性能模式等均按“离线、无数据”处理，与单机健身流程一致。
+    {"bcat:u", system_stub_handler},
+    {"bcat:s", system_stub_handler},
+    {"acc:u0", system_stub_handler},
+    {"acc:u1", system_stub_handler},
+    {"friend:u", system_stub_handler},
+    {"friend:s", system_stub_handler},
+    {"prepo:u", system_stub_handler},
+    {"prepo:s", system_stub_handler},
+    {"caps:u", system_stub_handler},
+    {"caps:su", system_stub_handler},
+    {"caps:sc", system_stub_handler},
+    {"time:u", system_stub_handler},
+    {"time:s", system_stub_handler},
+    {"set", system_stub_handler},
+    {"set:sys", system_stub_handler},
+    {"apm", system_stub_handler},
+    {"apm:p", system_stub_handler},
+    {"nifm:u", system_stub_handler},
+    {"nifm:s", system_stub_handler},
 };
 
 static volatile int32_t g_live;
@@ -277,6 +310,9 @@ static void dispatch(IpcSession *s, uint32_t *m) {
     respond(m, tipc, &rs);
 }
 
+// 通用服务会话在关闭时释放 strdup 出来的服务名。
+static void free_name(void *p) { free(p); }
+
 // ---- sm: service manager (CMIF, and TIPC as the SDK's sm client speaks it since 12.0.0)
 static void sm_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
     switch (rq->cmd) {
@@ -294,11 +330,20 @@ static void sm_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
                 rt_log("[HLE_IPC] sm::GetServiceHandle(\"%s\") -> handle=%#x", services[i].name, handle);
                 return;
             }
-        // 未实现的服务不能静默返回空句柄：明确报出名字后停止，避免游戏拿着 0 句柄继续跑并在 +0x20 崩溃。
-        rt_log("[HLE_WARN] sm: service \"%s\" has no host backend", name);
-        fflush(stdout);
-        ipc_backtrace();
-        rt_fatal("sm: service \"%s\" is not implemented", name);
+        // 《健身环大冒险》适配：未注册的服务也绝不直接 rt_fatal。
+        // 游戏主菜单/运动模式会按需探测大量可选系统服务（账号、网络、截图、时间、性能模式等），
+        // 只要有一个没登记就终止会让流程永远无法推进。这里创建一个通用安全存根会话：
+        //   - 任何命令都返回 ResultSuccess；
+        //   - 输出缓冲区全零（dispatch 已清零），可选查询得到“空列表/无数据”；
+        //   - 未识别命令由 system_stub_handler 打印 [HLE_WARN]，但不会中断。
+        // 名称原本是 sm_handler 的栈缓冲，而会话生命周期更长，所以必须 strdup 一份。
+        char *copy = strdup(name);
+        if (!copy) rt_fatal("sm: service name allocation");
+        uint32_t handle = ipc_session_new(copy, system_stub_handler, copy, free_name);
+        rs->move[rs->nmove++] = handle;
+        rt_log("[HLE_WARN] sm: service \"%s\" is not registered; using generic safe stub "
+               "(commands return 0), handle=%#x", name, handle);
+        return;
     }
     default: ipc_unimplemented(s, rq);
     }
