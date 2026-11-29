@@ -965,8 +965,154 @@ static uint32_t delete_recursive(const char *path) {
     return remove_tree(p) ? FS_R_INVALID_ARGUMENT : 0;
 }
 
+// ---- RomFS 目录遍历
+// 《健身环大冒险》适配：content:/ 挂载在 RomFS 上时，nn::fs::OpenDirectory / ReadDirectory 也必须工作。
+// romfs.c 已经把 romfs-index.bin 按路径排序加载成内存索引（Index 只保存文件路径与大小），因此目录项
+// 由路径前缀推导：
+//   Rumble/a.bin          -> 文件 a.bin
+//   Rumble/Sub/b.bin      -> 子目录 Sub（同一子目录只加入一次）
+// overlay/mod 新增的文件通过 romfs_added() 合并；overlay 只是替换同名文件内容，不新增名字。
+#define ROMFS_DIR_PATH_MAX 4096
+
+// 把 "content:/Rumble/" 规范化为 RomFS 相对目录 "Rumble"；根目录返回空串 ""。
+// 调用前已由 romfs_owns() 确认挂载前缀；这里只处理冒号后的路径、重复根斜杠和末尾斜杠。
+static const char *romfs_dir_relative(const char *path, char *buf, size_t cap) {
+    const char *colon = strchr(path, ':');
+    if (!colon || colon[1] != '/') return NULL;
+    const char *p = colon + 2;
+    while (*p == '/') p++;
+    size_t n = strlen(p);
+    while (n && p[n - 1] == '/') n--;
+    if (n >= cap) return NULL;
+    memcpy(buf, p, n);
+    buf[n] = 0;
+    if (!n) return buf;   // RomFS 根目录
+    return romfs_path_valid_relative(buf) ? buf : NULL;
+}
+
+// 如果 overlay/mod 替换了同名文件，目录项的大小应报告替换后的实际大小。
+// overlay 数量通常很少；只对当前目录的直接文件调用。
+static uint64_t romfs_list_size(const char *path, uint64_t size) {
+    size_t n = romfs_overlay_count();
+    for (size_t k = 0; k < n; k++) {
+        const char *file = NULL;
+        uint64_t sz = 0;
+        int is_added = 0;
+        const char *name = romfs_overlay(k, &file, &sz, &is_added);
+        if (name && !is_added && !strcmp(name, path)) return sz;
+    }
+    return size;
+}
+
+// 同一子目录在索引里会出现多次（每个后代文件一次）；按名字线性去重。
+static void romfs_add_dir(Listing *l, const char *name) {
+    for (int i = 0; i < l->n; i++)
+        if (l->e[i].kind == PLAT_FS_DIR && !strcmp(l->e[i].name, name)) return;
+    listing_add(name, PLAT_FS_DIR, 0, l);
+}
+
+// 构造 rel 目录的直接子项列表。返回 1 表示该目录存在（至少有一个文件/子目录落在前缀下）。
+// mode 与 nn::fs::OpenDirectoryMode 一致：1 = 仅目录，2 = 仅文件，3 = 两者。
+static int romfs_list_dir(const char *rel, int mode, Listing *l) {
+    char prefix[ROMFS_DIR_PATH_MAX] = {0};
+    size_t plen = strlen(rel);
+    if (plen && plen + 2 > sizeof prefix) return 0;
+    if (plen) {
+        memcpy(prefix, rel, plen);
+        prefix[plen++] = '/';
+        prefix[plen] = 0;
+    }
+
+    int found = 0;
+    // 原始 RomFS 索引（romfs.c 保证按路径排序，前缀相同的项连续出现）。
+    for (uint64_t i = 0, n = romfs_file_count(); i < n; i++) {
+        uint64_t size = 0;
+        const char *full = romfs_entry(i, NULL, &size);
+        if (!full || (plen && strncmp(full, prefix, plen))) continue;
+        const char *rest = full + plen;
+        if (!*rest) continue;
+        found = 1;
+
+        const char *slash = strchr(rest, '/');
+        if (!slash) {
+            // 直接子文件
+            size_t k = strlen(rest);
+            if (k <= 768 && (mode & 2))
+                listing_add(rest, PLAT_FS_FILE, romfs_list_size(full, size), l);
+        } else {
+            // 更深的路径：只取下一段作为直接子目录名
+            size_t k = (size_t)(slash - rest);
+            if (!k || k > 768) continue;
+            char name[769];
+            memcpy(name, rest, k);
+            name[k] = 0;
+            if (mode & 1) romfs_add_dir(l, name);
+        }
+    }
+
+    // overlay/mod 新增的文件：romfs_added() 返回 RomFS 路径和实际大小。
+    for (size_t i = 0, n = romfs_added_count(); i < n; i++) {
+        uint64_t size = 0;
+        const char *full = romfs_added(i, NULL, &size);
+        if (!full || (plen && strncmp(full, prefix, plen))) continue;
+        const char *rest = full + plen;
+        if (!*rest) continue;
+        found = 1;
+
+        const char *slash = strchr(rest, '/');
+        if (!slash) {
+            size_t k = strlen(rest);
+            if (k <= 768 && (mode & 2)) listing_add(rest, PLAT_FS_FILE, size, l);
+        } else {
+            size_t k = (size_t)(slash - rest);
+            if (!k || k > 768) continue;
+            char name[769];
+            memcpy(name, rest, k);
+            name[k] = 0;
+            if (mode & 1) romfs_add_dir(l, name);
+        }
+    }
+    return found;
+}
+
+// 日志里的 "N entries" 按实际模式统计（目录/文件过滤后）。
+static int listing_visible(const Listing *l, int mode) {
+    int n = 0;
+    for (int i = 0; i < l->n; i++) {
+        int is_dir = l->e[i].kind == PLAT_FS_DIR;
+        if (mode & (is_dir ? 1 : 2)) n++;
+    }
+    return n;
+}
+
+static uint32_t open_romfs_directory(uint64_t *out, const char *path, int mode) {
+    if (!out || mode < 1 || mode > 3) return FS_R_INVALID_ARGUMENT;
+    char rel[ROMFS_DIR_PATH_MAX];
+    if (!romfs_dir_relative(path, rel, sizeof rel)) return FS_R_PATH_NOT_FOUND;
+
+    Listing l = {0};
+    if (!romfs_list_dir(rel, mode, &l)) {
+        listing_free(l.e, l.n);
+        return FS_R_PATH_NOT_FOUND;
+    }
+    int visible = listing_visible(&l, mode);
+
+    plat_mutex_lock(&lock);
+    for (int i = 0; i < NDIRS; i++)
+        if (!dirs[i].used) {
+            dirs[i] = (Dir){l.e, l.n, 0, mode, 1};
+            *out = DIR_BASE + (uint64_t)i;
+            plat_mutex_unlock(&lock);
+            rt_log("[HLE_INFO] fs: OpenDirectory(RomFS) \"%s\" -> %d entries", path, visible);
+            return 0;
+        }
+    plat_mutex_unlock(&lock);
+    listing_free(l.e, l.n);
+    rt_fatal("fs: host directory handle table full (%d)", NDIRS);
+}
+
 static uint32_t open_directory(uint64_t *out, const char *path, int mode) {
-    if (romfs_owns(path)) rt_fatal("fs: OpenDirectory on the RomFS (%s) is not implemented", path);
+    if (romfs_owns(path)) return open_romfs_directory(out, path, mode);
     char p[PATH_CAP];
     uint32_t r = host_path(path, p, sizeof p);
     if (r) return r;
