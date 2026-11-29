@@ -31,6 +31,15 @@
 #define HID_PERM_RW 3u
 #define HID_STYLE_FULL_KEY 1u      // NpadStyleSet::Fullkey
 
+// nn::hid::detail::SharedMemoryFormat 中 NPad 段的偏移/尺寸（yuzu shared_memory_format.h）：
+//   npad            0x9A00，每个 NpadSharedMemoryEntry 0x5000，共 10 个
+//   NpadInternalState 内 fullkey_lifo 偏移 0x28，handheld_lifo 0x378
+// 每个 Lifo 头 0x20（timestamp/total/buffer_tail/buffer_count），随后 17 个 0x30 条目。
+#define HID_NPAD_BASE 0x9A00u
+#define HID_NPAD_ENTRY 0x5000u
+#define HID_NPAD_FULLKEY_LIFO 0x28u
+#define HID_NPAD_HANDHELD_LIFO 0x378u
+
 typedef struct {
     uint8_t *shared;               // guest 可见的 0x40000 字节共享内存
     uint32_t style_set;            // 游戏最近一次 SetSupportedNpadStyleSet 的值
@@ -42,8 +51,50 @@ static PlatMutex g_lock = PLAT_MUTEX_INIT;
 static void hid_applet_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
 static void hid_dummy_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
 
-// 分配（只分配一次）并返回 HID 共享内存。mem_kernel_alloc 返回 guest 可见、已清零的页面，
-// 因此客户端 svcMapSharedMemory 后可以直接读到合法全零状态。
+// 向共享内存写小端整数。直接 memcpy，避免对未对齐的 guest 地址做 *(uint32_t*) 访问。
+static void hid_poke32(uint8_t *p, uint32_t off, uint32_t v) { memcpy(p + off, &v, sizeof v); }
+static void hid_poke64(uint8_t *p, uint32_t off, uint64_t v) { memcpy(p + off, &v, sizeof v); }
+
+// 一个 Npad Lifo：头部 timestamp/total/buffer_tail/buffer_count 全部写成合法值，
+// 并放入 1 个“已连接、无按键、摇杆居中”的当前样本。
+// SDK 读取状态时会检查 buffer_count/tail 与 sampling number，全 0 会被当成没有控制器，
+// 进而在 nn::hid 内部断言（sdk+0x357318 就是这一类检查）。
+static void hid_init_lifo(uint8_t *lifo) {
+    hid_poke64(lifo, 0x00, kern_now_ns() ? (uint64_t)kern_now_ns() : 1);   // timestamp
+    hid_poke64(lifo, 0x08, 17);                                          // total_buffer_count
+    hid_poke64(lifo, 0x10, 0);                                           // buffer_tail
+    hid_poke64(lifo, 0x18, 1);                                           // buffer_count
+
+    uint8_t *entry = lifo + 0x20;                                        // AtomicStorage
+    hid_poke64(entry, 0x00, 1);                                          // sampling_number
+    uint8_t *state = entry + 0x08;                                       // NPadGenericState
+    hid_poke64(state, 0x00, 1);                                          // state.sampling_number
+    hid_poke32(state, 0x20, 1);                                          // connection_status.is_connected
+}
+
+// 初始化一个 NpadSharedMemoryEntry：style_tag 决定 SDK 认为该 Npad 支持哪种模式。
+// FullKey=1、Handheld=2；assignment_mode=Dual(0)；颜色属性 0=Ok（不是 NoController）。
+static void hid_init_npad_entry(uint8_t *e, uint32_t style, uint32_t lifo_off) {
+    hid_poke32(e, 0x00, style);   // Core::HID::NpadStyleTag
+    hid_poke32(e, 0x04, 0);       // NpadJoyAssignmentMode::Dual
+    hid_poke32(e, 0x08, 0);       // NpadFullKeyColorState.attribute = Ok
+    hid_poke32(e, 0x14, 0);       // NpadJoyColorState.attribute = Ok
+    hid_init_lifo(e + lifo_off);
+}
+
+// 把 0x40000 字节 HID 共享内存初始化成“Player1/Player2 双手柄 + Handheld 已连接”的合法状态。
+// 其他段（DebugPad/TouchScreen/Mouse/Keyboard 等）保持全 0，对应功能未激活。
+static void hid_init_shared(uint8_t *p) {
+    hid_init_npad_entry(p + HID_NPAD_BASE + 0 * HID_NPAD_ENTRY, HID_STYLE_FULL_KEY, HID_NPAD_FULLKEY_LIFO);
+    hid_init_npad_entry(p + HID_NPAD_BASE + 1 * HID_NPAD_ENTRY, HID_STYLE_FULL_KEY, HID_NPAD_FULLKEY_LIFO);
+    // Other(0x10) -> index 8，Handheld(0x20) -> index 9；部分 SDK 会先查询这两个 id。
+    hid_init_npad_entry(p + HID_NPAD_BASE + 8 * HID_NPAD_ENTRY, HID_STYLE_FULL_KEY, HID_NPAD_FULLKEY_LIFO);
+    hid_init_npad_entry(p + HID_NPAD_BASE + 9 * HID_NPAD_ENTRY, 2, HID_NPAD_HANDHELD_LIFO);
+    rt_log("[HLE_INFO] hid: initialized Npad shared memory (Player1/2/Other FullKey, Handheld connected)");
+}
+
+// 分配（只分配一次）并返回 HID 共享内存。mem_kernel_alloc 返回 guest 可见、已清零的页面；
+// hid_init_shared 随后写入合法的 Npad 连接状态，客户端 svcMapSharedMemory 后即可读取。
 static uint8_t *hid_shared(void) {
     plat_mutex_lock(&g_lock);
     if (!g_hid.shared) {
@@ -53,8 +104,9 @@ static uint8_t *hid_shared(void) {
             rt_fatal("hid: cannot allocate %#x bytes of shared memory", HID_SHARED_SIZE);
         }
         memset(p, 0, HID_SHARED_SIZE);
+        hid_init_shared(p);
         g_hid.shared = p;
-        rt_log("[HLE_INFO] hid: shared memory 0x%x bytes at %#llx (zeroed, guest-visible)",
+        rt_log("[HLE_INFO] hid: shared memory 0x%x bytes at %#llx (Npad state initialized, guest-visible)",
                HID_SHARED_SIZE, (unsigned long long)(uintptr_t)p);
     }
     uint8_t *p = g_hid.shared;

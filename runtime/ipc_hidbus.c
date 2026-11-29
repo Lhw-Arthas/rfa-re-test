@@ -1,0 +1,507 @@
+// 《健身环大冒险》适配：hidbus（Joy-Con 扩展总线 / 健身环）后端。
+//
+// Ring Fit 通过 "hidbus" 服务访问右侧 Joy-Con 上的 Ring-Con：
+//   cmd 1  GetBusHandle(npad_id, bus_type)                  -> bool valid + BusHandle
+//   cmd 2  IsExternalDeviceConnected(BusHandle)             -> bool
+//   cmd 3  Initialize(BusHandle, aruid)                     -> 建立扩展设备
+//   cmd 4  Finalize(BusHandle, aruid)
+//   cmd 5  EnableExternalDevice(enable, BusHandle, inval, aruid)
+//   cmd 6  GetExternalDeviceId(BusHandle)                   -> u32 0x20 (Ring-Con)
+//   cmd 7  SendCommandAsync(BusHandle, InBuffer)            -> 异步命令，回复由 cmd 8 取
+//   cmd 8  GetSendCommandAsynceResult(BusHandle, OutBuffer) -> u64 长度 + 回复字节
+//   cmd 9  SetEventForSendCommandAsycResult(BusHandle)      -> copy event
+//   cmd 10 GetSharedMemoryHandle()                          -> 0x1000 共享内存 copy handle
+//   cmd 11 EnableJoyPollingReceiveMode(...)                 -> 把 Ring-Con 压力值写进 transfer memory
+//   cmd 12 DisableJoyPollingReceiveMode(BusHandle)
+//   cmd 14 SetStatusManagerType(u32)
+//
+// 本实现不依赖真实蓝牙：BusHandle 由服务按 (player_number, bus_type) 分配；Initialize 后
+// 立即报告“已连接”；SendCommandAsync/GetSendCommandAsynceResult 按 pineapple-src/ring_controller.cpp
+// 的命令表返回固件版本、设备 ID、标定值、计数等静态回复；JoyPolling 的 transfer memory
+// 填入合法 JoyEnableSixAxisDataAccessor + RingConData(idle=2280)，游戏不会因为空数据卡死。
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "host.h"
+#include "ipc.h"
+#include "platform/platform.h"
+
+#define HIDBUS_SHARED_SIZE 0x1000u
+#define HIDBUS_MAX_DEVICES 0x13u
+#define HIDBUS_ENTRY_SIZE 0x80u
+#define HIDBUS_DEVICE_ID_RINGCON 0x20u
+
+// pineapples-src ring_controller.cpp 的命令码（小端 u32）。
+enum {
+    RINGCON_GET_FIRMWARE = 0x00020000u,
+    RINGCON_READ_ID = 0x00020100u,
+    RINGCON_JOY_POLLING = 0x00020101u,
+    RINGCON_C20105 = 0x00020105u,
+    RINGCON_READ_UNK_CAL = 0x00020504u,
+    RINGCON_READ_FACTORY_CAL = 0x00020a04u,
+    RINGCON_READ_USER_CAL = 0x00021a04u,
+    RINGCON_READ_REP_COUNT = 0x00023104u,
+    RINGCON_READ_TOTAL_PUSH = 0x00023204u,
+    RINGCON_RESET_REP_COUNT = 0x04013104u,
+    RINGCON_SAVE_CAL_DATA = 0x10011a04u,
+};
+
+typedef struct {
+    uint64_t handle;         // 最近一次 GetBusHandle 返回的 BusHandle
+    uint8_t initialized;     // Initialize 成功后为 1
+    uint8_t enabled;         // EnableExternalDevice
+    uint8_t polling;         // EnableJoyPollingReceiveMode
+    uint8_t reserved;
+    uint32_t polling_mode;   // JoyPollingMode
+    uint64_t tmem_addr;      // transfer memory 的 guest 可见地址
+    uint64_t tmem_size;
+    uint32_t command;        // 最近一次 Ring-Con 命令
+    uint8_t reply[64];
+    uint32_t reply_size;
+    uint32_t event_w;        // SetEventForSendCommandAsycResult 的服务端可写事件句柄
+} HidbusSlot;
+
+static HidbusSlot g_slots[HIDBUS_MAX_DEVICES];
+static uint8_t *g_shared;                  // 0x1000 字节 hidbus StatusManager
+static PlatMutex g_lock = PLAT_MUTEX_INIT;
+
+static void poke32(uint8_t *p, uint32_t off, uint32_t v) { memcpy(p + off, &v, 4); }
+static void poke64(uint8_t *p, uint32_t off, uint64_t v) { memcpy(p + off, &v, 8); }
+
+// BusHandle 位域（与 yuzu hidbus.h 一致）：abstracted_pad_id:0..31, internal_index:32..39,
+// player_number:40..47, bus_type_id:48..55, is_valid:56。
+static uint64_t make_bus_handle(unsigned slot, uint8_t npad_id, uint8_t bus_type) {
+    return (uint64_t)(slot & 0xff) |
+           ((uint64_t)(slot & 0xff) << 32) |
+           ((uint64_t)npad_id << 40) |
+           ((uint64_t)bus_type << 48) |
+           ((uint64_t)1 << 56);
+}
+
+static unsigned handle_slot(uint64_t h) { return (unsigned)((h >> 32) & 0xff); }
+static uint8_t handle_npad(uint64_t h) { return (uint8_t)((h >> 40) & 0xff); }
+static uint8_t handle_bus(uint64_t h) { return (uint8_t)((h >> 48) & 0xff); }
+static int handle_valid(uint64_t h) { return ((h >> 56) & 1) != 0 && handle_slot(h) < HIDBUS_MAX_DEVICES; }
+
+// 初始化 hidbus 共享内存。每个 entry 0x80：
+//   +0 is_connected, +4 is_connected_result, +8 is_enabled, +9 is_in_focus,
+//   +A is_polling_mode, +C polling_mode。游戏按 BusHandle.internal_index 读取对应 entry。
+static uint8_t *hidbus_shared(void) {
+    plat_mutex_lock(&g_lock);
+    if (!g_shared) {
+        g_shared = mem_kernel_alloc(HIDBUS_SHARED_SIZE, 0x1000);
+        memset(g_shared, 0, HIDBUS_SHARED_SIZE);
+        for (unsigned i = 0; i < HIDBUS_MAX_DEVICES; i++) {
+            uint8_t *e = g_shared + i * HIDBUS_ENTRY_SIZE;
+            e[0] = 1;                    // is_connected
+            poke32(e, 4, 0);             // ResultSuccess
+            e[8] = 1;                    // is_enabled
+            e[9] = 1;                    // is_in_focus
+            e[10] = 0;                   // is_polling_mode
+            poke32(e, 0x0c, 0);          // polling_mode
+        }
+        rt_log("[HLE_INFO] hidbus: shared memory 0x%x bytes at %#llx (all entries connected)",
+               HIDBUS_SHARED_SIZE, (unsigned long long)(uintptr_t)g_shared);
+    }
+    uint8_t *p = g_shared;
+    plat_mutex_unlock(&g_lock);
+    return p;
+}
+
+static void update_entry(const HidbusSlot *slot, unsigned index) {
+    if (!g_shared || index >= HIDBUS_MAX_DEVICES) return;
+    uint8_t *e = g_shared + index * HIDBUS_ENTRY_SIZE;
+    e[0] = slot && slot->initialized ? 1 : 0;
+    poke32(e, 4, 0);
+    e[8] = slot && slot->enabled ? 1 : 0;
+    e[9] = 1;
+    e[10] = slot && slot->polling ? 1 : 0;
+    poke32(e, 0x0c, slot ? slot->polling_mode : 0);
+}
+
+static HidbusSlot *slot_for_handle(uint64_t h) {
+    if (!handle_valid(h)) return NULL;
+    unsigned i = handle_slot(h);
+    if (g_slots[i].handle != h) return NULL;
+    return &g_slots[i];
+}
+
+static HidbusSlot *find_or_make_slot(uint8_t npad_id, uint8_t bus_type, uint64_t *out_handle) {
+    for (unsigned i = 0; i < HIDBUS_MAX_DEVICES; i++) {
+        if (g_slots[i].handle && handle_npad(g_slots[i].handle) == npad_id &&
+            handle_bus(g_slots[i].handle) == bus_type) {
+            *out_handle = g_slots[i].handle;
+            return &g_slots[i];
+        }
+    }
+    for (unsigned i = 0; i < HIDBUS_MAX_DEVICES; i++) {
+        if (g_slots[i].handle) continue;
+        if (g_slots[i].event_w) kern_handle_close(g_slots[i].event_w);
+        memset(&g_slots[i], 0, sizeof g_slots[i]);
+        g_slots[i].handle = make_bus_handle(i, npad_id, bus_type);
+        *out_handle = g_slots[i].handle;
+        return &g_slots[i];
+    }
+    *out_handle = 0;
+    return NULL;
+}
+
+// --- 输出缓冲区/输入缓冲区 ---------------------------------------------------------------
+static const IpcBuffer *write_buffer(const IpcRequest *rq, unsigned index) {
+    if (index < rq->nb && rq->b[index].size) return &rq->b[index];
+    if (index < rq->nc) return &rq->c[index];
+    return NULL;
+}
+
+static int read_buffer(const IpcRequest *rq, unsigned index, IpcBuffer *out) {
+    if (index < rq->na && rq->a[index].size) *out = rq->a[index];
+    else if (index < rq->nx && rq->x[index].size) *out = rq->x[index];
+    else if (index < rq->nw && rq->w[index].size) *out = rq->w[index];
+    else return 0;
+    return 1;
+}
+
+static void write_bytes(const IpcBuffer *b, const void *data, uint64_t n, const char *what) {
+    if (!b || !n) return;
+    uint64_t bytes = n;
+    if (bytes > b->size) bytes = b->size;
+    if (!bytes || !plat_mem_readable(b->addr, bytes)) {
+        rt_log("[HLE_WARN] hidbus: %s output buffer %#llx+%#llx is not writable", what,
+               (unsigned long long)(b ? b->addr : 0), (unsigned long long)bytes);
+        return;
+    }
+    memcpy((void *)(uintptr_t)b->addr, data, (size_t)bytes);
+}
+
+static void return_shmem(IpcResponse *rs) {
+    uint8_t *p = hidbus_shared();
+    IpcTransferMemory *t = calloc(1, sizeof *t);
+    if (!t) rt_fatal("hidbus: shared memory handle allocation");
+    t->addr = (uint64_t)(uintptr_t)p;
+    t->size = HIDBUS_SHARED_SIZE;
+    t->perm = 3;
+    uint32_t h = kern_handle_new(KERN_TMEM, t);
+    rs->copy[rs->ncopy++] = h;
+    rt_log("[HLE_INFO] hidbus: GetSharedMemoryHandle -> copy handle=%#x (%#llx+%#x)", h,
+           (unsigned long long)(uintptr_t)p, HIDBUS_SHARED_SIZE);
+}
+
+// SetEventForSendCommandAsycResult：创建一个服务端可写事件并保存，客户端拿到 read copy。
+// 先 signal 一次，避免“命令已经发出、事件还没创建”的竞态；之后每次 cmd 7 完成回复都会再 signal。
+static void set_command_event(HidbusSlot *slot, IpcResponse *rs, const char *what) {
+    if (!slot) return;
+    if (slot->event_w) kern_handle_close(slot->event_w);
+    uint32_t hw = kern_event_new();
+    slot->event_w = hw;
+    kern_event_signal(hw);
+    uint32_t hr = kern_event_readable(hw);
+    rs->copy[rs->ncopy++] = hr;
+    rt_log("[HLE_INFO] hidbus: %s -> event handle=%#x (signaled once, further replies signal it)", what, hr);
+}
+
+// --- Ring-Con 回复 ------------------------------------------------------------------------
+static void reply_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void reply_u16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
+
+// 按 pineapple-src ring_controller.cpp 的静态回复构造。返回值写入 slot->reply。
+static void make_ringcon_reply(HidbusSlot *slot) {
+    uint8_t *r = slot->reply;
+    memset(r, 0, sizeof slot->reply);
+    slot->reply_size = 8;
+    switch (slot->command) {
+    case RINGCON_GET_FIRMWARE:   // FirmwareVersionReply: status, sub, main, pad
+        reply_u32(r, 0);          // DataValid::Valid
+        r[4] = 0x00;              // sub
+        r[5] = 0x2c;              // main
+        slot->reply_size = 8;
+        break;
+    case RINGCON_READ_ID: {      // ReadIdReply: status + 6 * u16
+        static const uint16_t ids[6] = {8, 41, 22294, 19777, 13621, 8245};
+        reply_u32(r, 0);
+        for (unsigned i = 0; i < 6; i++) reply_u16(r + 4 + 2 * i, ids[i]);
+        slot->reply_size = 16;
+        break;
+    }
+    case RINGCON_C20105:         // Cmd020105Reply: status, data=1
+        reply_u32(r, 0);
+        r[4] = 1;
+        slot->reply_size = 8;
+        break;
+    case RINGCON_READ_UNK_CAL:   // ReadUnkCalReply: status, u16 data=0
+        reply_u32(r, 0);
+        slot->reply_size = 8;
+        break;
+    case RINGCON_READ_FACTORY_CAL: {   // ReadFactoryCalReply: status + 4 * s32
+        reply_u32(r, 0);
+        int32_t cal[4] = {4900, -340, 2160, 2400};   // idle 2280, range 2500, deadzone 120
+        memcpy(r + 4, cal, sizeof cal);
+        slot->reply_size = 20;
+        break;
+    }
+    case RINGCON_READ_USER_CAL: {      // ReadUserCalReply: status + 3 * {s16 value, u16 crc} + pad
+        reply_u32(r, 0);
+        reply_u16(r + 4, 2500);
+        reply_u16(r + 6, 228);
+        reply_u16(r + 8, (uint16_t)-2500);
+        reply_u16(r + 10, 239);
+        reply_u16(r + 12, 2280);
+        reply_u16(r + 14, 225);
+        slot->reply_size = 20;
+        break;
+    }
+    case RINGCON_READ_REP_COUNT:
+    case RINGCON_READ_TOTAL_PUSH:
+    case RINGCON_RESET_REP_COUNT:      // GetThreeByteReply: status, 3 bytes, crc
+        reply_u32(r, 0);
+        slot->reply_size = 8;
+        break;
+    case RINGCON_SAVE_CAL_DATA:        // StatusReply
+        reply_u32(r, 0);
+        slot->reply_size = 4;
+        break;
+    case RINGCON_JOY_POLLING:          // 0x00020101：握手/进入轮询，返回合法成功状态
+        reply_u32(r, 0);
+        slot->reply_size = 8;
+        break;
+    default:
+        // BadCRC：与 yuzu 一样给出可解析的失败回复，而不是让游戏一直等事件。
+        reply_u32(r, 1);
+        slot->reply_size = 8;
+        break;
+    }
+}
+
+// JoyEnableSixAxisDataAccessor（0x190）：header 0x30 + 11 个 0x20 条目。
+// 当前条目 data 放 RingConData{status=0, force=2280(idle), pad2}，out_size=8。
+static void fill_polling_data(uint64_t addr, uint64_t size) {
+    if (!addr || size < 0x190) return;
+    if (!plat_mem_readable(addr, 0x190)) return;
+    uint8_t *p = (uint8_t *)(uintptr_t)addr;
+    memset(p, 0, 0x190);
+    poke32(p, 0x00, 0);            // DataAccessorHeader.result = Success
+    poke64(p, 0x20, 0);            // latest_entry
+    poke64(p, 0x28, 1);            // total_entries
+    uint8_t *e = p + 0x30;         // 第一个 JoyEnableSixAxisPollingEntry
+    poke64(e, 0x00, 1);            // entry.sampling_number
+    // RingConData：status=0(Valid)，force=2280(0x08E8，小端 E8 08)，尾部 2 字节 padding。
+    memcpy(e + 0x08, (const uint8_t[]){0x00, 0x00, 0x00, 0x00, 0xe8, 0x08, 0x00, 0x00}, 8);
+    e[0x10] = 8;                   // out_size = sizeof(RingConData)
+    poke64(e, 0x18, 1);            // polling_data.sampling_number
+}
+
+// --- 命令处理 -----------------------------------------------------------------------------
+void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+    (void)s;
+    switch (rq->cmd) {
+    case 1: {   // GetBusHandle(NpadIdType, BusType)
+        uint32_t npad = 0;
+        uint64_t bus = 0;
+        if (rq->data_size >= 4) memcpy(&npad, rq->data, 4);
+        if (rq->data_size >= 16) memcpy(&bus, rq->data + 8, 8);
+        plat_mutex_lock(&g_lock);
+        uint64_t h = 0;
+        HidbusSlot *slot = find_or_make_slot((uint8_t)npad, (uint8_t)bus, &h);
+        plat_mutex_unlock(&g_lock);
+        uint8_t out[16] = {0};
+        out[0] = slot ? 1 : 0;
+        memcpy(out + 8, &h, 8);
+        ipc_out(rs, out, sizeof out);
+        rt_log("[HLE_INFO] hidbus: GetBusHandle(npad=%u, bus=%llu) -> valid=%u handle=%#llx", npad,
+               (unsigned long long)bus, out[0], (unsigned long long)h);
+        return;
+    }
+    case 2: {   // IsExternalDeviceConnected(BusHandle) -> bool
+        uint64_t h = 0;
+        if (rq->data_size >= 8) memcpy(&h, rq->data, 8);
+        HidbusSlot *slot = slot_for_handle(h);
+        uint8_t connected = slot && slot->initialized ? 1 : 0;
+        ipc_out(rs, &connected, sizeof connected);
+        rt_log("[HLE_INFO] hidbus: IsExternalDeviceConnected(handle=%#llx) -> %u", (unsigned long long)h,
+               connected);
+        return;
+    }
+    case 3: {   // Initialize(BusHandle, aruid)
+        uint64_t h = 0;
+        if (rq->data_size >= 8) memcpy(&h, rq->data, 8);
+        HidbusSlot *slot = slot_for_handle(h);
+        if (!slot) {
+            rt_log("[HLE_WARN] hidbus: Initialize(unknown handle %#llx); returning ResultSuccess",
+                   (unsigned long long)h);
+            return;
+        }
+        plat_mutex_lock(&g_lock);
+        slot->initialized = 1;
+        slot->enabled = 1;
+        slot->polling = 0;
+        update_entry(slot, handle_slot(h));
+        plat_mutex_unlock(&g_lock);
+        rt_log("[HLE_INFO] hidbus: Initialize(handle=%#llx, npad=%u, bus=%u) -> connected", (unsigned long long)h,
+               handle_npad(h), handle_bus(h));
+        return;
+    }
+    case 4: {   // Finalize(BusHandle, aruid)
+        uint64_t h = 0;
+        if (rq->data_size >= 8) memcpy(&h, rq->data, 8);
+        HidbusSlot *slot = slot_for_handle(h);
+        if (slot) {
+            plat_mutex_lock(&g_lock);
+            slot->initialized = 0;
+            slot->enabled = 0;
+            slot->polling = 0;
+            if (slot->event_w) {
+                kern_handle_close(slot->event_w);
+                slot->event_w = 0;
+            }
+            update_entry(slot, handle_slot(h));
+            plat_mutex_unlock(&g_lock);
+        }
+        rt_log("[HLE_INFO] hidbus: Finalize(handle=%#llx)", (unsigned long long)h);
+        return;
+    }
+    case 5: {   // EnableExternalDevice(enable, BusHandle, inval, aruid)
+        uint8_t enable = 0;
+        uint64_t h = 0;
+        if (rq->data_size >= 1) enable = rq->data[0] != 0;
+        if (rq->data_size >= 16) memcpy(&h, rq->data + 8, 8);
+        HidbusSlot *slot = slot_for_handle(h);
+        if (slot) {
+            plat_mutex_lock(&g_lock);
+            slot->enabled = enable;
+            update_entry(slot, handle_slot(h));
+            plat_mutex_unlock(&g_lock);
+        }
+        rt_log("[HLE_INFO] hidbus: EnableExternalDevice(enable=%u, handle=%#llx)", enable,
+               (unsigned long long)h);
+        return;
+    }
+    case 6: {   // GetExternalDeviceId(BusHandle) -> u32 0x20
+        uint64_t h = 0;
+        if (rq->data_size >= 8) memcpy(&h, rq->data, 8);
+        uint32_t id = HIDBUS_DEVICE_ID_RINGCON;
+        ipc_out(rs, &id, sizeof id);
+        rt_log("[HLE_INFO] hidbus: GetExternalDeviceId(handle=%#llx) -> 0x%x", (unsigned long long)h, id);
+        return;
+    }
+    case 7: {   // SendCommandAsync(BusHandle, InBuffer)
+        uint64_t h = 0;
+        if (rq->data_size >= 8) memcpy(&h, rq->data, 8);
+        HidbusSlot *slot = slot_for_handle(h);
+        IpcBuffer in = {0};
+        if (!read_buffer(rq, 0, &in)) {
+            rt_log("[HLE_WARN] hidbus: SendCommandAsync(handle=%#llx) without an input buffer",
+                   (unsigned long long)h);
+            return;
+        }
+        uint32_t command = 0;
+        uint64_t n = in.size < sizeof command ? in.size : sizeof command;
+        if (n && plat_mem_readable(in.addr, n)) memcpy(&command, (const void *)(uintptr_t)in.addr, (size_t)n);
+        uint32_t reply_size = 0;
+        uint8_t reply[64] = {0};
+        if (slot) {
+            plat_mutex_lock(&g_lock);
+            slot->command = command;
+            make_ringcon_reply(slot);
+            reply_size = slot->reply_size;
+            if (reply_size > sizeof reply) reply_size = sizeof reply;
+            memcpy(reply, slot->reply, reply_size);
+            // 命令回复就绪：唤醒等待 SetEventForSendCommandAsycResult 的客户端。
+            if (slot->event_w) kern_event_signal(slot->event_w);
+            plat_mutex_unlock(&g_lock);
+        }
+        // 部分 SDK 版本把 cmd 7 直接实现为同步 SendAndReceive：如果客户端带了输出缓冲区，
+        // 就把回复写进去（响应数据是 u64 长度）；没有输出缓冲区时按异步命令处理，等 cmd 8 取。
+        const IpcBuffer *out = write_buffer(rq, 0);
+        if (out) {
+            uint64_t n = reply_size;
+            ipc_out(rs, &n, sizeof n);
+            write_bytes(out, reply, reply_size, "SendAndReceive reply");
+            rt_log("[HLE_INFO] hidbus: SendAndReceive(handle=%#llx) cmd=0x%08x -> %u bytes (sync)",
+                   (unsigned long long)h, command, reply_size);
+        } else {
+            rt_log("[HLE_INFO] hidbus: SendCommandAsync(handle=%#llx) cmd=0x%08x -> %u-byte reply",
+                   (unsigned long long)h, command, reply_size);
+        }
+        return;
+    }
+    case 8: {   // GetSendCommandAsynceResult(BusHandle, OutBuffer) -> u64 size + bytes
+        uint64_t h = 0;
+        if (rq->data_size >= 8) memcpy(&h, rq->data, 8);
+        HidbusSlot *slot = slot_for_handle(h);
+        uint32_t n = 0;
+        uint8_t reply[64] = {0};
+        if (slot) {
+            plat_mutex_lock(&g_lock);
+            n = slot->reply_size;
+            if (n > sizeof reply) n = sizeof reply;
+            memcpy(reply, slot->reply, n);
+            plat_mutex_unlock(&g_lock);
+        }
+        uint64_t out_size = n;
+        ipc_out(rs, &out_size, sizeof out_size);
+        write_bytes(write_buffer(rq, 0), reply, n, "command reply");
+        rt_log("[HLE_INFO] hidbus: GetSendCommandAsynceResult(handle=%#llx) -> %u bytes", (unsigned long long)h, n);
+        return;
+    }
+    case 9: {   // SetEventForSendCommandAsycResult(BusHandle)
+        uint64_t h = 0;
+        if (rq->data_size >= 8) memcpy(&h, rq->data, 8);
+        HidbusSlot *slot = slot_for_handle(h);
+        set_command_event(slot, rs, "SetEventForSendCommandAsycResult");
+        if (!slot) rt_log("[HLE_WARN] hidbus: SetEventForSendCommandAsycResult(unknown handle %#llx)",
+                          (unsigned long long)h);
+        return;
+    }
+    case 10:   // GetSharedMemoryHandle
+        return_shmem(rs);
+        return;
+    case 11: {   // EnableJoyPollingReceiveMode(t_mem_size, polling_mode, BusHandle, t_mem)
+        uint32_t tmem_size = 0, mode = 0;
+        uint64_t h = 0;
+        if (rq->data_size >= 4) memcpy(&tmem_size, rq->data, 4);
+        if (rq->data_size >= 8) memcpy(&mode, rq->data + 4, 4);
+        if (rq->data_size >= 16) memcpy(&h, rq->data + 8, 8);
+        HidbusSlot *slot = slot_for_handle(h);
+        uint32_t handle = rq->ncopy ? rq->copy[0] : (rq->nmove ? rq->move[0] : 0);
+        IpcTransferMemory *tm = handle ? kern_handle_get(handle, KERN_TMEM) : NULL;
+        if (slot) {
+            plat_mutex_lock(&g_lock);
+            slot->polling = 1;
+            slot->polling_mode = mode;
+            slot->tmem_addr = tm ? tm->addr : 0;
+            slot->tmem_size = tm ? tm->size : tmem_size;
+            update_entry(slot, handle_slot(h));
+            if (slot->tmem_addr) fill_polling_data(slot->tmem_addr, slot->tmem_size);
+            plat_mutex_unlock(&g_lock);
+        }
+        rt_log("[HLE_INFO] hidbus: EnableJoyPollingReceiveMode(size=%u, mode=%u, handle=%#llx, tmem=%#llx+%#llx)",
+               tmem_size, mode, (unsigned long long)h, (unsigned long long)(tm ? tm->addr : 0),
+               (unsigned long long)(tm ? tm->size : 0));
+        return;
+    }
+    case 12: {   // DisableJoyPollingReceiveMode(BusHandle)
+        uint64_t h = 0;
+        if (rq->data_size >= 8) memcpy(&h, rq->data, 8);
+        HidbusSlot *slot = slot_for_handle(h);
+        if (slot) {
+            plat_mutex_lock(&g_lock);
+            slot->polling = 0;
+            update_entry(slot, handle_slot(h));
+            plat_mutex_unlock(&g_lock);
+        }
+        rt_log("[HLE_INFO] hidbus: DisableJoyPollingReceiveMode(handle=%#llx)", (unsigned long long)h);
+        return;
+    }
+    case 14: {   // SetStatusManagerType(u32)
+        uint32_t type = 0;
+        if (rq->data_size >= 4) memcpy(&type, rq->data, 4);
+        rt_log("[HLE_INFO] hidbus: SetStatusManagerType(%u) -> 0", type);
+        return;
+    }
+    default:
+        rt_log("[HLE_WARN] hidbus: unimplemented cmd=%u (type %u, data %u bytes); returning ResultSuccess", rq->cmd,
+               rq->type, rq->data_size);
+        return;
+    }
+}

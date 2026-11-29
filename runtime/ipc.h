@@ -53,6 +53,10 @@ const uint8_t *pl_shared_font_memory(uint64_t *size);   // guest 可见的整个
 int pl_shared_font_region(unsigned type, uint32_t *offset, uint32_t *size);   // 0..5 -> 明文 TTF 区域
 uint32_t pl_shared_font_handle(void);                   // 新的 KERN_TMEM copy handle，调用方负责响应/关闭
 
+// 《健身环大冒险》适配：健身环扩展总线与红外/心率服务。
+void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
+void irs_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
+
 // One server object. Every kernel handle to it (the first one, CloneCurrentObject copies) holds a reference; the
 // last CloseHandle calls close(state).
 struct IpcSession {

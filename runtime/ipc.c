@@ -31,6 +31,13 @@ static const struct { const char *name; IpcHandler handler; } services[] = {
     // 共享字体：游戏经 "pl:u" 的 RequestLoad/GetSharedFontInOrderOfPriority 取系统字体；
     // 后端在 ipc_pl.c，共享内存 0x1100000 字节，与 hid 的 0x40000 是各自独立的 KERN_TMEM 对象。
     {"pl:u", pl_server_handler},
+    // 《健身环大冒险》适配：Ring-Con 走 hidbus；心率/红外走 irs。
+    // irs:sys / hid:sys 是同一批接口的系统别名，部分 SDK 版本会打开它们；用同一后端兜底。
+    {"hidbus", hidbus_server_handler},
+    {"irs", irs_server_handler},
+    {"irs:sys", irs_server_handler},
+    {"hid:sys", hid_server_handler},
+    {"hid:dbg", hid_server_handler},
 };
 
 static volatile int32_t g_live;
