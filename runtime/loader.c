@@ -409,9 +409,10 @@ static Res resolve(Mod *m, uint32_t si, int jump) {
         r = (Res){hostfn_register(name, f), RES_OVERRIDE};
         mark_used(0, name);
     } else if ((f = ov_gfx_alias(name))) {
-        // 《健身环大冒险》适配：Ring Fit 的 SDK 可能使用不同 mangled 名的 nn::vi 接口
+        // 《健身环大冒险》适配：Ring Fit 的 SDK 可能使用不同 mangled 名的顶层 nn::vi 自由函数
         // （例如 GetNativeWindow 旧版参数是 NativeWindowHandle* 而不是 void**）。
-        // 精确表未命中时按子串绑定到同一组安全实现，避免落到依赖 vi:u 服务的真实 SDK 代码。
+        // ov_gfx_alias 只接受 `_ZN2nn2vi<长度><名字>E...`；嵌套命名空间和类方法返回 NULL，
+        // 走下面的 guest 分支，由 sdk 自己的实现初始化内部对象。
         r = (Res){hostfn_register(name, f), RES_OVERRIDE};
         rt_log("[HLE_INFO] loader: %s bound by vi/nv alias", name);
     } else if (guest) {

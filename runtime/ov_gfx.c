@@ -167,13 +167,6 @@ static void ov_vi_noop(Cpu *c) {
     ret_x(c, 0);
 }
 
-// 未知 vi 接口：打印实际 mangled 名并返回 0。这样即使某个旧版变体没有专门的实现，
-// 也不会进入真实 SDK 的空服务对象导致 [NULL+0x20] 崩溃；日志会直接给出还需要补的名字。
-static void ov_vi_generic(Cpu *c) {
-    rt_log("[HLE_WARN] nn::vi generic stub: %s -> 0", hostfn_name(c->pc));
-    ret_x(c, 0);
-}
-
 // Result nn::vi::GetDisplayResolution(int *w, int *h, Display *d) 及其 Logical 变体
 static void ov_display_resolution(Cpu *c) {
     int *w = arg_p(c, 0), *h = arg_p(c, 1);
@@ -185,21 +178,69 @@ static void ov_display_resolution(Cpu *c) {
     ret_x(c, 0);
 }
 
-// loader resolve() 的精确 HOST_OVERRIDE 未命中时调用。用 mangled 名子串匹配自由函数，
-// 覆盖 Ring Fit 旧/新 SDK 的参数类型差异；不会误匹配 nn::vi::Layer 的成员函数。
+// 《健身环大冒险》适配：只把顶层自由函数 `_ZN2nn2vi<长度><名字>E...` 交给 host 别名。
+// Itanium ABI 中，顶层自由函数在 `_ZN2nn2vi` 后只有一个长度前缀的名字，随后直接是 'E'；
+// `nn::vi::detail::*`、`nn::vi::Layer`、`nn::vi::Display` 等嵌套/成员符号在名字后还有下一段
+// （例如 `_ZN2nn2vi6detail18SystemServiceProxyC1Ev` 的 "detail" 后面是数字 18），
+// 这里直接返回 0，让 sdk 自己的 Guest 实现照常运行——它们需要初始化自己的内部对象。
+static int vi_top_level_name(const char *mangled, const char **fn, size_t *fn_len) {
+    static const char prefix[] = "_ZN2nn2vi";
+    size_t plen = sizeof prefix - 1;
+    if (strncmp(mangled, prefix, plen)) return 0;
+    const char *p = mangled + plen;
+    if (*p < '1' || *p > '9') return 0;
+    size_t n = 0;
+    while (*p >= '0' && *p <= '9') {
+        n = n * 10 + (size_t)(*p - '0');
+        if (n > 1024) return 0;
+        p++;
+    }
+    if (!n || strlen(p) < n) return 0;
+    const char *name = p;
+    p += n;
+    if (*p != 'E') return 0;   // 后面还有嵌套段：不是顶层自由函数
+    *fn = name;
+    *fn_len = n;
+    return 1;
+}
+
+// loader resolve() 的精确 HOST_OVERRIDE 未命中时调用。只有上表中的顶层公开 API 会被接管；
+// 其余（尤其 nn::vi::detail::* / Layer / Display）一律返回 NULL，交还 sdk 原生实现。
 GuestFn ov_gfx_alias(const char *name) {
-    if (!strstr(name, "2nn2vi")) return NULL;
-    if (strstr(name, "2nn2vi15GetNativeWindow")) return ov_native_window;
-    if (strstr(name, "2nn2vi11CreateLayer")) return ov_create_layer;
-    if (strstr(name, "2nn2vi18OpenDefaultDisplay")) return ov_open_display;
-    if (strstr(name, "2nn2vi20GetDisplayVsyncEvent")) return ov_vsync_event;
-    if (strstr(name, "2nn2vi10Initialize")) return ov_vi_initialize;
-    if (strstr(name, "2nn2vi20GetDisplayResolution") || strstr(name, "2nn2vi27GetDisplayLogicalResolution"))
-        return ov_display_resolution;
-    if (strstr(name, "SetLayer") || strstr(name, "SetDisplay") || strstr(name, "Close") ||
-        strstr(name, "Destroy") || strstr(name, "Finalize") || strstr(name, "Initialize"))
-        return ov_vi_noop;
-    return ov_vi_generic;
+    const char *fn;
+    size_t len;
+    if (!vi_top_level_name(name, &fn, &len)) {
+        // 内部命名空间/类方法：交还 sdk。用 hle 追踪时打印一次，确认没有误拦截。
+        if ((rt_trace & RT_TRACE_HLE) && !strncmp(name, "_ZN2nn2vi", 10))
+            rt_log("[HLE_INFO] loader: %s is not a top-level nn::vi API; left to the guest", name);
+        return NULL;
+    }
+    static const struct { const char *name; GuestFn fn; } table[] = {
+        {"GetNativeWindow", ov_native_window},
+        {"CreateLayer", ov_create_layer},
+        {"OpenDefaultDisplay", ov_open_display},
+        {"GetDisplayVsyncEvent", ov_vsync_event},
+        {"Initialize", ov_vi_initialize},
+        {"GetDisplayResolution", ov_display_resolution},
+        {"GetDisplayLogicalResolution", ov_display_resolution},
+        {"SetLayerScalingMode", ov_vi_noop},
+        {"SetLayerPosition", ov_vi_noop},
+        {"SetLayerSize", ov_vi_noop},
+        {"SetLayerVisibility", ov_vi_noop},
+        {"SetLayerZ", ov_vi_noop},
+        {"SetLayerBlendMode", ov_vi_noop},
+        {"SetLayerCrop", ov_vi_noop},
+        {"SetLayerAlpha", ov_vi_noop},
+        {"SetDisplayEnabled", ov_vi_noop},
+        {"CloseDisplay", ov_vi_noop},
+        {"DestroyLayer", ov_vi_noop},
+    };
+    for (unsigned i = 0; i < sizeof table / sizeof *table; i++)
+        if (len == strlen(table[i].name) && !memcmp(fn, table[i].name, len)) return table[i].fn;
+    // 明确是顶层 vi API，但还没有 host 实现：打印警告后交还 guest，避免误杀内部类。
+    rt_log("[HLE_WARN] loader: top-level nn::vi API %.*s has no host implementation; left to the guest",
+           (int)len, fn);
+    return NULL;
 }
 
 // void *nvnBootstrapLoader(const char *name): the first NVN call
