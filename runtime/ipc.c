@@ -48,6 +48,12 @@ static const struct { const char *name; IpcHandler handler; } services[] = {
     {"notif:a", notif_server_handler},
     {"notif:s", notif_server_handler},
 
+    // 《健身环大冒险》适配：存档文件系统。游戏通过 nn::fs 的底层客户端打开 "fsp-srv"，
+    // ConvertSessionToDomain 后调用 cmd=51 OpenSaveDataFileSystem；后端在 ipc_system.c，
+    // 返回映射到 <profile>/save/<uid>/ 的 IFileSystem 域子对象。
+    {"fsp-srv", fsp_server_handler},
+    {"fsp:sys", fsp_server_handler},
+
     // 《健身环大冒险》适配：主菜单、运动模式、结算/排行榜常会探测的次要系统服务。
     // 这些后端统一使用 system_stub_handler：返回 ResultSuccess + 全零输出，
     // 未识别命令只打印 [HLE_WARN]，不会再因一个可选服务缺失而 rt_fatal 终止游戏。
@@ -320,8 +326,15 @@ static void respond(uint32_t *m, int tipc, IpcSession *s, const IpcResponse *rs,
         unsigned ids_off = data_region >= n_ids * 4 ? data_region - n_ids * 4 : 0;
         if (ids_off < header + rs->data_size)
             rt_fatal("ipc: domain object ids overlap response data (data %u, ids %u)", rs->data_size, n_ids);
+        // 标准位置：raw data 的最后 num_objects 个 u32（Pineapple ResponseBuilder 的 domain_offset）。
         for (unsigned i = 0; i < n_ids; i++)
             memcpy(payload + ids_off + i * 4, &object_ids[i], 4);
+        // 兼容位置：部分 SDK 的客户端直接读“SFCO 数据之后”的第一个 u32。两处写同一个 id，
+        // 中间是清零的 CMIF padding，不会影响按末尾读取的客户端。
+        unsigned immediate = header + rs->data_size;
+        if (immediate + n_ids * 4 <= ids_off + n_ids * 4)
+            for (unsigned i = 0; i < n_ids; i++)
+                memcpy(payload + immediate + i * 4, &object_ids[i], 4);
     }
     out[0] = (rs->nxout & 0xf) << 16;
     out[1] = (nwords & 0x3ff) | (special ? 1u << 31 : 0);

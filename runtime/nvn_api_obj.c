@@ -775,6 +775,15 @@ NVN_API(nvnQueuePresentTexture) {
     NVN_BLOCKING();
     if (o->magic != NVN_WIN_MAGIC || idx < 0 || idx >= o->ntex || idx >= 4 || !o->tex[idx])
         rt_fatal("nvn: QueuePresentTexture of image %d on window %p", idx, (void *)o);
+    // 《健身环大冒险》适配：前 5 次打印入口，确认游戏使用的是
+    // nvnQueuePresentTexture（旧版 NVN），并且确实每帧把纹理交给宿主 Present。
+    // 如果日志里完全没有这一行，说明游戏还没走到提交帧（例如卡在存档初始化），
+    // 宿主 F1 菜单也就没有 present 可以叠加。
+    static volatile int32_t present_logs;
+    if (plat_xadd32(&present_logs, 1) < 5)
+        rt_log("[HLE_INFO] nvnQueuePresentTexture: window=%p index=%d presents=%llu tex=%p %ux%u",
+               (void *)o, idx, (unsigned long long)o->presents, (void *)o->tex[idx],
+               o->tex[idx] ? o->tex[idx]->d.width : 0, o->tex[idx] ? o->tex[idx]->d.height : 0);
     o->presents++;
     nvn_ui_frame();
     const tex_t *t = (const tex_t *)o->tex[idx];

@@ -14,7 +14,11 @@
 // （notif:a 的 500/510/520/530/540/1000）以及 notif:s 的扩展命令表。不同 SDK 版本的小版本
 // 命令号可能不同；不在表内的命令统一走安全存根，因此不会因为版本差异直接卡死。
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
+#include "fs.h"        // FS_R_* / fs_save_flush
 #include "host.h"
 #include "ipc.h"
 #include "platform/platform.h"
@@ -177,4 +181,407 @@ void system_stub_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
     (void)rs;
     if (plat_xadd32(&g_system_stub_budget, -1) > 0)
         rt_log("[HLE_WARN] %s: unimplemented cmd=%u -> 0 (safe system stub)", s->name, rq->cmd);
+}
+
+// ============================================================================
+// 《健身环大冒险》适配：fsp-srv / IFileSystem / IFile 存档文件服务
+// ----------------------------------------------------------------------------
+// 游戏启动后在"等待存档就绪"的循环里通过 nn::fs 的底层客户端打开 fsp-srv，并调用：
+//   cmd 1    Initialize
+//   cmd 1005 SetSaveDataSize / 其他初始化命令
+//   cmd 51   OpenSaveDataFileSystem -> OutInterface<IFileSystem>
+// 之前 fsp-srv 只是通用安全存根，cmd 51 返回成功却没有 IFileSystem 句柄，SDK 拿到
+// object_id=0 后一直等待，游戏因此不再提交任何帧（nvnQueuePresentTexture 不再发生），
+// 连 F1 的宿主 ImGui 菜单也没有 present 可以叠加绘制。
+//
+// 这里实现一个最小但真实的文件系统：
+//   - 根目录固定为 <profile>/save/<uid hi><uid lo>/（与 fs_host.c 的存档目录一致）；
+//   - IFileSystem 的 CreateFile/DeleteFile/CreateDirectory/GetEntryType/OpenFile/
+//     GetFreeSpaceSize/GetTotalSpaceSize/GetFileSystemAttribute 等命令直接映射到宿主文件；
+//   - OpenFile/OpenDirectory 返回 IFile/IDirectory 子会话（在 Domain 模式下由 ipc.c
+//     自动注册为 2、3、... 的 object_id）；
+//   - IFile 的 Read/Write/Flush/SetSize/GetSize 使用 PlatFile 做真实读写。
+// 命令号参考 pineapple-src/src/core/hle/service/filesystem/fsp（IFileSystem 0..16，
+// IFile 0..6）。参数布局不做完整反序列化：路径从 A/X 缓冲区读取，读写偏移/长度尽量
+// 兼容 CMIF 布局；不能确定时按 0/整个缓冲区处理，并打印诊断日志。
+#define FSP_PATH_MAX 1100
+#define FSP_PROFILE_MAX 1024
+
+typedef struct {
+    PlatFile *f;       // 宿主文件句柄
+    int append;        // nn::fs::OpenMode Append
+    int writable;
+} FspFile;
+
+static PlatMutex g_fsp_lock = PLAT_MUTEX_INIT;
+static char g_fsp_root[FSP_PATH_MAX];
+static volatile int32_t g_fsp_logs = 48;
+static volatile int32_t g_fsp_warns = 24;
+
+static void fsp_log(const IpcSession *s, const IpcRequest *rq, const char *what, const char *path) {
+    if (plat_xadd32(&g_fsp_logs, -1) > 0)
+        rt_log("[HLE_INFO] %s: cmd=%u %s%s%s", s->name, rq->cmd, what,
+               path ? " path=" : "", path ? path : "");
+}
+
+static void fsp_warn_unknown(const IpcSession *s, const IpcRequest *rq) {
+    if (plat_xadd32(&g_fsp_warns, -1) > 0)
+        rt_log("[HLE_WARN] %s: unimplemented cmd=%u (data %u bytes) -> 0", s->name, rq->cmd, rq->data_size);
+}
+
+// mkdir -p：逐级创建父目录。profile 在 Windows 上可能带盘符，跳过 "C:" 的冒号。
+static void fsp_mkdirs(const char *p) {
+    char buf[FSP_PATH_MAX];
+    if (snprintf(buf, sizeof buf, "%s", p) >= (int)sizeof buf) return;
+    for (char *q = buf + 1; *q; q++) {
+        if (*q != '/' && *q != '\\') continue;
+        if (q[-1] == ':') continue;
+        char c = *q;
+        *q = 0;
+        plat_fs_mkdir(buf);
+        *q = c;
+    }
+    plat_fs_mkdir(buf);
+}
+
+// 本作的宿主存档根目录。与 fs_host.c 的 storage_init 保持一致：
+//   <profile>/save/<uid hi 16 hex><uid lo 16 hex>/
+static const char *fsp_root(void) {
+    plat_mutex_lock(&g_fsp_lock);
+    if (!g_fsp_root[0]) {
+        uint64_t uid[2] = {0, 0};
+        account_uid(uid);
+        snprintf(g_fsp_root, sizeof g_fsp_root, "%s/save/%016llx%016llx", rt_config()->profile,
+                 (unsigned long long)uid[1], (unsigned long long)uid[0]);
+        fsp_mkdirs(g_fsp_root);
+        rt_log("[HLE_INFO] fsp-srv: host save root %s", g_fsp_root);
+    }
+    plat_mutex_unlock(&g_fsp_lock);
+    return g_fsp_root;
+}
+
+// 从请求里取 Sf::Path（0x300 字节的 char 数组）。InLargeData<Path, HipcPointer>
+// 在 A 缓冲区；个别版本用 X/B；再不行才退回内联 data。复制到 thread-local 缓冲，
+// 避免直接读 guest 指针时越过缓冲区末尾，也避免 rename 的两个路径互相覆盖。
+static _Thread_local char g_fsp_path_buf[0x301];
+static const char *fsp_path_copy(uint64_t addr, uint64_t size) {
+    if (!addr) return NULL;
+    size_t cap = size && size < 0x300 ? (size_t)size : 0x300;
+    size_t n = 0;
+    for (; n < cap; n++) {
+        if (!plat_mem_readable(addr + n, 1)) break;
+        char c = *(const char *)(uintptr_t)(addr + n);
+        if (!c) break;
+        g_fsp_path_buf[n] = c;
+    }
+    g_fsp_path_buf[n] = 0;
+    return g_fsp_path_buf;
+}
+static const char *fsp_path_arg(const IpcRequest *rq) {
+    for (unsigned i = 0; i < rq->na; i++)
+        if (rq->a[i].addr) return fsp_path_copy(rq->a[i].addr, rq->a[i].size);
+    for (unsigned i = 0; i < rq->nx; i++)
+        if (rq->x[i].addr) return fsp_path_copy(rq->x[i].addr, rq->x[i].size);
+    for (unsigned i = 0; i < rq->nb; i++)
+        if (rq->b[i].addr) return fsp_path_copy(rq->b[i].addr, rq->b[i].size);
+    if (rq->data_size >= 0x10) return fsp_path_copy((uint64_t)(uintptr_t)rq->data, rq->data_size);
+    return NULL;
+}
+
+// 把 "save:/foo/bar" 或 "/foo/bar" 映射成 <save root>/foo/bar，并拒绝 ".."、盘符和空组件。
+static int fsp_resolve(const char *in, char *out, size_t cap) {
+    if (!in) return -1;
+    size_t n = 0;
+    while (n < 0x300 && in[n]) n++;   // strnlen 不一定在所有 Windows CRT 里有声明
+    if (n == 0x300) return -1;
+    char rel[0x301];
+    memcpy(rel, in, n);
+    rel[n] = 0;
+    const char *p = rel;
+    if (!strncmp(p, "save:/", 6)) p += 6;
+    else if (!strncmp(p, "save:", 5)) p += 5;
+    while (*p == '/' || *p == '\\') p++;
+    for (const char *q = p; *q;) {
+        const char *e = strchr(q, '/');
+        size_t len = e ? (size_t)(e - q) : strlen(q);
+        if (!len || (len == 1 && q[0] == '.') || (len == 2 && q[0] == '.' && q[1] == '.')) return -1;
+        if (memchr(q, ':', len)) return -1;
+        q = e ? e + 1 : q + len;
+    }
+    if (snprintf(out, cap, "%s/%s", fsp_root(), p) >= (int)cap) return -1;
+    return 0;
+}
+
+// 创建 host 路径的父目录（用于 CreateFile/CreateDirectory）。
+static void fsp_parent_mkdirs(const char *p) {
+    char buf[FSP_PATH_MAX];
+    if (snprintf(buf, sizeof buf, "%s", p) >= (int)sizeof buf) return;
+    char *slash = strrchr(buf, '/');
+    if (!slash) return;
+    *slash = 0;
+    fsp_mkdirs(buf);
+}
+
+static void fsp_file_close(void *p) {
+    FspFile *ff = p;
+    if (!ff) return;
+    if (ff->f) plat_file_close(ff->f);
+    free(ff);
+}
+
+// ---- IFile：0 Read / 1 Write / 2 Flush / 3 SetSize / 4 GetSize / 5 OperateRange
+static void fsp_ifile_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+    FspFile *ff = s->state;
+    switch (rq->cmd) {
+    case 0: {   // Read(ReadOption, Out<s64> out_size, s64 offset, OutBuffer, s64 size)
+        const uint8_t *buf = NULL;
+        uint32_t cap = 0;
+        if (rq->nb) { buf = (const uint8_t *)(uintptr_t)rq->b[0].addr; cap = (uint32_t)rq->b[0].size; }
+        else if (rq->na) { buf = (const uint8_t *)(uintptr_t)rq->a[0].addr; cap = (uint32_t)rq->a[0].size; }
+        int64_t off = 0, want = cap;
+        // CMIF：option(4) + padding + Out<s64> at 8 + offset at 16 + ... + size at 24。
+        if (rq->data_size >= 32) {
+            memcpy(&off, rq->data + 16, 8);
+            memcpy(&want, rq->data + 24, 8);
+        }
+        if (want < 0) want = 0;
+        if ((uint64_t)want > cap) want = cap;
+        int64_t got = (ff && ff->f && buf && want) ? plat_file_pread(ff->f, (void *)buf, (uint32_t)want, (uint64_t)off) : 0;
+        if (got < 0) got = 0;
+        memset(rs->data, 0, 32);
+        memcpy(rs->data + 8, &got, 8);
+        rs->data_size = 32;
+        fsp_log(s, rq, "Read", NULL);
+        return;
+    }
+    case 1: {   // Write(InBuffer, WriteOption, s64 offset, s64 size)
+        const uint8_t *buf = NULL;
+        uint32_t cap = 0;
+        if (rq->nb) { buf = (const uint8_t *)(uintptr_t)rq->b[0].addr; cap = (uint32_t)rq->b[0].size; }
+        else if (rq->na) { buf = (const uint8_t *)(uintptr_t)rq->a[0].addr; cap = (uint32_t)rq->a[0].size; }
+        int64_t off = 0, want = cap;
+        if (rq->data_size >= 24) {
+            memcpy(&off, rq->data + 8, 8);
+            memcpy(&want, rq->data + 16, 8);
+        }
+        if (want < 0) want = 0;
+        if ((uint64_t)want > cap) want = cap;
+        if (ff && ff->f && buf && want) {
+            if (ff->append) {
+                PlatFileId id;
+                if (plat_file_id(ff->f, &id)) off = (int64_t)id.size;
+            }
+            plat_file_pwrite(ff->f, buf, (uint32_t)want, (uint64_t)off);
+        }
+        fsp_log(s, rq, "Write", NULL);
+        return;
+    }
+    case 2:   // Flush
+        if (ff && ff->f) plat_file_fsync(ff->f);
+        fsp_log(s, rq, "Flush", NULL);
+        return;
+    case 3: {   // SetSize(s64)
+        int64_t size = 0;
+        if (rq->data_size >= 8) memcpy(&size, rq->data, 8);
+        if (ff && ff->f && size >= 0) plat_file_set_size(ff->f, (uint64_t)size);
+        fsp_log(s, rq, "SetSize", NULL);
+        return;
+    }
+    case 4: {   // GetSize -> Out<s64>
+        int64_t size = 0;
+        PlatFileId id;
+        if (ff && ff->f && plat_file_id(ff->f, &id)) size = (int64_t)id.size;
+        IPC_OUT(rs, size);
+        fsp_log(s, rq, "GetSize", NULL);
+        return;
+    }
+    default:
+        fsp_warn_unknown(s, rq);
+        return;
+    }
+}
+
+// ---- IDirectory：只支持“空目录”查询，避免存档初始化时卡在目录遍历。
+static void fsp_idir_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+    switch (rq->cmd) {
+    case 0: {   // ReadDirectory -> Out<s64> entries read = 0
+        int64_t n = 0;
+        IPC_OUT(rs, n);
+        fsp_log(s, rq, "ReadDirectory", NULL);
+        return;
+    }
+    case 1: {   // GetEntryCount -> Out<s64> = 0
+        int64_t n = 0;
+        IPC_OUT(rs, n);
+        fsp_log(s, rq, "GetEntryCount", NULL);
+        return;
+    }
+    default:
+        fsp_warn_unknown(s, rq);
+        return;
+    }
+}
+
+// ---- IFileSystem：命令号 0..16，参考 fsp/fs_i_filesystem.cpp。
+static void fsp_ifilesystem_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+    char host[FSP_PATH_MAX];
+    const char *path = fsp_path_arg(rq);
+    switch (rq->cmd) {
+    case 0: {   // CreateFile(path, s32 option, s64 size)
+        if (fsp_resolve(path, host, sizeof host)) { rs->result = FS_R_INVALID_PATH; return; }
+        fsp_parent_mkdirs(host);
+        int err = 0;
+        PlatFile *f = plat_fs_create(host, &err);
+        if (!f) f = plat_fs_open(host, 1, &err);
+        if (!f) { rs->result = FS_R_TARGET_NOT_FOUND; return; }
+        int64_t size = 0;
+        if (rq->data_size >= 16) memcpy(&size, rq->data + 8, 8);
+        if (size > 0) plat_file_set_size(f, (uint64_t)size);
+        plat_file_close(f);
+        fsp_log(s, rq, "CreateFile", host);
+        return;
+    }
+    case 1:   // DeleteFile
+        if (fsp_resolve(path, host, sizeof host)) { rs->result = FS_R_INVALID_PATH; return; }
+        if (plat_fs_kind(host) == PLAT_FS_MISSING) { rs->result = FS_R_PATH_NOT_FOUND; return; }
+        plat_fs_unlink(host);
+        fsp_log(s, rq, "DeleteFile", host);
+        return;
+    case 2:   // CreateDirectory
+        if (fsp_resolve(path, host, sizeof host)) { rs->result = FS_R_INVALID_PATH; return; }
+        fsp_mkdirs(host);
+        fsp_log(s, rq, "CreateDirectory", host);
+        return;
+    case 3:   // DeleteDirectory
+        if (fsp_resolve(path, host, sizeof host)) { rs->result = FS_R_INVALID_PATH; return; }
+        plat_fs_rmdir(host);
+        fsp_log(s, rq, "DeleteDirectory", host);
+        return;
+    case 4:   // DeleteDirectoryRecursively
+    case 13:  // CleanDirectoryRecursively
+        // 保存目录很小；只删除目标文件/空目录，递归清理交给下一次启动前的宿主存档恢复。
+        if (fsp_resolve(path, host, sizeof host)) { rs->result = FS_R_INVALID_PATH; return; }
+        if (plat_fs_kind(host) == PLAT_FS_FILE) plat_fs_unlink(host);
+        else plat_fs_rmdir(host);
+        fsp_log(s, rq, rq->cmd == 4 ? "DeleteDirectoryRecursively" : "CleanDirectoryRecursively", host);
+        return;
+    case 5:   // RenameFile(old, new) / RenameDirectory(6)
+    case 6: {
+        // path 指向 thread-local 缓冲；先把旧路径拷走，再用同一缓冲取新路径。
+        char old_text[0x301];
+        snprintf(old_text, sizeof old_text, "%s", path ? path : "");
+        const char *new_path = NULL;
+        if (rq->na >= 2) new_path = fsp_path_copy(rq->a[1].addr, rq->a[1].size);
+        char old_host[FSP_PATH_MAX], new_host[FSP_PATH_MAX];
+        if (fsp_resolve(old_text, old_host, sizeof old_host) || !new_path ||
+            fsp_resolve(new_path, new_host, sizeof new_host)) { rs->result = FS_R_INVALID_PATH; return; }
+        fsp_parent_mkdirs(new_host);
+        plat_fs_rename(old_host, new_host, 1);
+        fsp_log(s, rq, rq->cmd == 5 ? "RenameFile" : "RenameDirectory", new_host);
+        return;
+    }
+    case 7: {   // GetEntryType(path) -> Out<u32>
+        if (fsp_resolve(path, host, sizeof host)) { rs->result = FS_R_INVALID_PATH; return; }
+        int kind = plat_fs_kind(host);
+        if (kind == PLAT_FS_MISSING) { rs->result = FS_R_PATH_NOT_FOUND; return; }
+        uint32_t type = kind == PLAT_FS_FILE ? 1u : 0u;   // DirectoryEntryType
+        IPC_OUT(rs, type);
+        fsp_log(s, rq, "GetEntryType", host);
+        return;
+    }
+    case 8: {   // OpenFile(path, u32 mode) -> OutInterface<IFile>
+        if (fsp_resolve(path, host, sizeof host)) { rs->result = FS_R_INVALID_PATH; return; }
+        uint32_t mode = 0;
+        if (rq->data_size >= 4) memcpy(&mode, rq->data, 4);
+        int write = (mode & (FS_OPEN_WRITE | FS_OPEN_APPEND)) != 0;
+        int err = 0;
+        PlatFile *f = plat_fs_open(host, write, &err);
+        if (!f && write) {
+            // plat_fs_create 只给 GENERIC_WRITE；存档代码随后可能读同一文件，因此创建后
+            // 重新用 plat_fs_open(read|write) 打开。
+            int cerr = 0;
+            PlatFile *created = plat_fs_create(host, &cerr);
+            if (created) {
+                plat_file_close(created);
+                f = plat_fs_open(host, 1, &err);
+            }
+        }
+        if (!f) { rs->result = FS_R_PATH_NOT_FOUND; return; }
+        FspFile *ff = calloc(1, sizeof *ff);
+        if (!ff) { plat_file_close(f); rs->result = FS_R_INVALID_ARGUMENT; return; }
+        ff->f = f;
+        ff->append = (mode & FS_OPEN_APPEND) != 0;
+        ff->writable = write;
+        uint32_t h = ipc_session_new("IFile", fsp_ifile_handler, ff, fsp_file_close);
+        rs->move[rs->nmove++] = h;
+        fsp_log(s, rq, "OpenFile", host);
+        return;
+    }
+    case 9: {   // OpenDirectory(path, mode) -> OutInterface<IDirectory>
+        if (fsp_resolve(path, host, sizeof host)) { rs->result = FS_R_INVALID_PATH; return; }
+        if (plat_fs_kind(host) == PLAT_FS_MISSING) { rs->result = FS_R_PATH_NOT_FOUND; return; }
+        uint32_t h = ipc_session_new("IDirectory", fsp_idir_handler, NULL, NULL);
+        rs->move[rs->nmove++] = h;
+        fsp_log(s, rq, "OpenDirectory", host);
+        return;
+    }
+    case 10:   // Commit
+        fs_save_flush();
+        fsp_log(s, rq, "Commit", NULL);
+        return;
+    case 11:   // GetFreeSpaceSize -> Out<s64>
+    case 12: {   // GetTotalSpaceSize -> Out<s64>
+        int64_t bytes = 4ll << 30;   // 4 GiB: lets save code choose a slot without touching the host disk
+        IPC_OUT(rs, bytes);
+        fsp_log(s, rq, rq->cmd == 11 ? "GetFreeSpaceSize" : "GetTotalSpaceSize", NULL);
+        return;
+    }
+    case 14: {   // GetFileTimeStampRaw -> Out<0x20 bytes>
+        uint8_t ts[0x20] = {0};
+        ipc_out(rs, ts, sizeof ts);
+        fsp_log(s, rq, "GetFileTimeStampRaw", NULL);
+        return;
+    }
+    case 15: {   // QueryEntry -> Out<0x40 bytes>，返回“不存在”
+        uint8_t info[0x40] = {0};
+        ipc_out(rs, info, sizeof info);
+        fsp_log(s, rq, "QueryEntry", NULL);
+        return;
+    }
+    case 16: {   // GetFileSystemAttribute -> Out<FileSystemAttribute> (0xC0)
+        uint8_t attr[0xC0] = {0};
+        int32_t max_name = 0x300;
+        memcpy(attr + 0x20, &max_name, 4);
+        memcpy(attr + 0x24, &max_name, 4);
+        memcpy(attr + 0x28, &max_name, 4);
+        memcpy(attr + 0x2c, &max_name, 4);
+        ipc_out(rs, attr, sizeof attr);
+        fsp_log(s, rq, "GetFileSystemAttribute", NULL);
+        return;
+    }
+    default:
+        fsp_warn_unknown(s, rq);
+        return;
+    }
+}
+
+// fsp-srv 本身：cmd 51/52/53 打开 IFileSystem；其余初始化命令安全成功。
+void fsp_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+    switch (rq->cmd) {
+    case 51:   // OpenSaveDataFileSystem
+    case 52:   // OpenSaveDataFileSystemBySystemSaveDataId
+    case 53: { // OpenReadOnlySaveDataFileSystem
+        uint32_t h = ipc_session_new("IFileSystem", fsp_ifilesystem_handler, NULL, NULL);
+        rs->move[rs->nmove++] = h;
+        fsp_log(s, rq, rq->cmd == 51 ? "OpenSaveDataFileSystem" :
+                       rq->cmd == 52 ? "OpenSaveDataFileSystemBySystemSaveDataId" :
+                                       "OpenReadOnlySaveDataFileSystem", fsp_root());
+        return;
+    }
+    default:
+        // 初始化 / 1005 等命令不需要真实数据；不要刷屏，也不要阻断。
+        if (plat_xadd32(&g_fsp_warns, -1) > 0)
+            rt_log("[HLE_INFO] %s: cmd=%u -> 0 (save init)", s->name, rq->cmd);
+        return;
+    }
 }

@@ -139,10 +139,19 @@ void res_init(void) {
     // 纯宿主侧配置照常解析（只读 xc3.ini / 环境变量，不碰 guest 内存），保证 res_sizes()/res_ui_fit()
     // 在停用下面的 XC3 表补丁后仍有合法默认值（1920x1080，R.on 保持 0）。
     decide();
+    // 防御：任何配置解析失败都必须回落到非零尺寸，绝不让 res_sizes() 返回 0x0。
+    if (R.ow < 640 || R.oh < 360) {
+        R.ow = BASE_W;
+        R.oh = BASE_H;
+    }
     // 显式清掉 XC3 的 3D 渲染缩放与“已改写分辨率表”标记，避免 xc3.ini 里残留的 XC3_RENDER_SCALE
     // 让 res_scene_on() 误判为启用缩放路径；R.on = 0 表示游戏保持自身分辨率。
     R.scale = 0;
     R.on = 0;
+    // 《健身环大冒险》适配：宿主窗口/上屏尺寸由 Swapchain 的 currentExtent 决定（日志中会打印
+    // “swapchain 1920x1080 …”）；这里只保证 res_sizes() 始终给出合法的宿主输出尺寸，
+    // 不读取、也不改写 Ring Fit 的 guest 分辨率表。R.on=0 不是错误，表示“未打 XC3 表补丁”。
+    rt_log("[HLE_INFO] resolution: host output %ux%u (guest resolution table patch disabled)", R.ow, R.oh);
     // 即使将来误把 XC3 补丁表重新接回构建，也在启动时强制关闭分辨率相关的补丁集。
     // rt_patch_switch 只改宿主侧开关；没有补丁表时 rt_patch_set 返回 -1，这里是安全的空操作。
     rt_patch_switch(rt_patch_set("scene"), 0);
@@ -198,7 +207,10 @@ void res_init(void) {
 // truncated.
 void res_sizes(unsigned out[2], unsigned scene[2]) {
     decide();
-    out[0] = R.on ? R.ow : BASE_W, out[1] = R.on ? R.oh : BASE_H;
+    // 《健身环大冒险》适配：R.on=0 只表示未改写 guest 分辨率表，并不意味着输出尺寸为 0。
+    // 始终返回已校验的宿主输出尺寸，保证上屏矩形、UI 目标尺寸和菜单叠加都不会拿到 0x0。
+    out[0] = R.ow ? R.ow : BASE_W;
+    out[1] = R.oh ? R.oh : BASE_H;
     float f = R.scale ? R.scale / 100.0f : 1.0f;
     scene[0] = (unsigned)(out[0] * f), scene[1] = (unsigned)(out[1] * f);
 }

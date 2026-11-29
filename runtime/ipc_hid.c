@@ -464,6 +464,17 @@ void hid_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
     case 66: case 67:   // Start/StopSixAxisSensor
     case 91:   // ActivateGesture
         return;
+    case 82: {   // IsSixAxisSensorAtRest -> Out<bool>；游戏用它判断体感是否静止
+        // 《健身环大冒险》适配：这是每帧都会调用的可选查询。之前落到 default 分支，
+        // 每秒打印大量 [HLE_WARN] hid: unimplemented cmd=82。这里静默返回“静止=true/未在动”
+        // 的合法 bool，并只打印一次 [HLE_INFO]，避免刷屏。
+        uint8_t at_rest = 1;
+        IPC_OUT(rs, at_rest);
+        static volatile int32_t logged;
+        if (!plat_xchg32(&logged, 1))
+            rt_log("[HLE_INFO] hid: cmd=82 IsSixAxisSensorAtRest -> true (stubbed, logged once)");
+        return;
+    }
     case 100: {   // SetSupportedNpadStyleSet(aruid, NpadStyleSet)
         // TIPC/CMIF 输入布局：aruid(u64) 在 data+0，style(u32) 在 data+8（yuzu 的参数顺序）。
         uint32_t style = HID_STYLE_JOY_DUAL;

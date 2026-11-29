@@ -76,6 +76,11 @@ void notif_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
 // 统一安全存根：未识别命令打印 [HLE_WARN] 后返回 ResultSuccess 和全零输出。
 void system_stub_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
 
+// 《健身环大冒险》适配：fsp-srv 存档文件系统（ipc_system.c）。
+// cmd 51/52/53 返回一个映射到 <profile>/save/<uid>/ 的 IFileSystem 子会话；
+// IFileSystem / IFile / IDirectory 的命令在 ipc_system.c 中实现，避免游戏停在“等待存档就绪”。
+void fsp_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
+
 // 《健身环大冒险》适配：HIPC CMIF Domain（域）对象表大小。
 // 域会话的主对象固定是 object_id = 1（就是 IpcSession 自身）；服务 handler 通过
 // rs->move 返回的子会话会依次注册为 2、3、...，最多 16 个。

@@ -136,6 +136,9 @@ static VkDeviceSize g_cap_size;
 static int g_cap_w, g_cap_h, g_cap_valid;
 static int g_flip_on;            // vk_present_blit submitted the blit of swapchain image g_flip_idx; vk_present_flip presents it
 static uint32_t g_flip_idx;
+// 《健身环大冒险》适配：Present 诊断。前 5 次成功/跳过打印一行，便于确认
+// nvnQueuePresentTexture 是否真的走到宿主 Swapchain 以及 F1 菜单是否参与绘制。
+static volatile int32_t g_present_ok_logs, g_present_skip_logs;
 // Frame generation (vk_fg.c): the frame id the next blit presents (vk_present_frame_id), the one waiting to flip, and
 // what the flip tells the generator: the picture's rectangle and whether a menu covers it.
 static uint64_t g_fg_next, g_flip_fg;
@@ -769,9 +772,19 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     plat_rmutex_lock(&g_pl);
     flip_locked();
     if (!g_sc || plat_cas32(&g_dirty, 0, 0)) {
-        if (!wsys_minimized() && !create_swapchain() && !g_sc) goto out;
+        if (!wsys_minimized() && !create_swapchain() && !g_sc) {
+            if (plat_xadd32(&g_present_skip_logs, 1) < 5)
+                rt_log("[HLE_WARN] present: skipped frame=%u (swapchain creation failed, dirty=%d)", g_frame,
+                       plat_cas32(&g_dirty, 0, 0));
+            goto out;
+        }
     }
-    if (wsys_minimized() || !g_sc) goto out;
+    if (wsys_minimized() || !g_sc) {
+        if (plat_xadd32(&g_present_skip_logs, 1) < 5)
+            rt_log("[HLE_WARN] present: skipped frame=%u (minimized=%d swapchain=%p)", g_frame,
+                   wsys_minimized(), (void *)g_sc);
+        goto out;
+    }
 
     unsigned slot = g_frame % FRAMES;
     if (vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull) != VK_SUCCESS) {
@@ -810,6 +823,12 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
                      hdr ? VK_FORMAT_R8G8B8A8_UNORM : g_sc_fmt, g_sc_ext.width, g_sc_ext.height, cw, ch, g_scaler};
     int overlay = g_sc_view[idx] &&
                   menu_overlay_frame(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), &mt, &menu_shot);
+    // 《健身环大冒险》适配：确认游戏帧真的到达宿主 Present，并记录菜单是否进入叠加绘制。
+    // 如果日志里一直没有任何 present 行，说明游戏还没走到 nvnQueuePresentTexture（例如卡在存档初始化），
+    // F1 菜单当然也没有 present 可以叠加；这不是 Swapchain 本身的问题。
+    if (plat_xadd32(&g_present_ok_logs, 1) < 5)
+        rt_log("[HLE_INFO] present: frame=%u swapchain=%ux%u src_tex=%p src=%dx%d menu_open=%d overlay=%d",
+               g_frame, g_sc_ext.width, g_sc_ext.height, (void *)src, w, h, menu_is_open(), overlay);
     static char shot_now[600];
     if (!menu_shot && shot_pending) {
         memcpy(shot_now, shot_path, sizeof shot_now);
