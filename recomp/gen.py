@@ -1,8 +1,13 @@
 # Adapted from LAS Recomp tools/gen.py @ da35b83 (MIT, Copyright (c) 2026 Peiikai).
 """Generate C for the ExeFS modules: function discovery, then parallel emission into chunked C files.
 
-Usage: gen.py --exefs build/extracted/v121/exefs --out generated/v121 [--modules main,subsdk0,sdk] [--jobs N]
+Usage: gen.py --exefs build/extracted/v121/exefs --out generated/v121 [--modules main,subsdk0,sdk] [-j N]
               [--limit N] [--chunk-fns N] [--chunk-bytes B] [--big-fn B] [--patches FILE]
+
+The emission worker count defaults to min(8, ceil(CPU cores * 0.8)), at least 1. -j/--jobs sets it explicitly, and
+the RECOMP_JOBS environment variable sets it when --jobs is not given (the graphical installer can use it without
+code changes). Every worker loads the full NSO image, so the old default of all CPU cores could exhaust memory; the
+default cap of 8 keeps 24-core machines from loading many copies of the NSO at once.
 
 Output, under --out:
   layout.h, layout.json        module bases (recomp/layout.py)
@@ -24,6 +29,7 @@ the input; a chunk whose text did not change is not rewritten and keeps its mtim
 """
 import argparse
 import json
+import math
 import multiprocessing as mp
 import os
 import re
@@ -587,12 +593,44 @@ def remove_stale(moddir, name, nchunks, errors):
     return removed
 
 
+def resolve_jobs(flag_value, cores):
+    """《健身环大冒险》适配：决定 lift 阶段的并行 worker 数。
+
+    multiprocessing 的每个 worker 都会加载完整 NSO 镜像；旧默认直接开满 CPU 核心数，内存压力大时会
+    同时加载多份镜像并触发 MemoryError。优先级如下：
+      1. 显式传入的 -j / --jobs（小于 1 时按 1 处理并告警）；
+      2. 环境变量 RECOMP_JOBS（图形化安装器无需改代码即可覆盖）；
+      3. 默认 min(8, math.ceil(CPU 核心数 * 0.8))，至少 1。
+         上限 8 是为了防止 24 核等高并发 CPU 同时加载多份 NSO 镜像而超出内存上限；
+         显式 -j/--jobs 或 RECOMP_JOBS 仍可突破这个默认上限。
+    """
+    if flag_value is not None:
+        if flag_value < 1:
+            print(f'[Recomp] --jobs {flag_value} is below 1; using 1 process', file=sys.stderr, flush=True)
+            return 1
+        return flag_value
+    env = os.environ.get('RECOMP_JOBS')
+    if env is not None and env.strip():
+        try:
+            n = int(env)
+        except ValueError:
+            print(f'[Recomp] RECOMP_JOBS={env!r} is not an integer; using the default', file=sys.stderr, flush=True)
+        else:
+            if n < 1:
+                print(f'[Recomp] RECOMP_JOBS={n} is below 1; using 1 process', file=sys.stderr, flush=True)
+                return 1
+            return n
+    return min(8, max(1, math.ceil(cores * 0.8)))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--exefs', type=Path, required=True)
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--modules', default='main,subsdk0,sdk')
-    ap.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
+    ap.add_argument('-j', '--jobs', type=int, default=None,
+                    help='worker processes for emission (default: min(8, ceil(CPU cores * 0.8)); RECOMP_JOBS '
+                         'overrides the default when --jobs is not given)')
     ap.add_argument('--limit', type=int, default=0, help='emit only the first N functions of each module')
     ap.add_argument('--chunk-fns', type=int, default=3000, help='functions per chunk at most')
     ap.add_argument('--chunk-bytes', type=int, default=3000000, help='estimated bytes of C per chunk')
@@ -605,6 +643,10 @@ def main():
                     help='reload X19-X29 and SP after every call too, instead of trusting AAPCS64 (slower; for '
                          'telling a broken callee from a generator bug)')
     args = ap.parse_args()
+    # 《健身环大冒险》适配：在启动任何 worker 之前确定并发数并打印日志，方便在安装器/CI 日志中确认。
+    cores = os.cpu_count() or 1
+    jobs = resolve_jobs(args.jobs, cores)
+    print(f'[Recomp] Using {jobs} worker processes (CPU cores: {cores})', file=sys.stderr, flush=True)
     opts = {'reg_locals': args.reg_locals, 'callee_saved': not args.no_callee_saved_trust}
 
     t0 = time.perf_counter()
@@ -651,7 +693,7 @@ def main():
     done_at, errors = {}, []
     t_emit = time.perf_counter()
     ctx = mp.get_context('spawn')
-    with ctx.Pool(max(1, args.jobs), initializer=_worker_init, initargs=(paths, starts_abs, table, opts)) as pool:
+    with ctx.Pool(max(1, jobs), initializer=_worker_init, initargs=(paths, starts_abs, table, opts)) as pool:
         for i, r in enumerate(pool.imap_unordered(_emit_chunk, [t for _, t in tasks], chunksize=1)):
             results[r['module']].append(r)
             if r['error']:
