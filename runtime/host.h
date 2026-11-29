@@ -178,6 +178,11 @@ void ldr_load(const char *exefs_dir);                      // load, relocate (ov
 int ldr_count(void);
 const RtLoaded *ldr_module(int i);                         // order: main, subsdk0, sdk
 uint64_t ldr_symbol(const char *name);                     // exported definition, 0 if none
+// 《健身环大冒险》适配：按子串扫描所有模块的已定义动态符号，用于 nn::init::Start 的 mangled 名变体。
+// name/name_size 返回实际命中的符号名；module 可传 NULL。
+uint64_t ldr_symbol_contains(const char *needle, char *name, size_t name_size, int *module);
+// 把包含 needle 的已定义符号名打印到日志（最多 max 条），用于找不到入口时定位实际符号。
+void ldr_dump_symbols(const char *needle, int max);
 uint64_t ldr_plt_stub(const char *module, const char *name); // PLT stub whose GOT slot holds name, 0 if none
 float audio_player_volume(void);   // XC3_VOLUME as a gain, 0..1 (audio_mixer.c)
 int audio_sdl_init(void);          // SDL_InitSubSystem(SDL_INIT_AUDIO) with our driver order; 1 on success

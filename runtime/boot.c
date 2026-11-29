@@ -396,10 +396,56 @@ void rt_frame_presented(const tex_t *t, uint64_t n) {
 // ---- steps 9-14
 static uint64_t cb_addr[3];
 
+// 《健身环大冒险》适配：不同 SDK 版本的 nn::init::Start mangled 名可能不同，且部分 SDK 的
+// DT_GNU_HASH 会让 ldr_symbol 漏掉末尾导出符号。先精确匹配；失败时按 "nn4init5Start" /
+// "nninitStartup" 子串在所有模块的已定义动态符号里兜底扫描，并把实际命中的名字、地址和
+// 所属模块写进日志，方便在安装器日志里直接确认。
+static uint64_t resolve_init_start(void) {
+    char name[256] = SYM_INIT_START;
+    char d[128];
+    uint64_t a = ldr_symbol(SYM_INIT_START);
+    if (!a) {
+        rt_log("[HLE_WARN] boot: exact %s not found; scanning symbol variants", SYM_INIT_START);
+        a = ldr_symbol_contains("nn4init5Start", name, sizeof name, NULL);
+        if (!a) a = ldr_symbol_contains("nninitStartup", name, sizeof name, NULL);
+    }
+    if (!a) {
+        rt_log("[HLE_WARN] boot: nn::init::Start not found; candidate symbols:");
+        ldr_dump_symbols("nn4init", 32);
+        ldr_dump_symbols("init5Start", 32);
+        ldr_dump_symbols("nninitStartup", 16);
+        return 0;
+    }
+    rt_log("[HLE_INFO] Resolved nn::init::Start -> %s at %#llx (%s)", name, (unsigned long long)a,
+           ldr_describe(a, d, sizeof d));
+    if (!strstr(name, "nn4init5Start"))
+        rt_log("[HLE_WARN] boot: %s is not the usual 5-argument nn::init::Start; calling it with the callbacks anyway",
+               name);
+    return a;
+}
+
 static void guest_main(Cpu *c) {
     uint32_t handle = kern_main_thread(&c);
-    uint64_t start = ldr_symbol(SYM_INIT_START);
-    if (!start) rt_fatal("boot: %s is not exported", SYM_INIT_START);
+    uint64_t start = resolve_init_start();
+    if (!start) {
+        // 《健身环大冒险》适配：若 SDK 没有导出任何 nn::init::Start 变体，退回到 nnMain。
+        // loader 的 verify_identity() 已经确认 nnMain 必定存在，所以这里按名字直接取地址。
+        // 按 nn::init::Start 的语义先执行 rtld 的两个回调（模块已链接、各模块 DT_INIT），
+        // 再以 argc=0、argv=NULL 调用 nnMain；nnMain 返回后再 fatal（与 Start 返回同样的处理）。
+        uint64_t nnmain = ldr_symbol("nnMain");
+        if (nnmain) {
+            char nd[128];
+            rt_log("[HLE_WARN] boot: nn::init::Start missing; falling back to nnMain at %s",
+                   ldr_describe(nnmain, nd, sizeof nd));
+            cb_loader_ready(c);
+            cb_module_inits(c);
+            // nnMain 在 Switch 上通常无参数；若它取 argc/argv，这里给 0 / NULL，
+            // 避免 rt_call(n=0) 把上一次查找留下的寄存器值当成参数。
+            rt_call(c, nnmain, 2, (uint64_t)0, (uint64_t)0);
+            rt_fatal("boot: nnMain returned");
+        }
+        rt_fatal("boot: %s is not exported and nnMain was not found", SYM_INIT_START);
+    }
     char d[128];
     rt_log("boot: ENTER nn::init::Start at %s, main thread %#x", ldr_describe(start, d, sizeof d), handle);
     // nn::init::Start(main thread handle, arguments region, loader_ready, module_inits, module_finis)

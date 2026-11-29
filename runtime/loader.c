@@ -196,6 +196,72 @@ static uint64_t find_symbol(const char *name, int *which) {
 
 uint64_t ldr_symbol(const char *name) { return find_symbol(name, NULL); }
 
+// 《健身环大冒险》适配：有些 SDK 的 DT_GNU_HASH 最高 bucket 链并不覆盖 .dynsym 的最后一个符号，
+// parse_dynamic() 的 nsyms 启发式会偏小，make_hash/ldr_symbol 就查不到末尾的导出符号。
+// .dynstr 通常紧邻 .dynsym，两者地址差可作为 .dynsym 条数的安全上界；再用模块映像大小兜底，
+// 保证扩展扫描不会越界。这个扩展只用于下面的启动入口兜底查找，不改变常规符号表。
+static uint32_t sym_scan_count(const Mod *m) {
+    uint32_t n = m->nsyms;
+    uintptr_t syms = (uintptr_t)m->syms;
+    uintptr_t str = (uintptr_t)m->strtab;
+    if (str > syms) {
+        uint64_t by_str = (str - syms) / sizeof(Elf64Sym);
+        if (by_str > n && by_str < (1u << 20)) n = (uint32_t)by_str;
+    }
+    uintptr_t image_end = (uintptr_t)(m->pub.base + m->pub.size);
+    if (image_end > syms) {
+        uint64_t by_image = (image_end - syms) / sizeof(Elf64Sym);
+        if (by_image < n) n = (uint32_t)by_image;
+    }
+    return n;
+}
+
+// 取符号名并做边界检查：扩展扫描可能读到 .dynsym 之后的数据，name 偏移必须落在模块映像内，
+// 且 256 字节内要有 NUL 结尾，避免越界读取。
+static const char *sym_name_checked(const Mod *m, uint32_t i) {
+    uintptr_t p = (uintptr_t)(m->strtab + m->syms[i].name);
+    uintptr_t lo = (uintptr_t)m->pub.base, hi = lo + m->pub.size;
+    if (p < lo || p >= hi) return NULL;
+    size_t max = (size_t)(hi - p);
+    if (max > 256) max = 256;
+    const char *s = m->strtab + m->syms[i].name;
+    return memchr(s, 0, max) ? s : NULL;
+}
+
+uint64_t ldr_symbol_contains(const char *needle, char *out_name, size_t out_size, int *out_module) {
+    for (int i = 0; i < nmods; i++) {
+        const Mod *m = &mods[i];
+        uint32_t n = sym_scan_count(m);
+        for (uint32_t k = 1; k < n; k++) {
+            if (!sym_defined(m, k)) continue;
+            const char *s = sym_name_checked(m, k);
+            if (s && strstr(s, needle)) {
+                if (out_name && out_size) snprintf(out_name, out_size, "%s", s);
+                if (out_module) *out_module = i;
+                return m->pub.base + m->syms[k].value;
+            }
+        }
+    }
+    return 0;
+}
+
+void ldr_dump_symbols(const char *needle, int max) {
+    int shown = 0;
+    for (int i = 0; i < nmods && shown < max; i++) {
+        const Mod *m = &mods[i];
+        uint32_t n = sym_scan_count(m);
+        for (uint32_t k = 1; k < n && shown < max; k++) {
+            if (!sym_defined(m, k)) continue;
+            const char *s = sym_name_checked(m, k);
+            if (s && strstr(s, needle)) {
+                rt_log("  symbol %s+%#llx: %s", m->pub.name, (unsigned long long)m->syms[k].value, s);
+                shown++;
+            }
+        }
+    }
+    if (!shown) rt_log("  (no defined symbol contains %s)", needle);
+}
+
 static const Mod *sort_mod;
 static int by_value(const void *a, const void *b) {
     uint64_t x = sort_mod->syms[*(const uint32_t *)a].value, y = sort_mod->syms[*(const uint32_t *)b].value;
