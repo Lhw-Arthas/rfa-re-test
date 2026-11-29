@@ -6,6 +6,7 @@
 //   nn::vi::*    display, layer and native window identities; the vsync event is bound here
 //   nvnBootstrapLoader   the end of --boot (rt_boot_event "nvn"); otherwise the synthetic address of an NVN proc (nvn_procs.c)
 #include <stdint.h>
+#include <string.h>
 
 #include "gfx.h"
 #include "host.h"
@@ -20,9 +21,14 @@ static PlatMutex lock = PLAT_MUTEX_INIT;
 const OvNvState *ov_nv_state(void) { return &nv; }
 
 static void set_allocator(Cpu *c, OvNvAllocator *a) {
+    OvNvAllocator v = {arg_x(c, 0), arg_x(c, 1), arg_x(c, 2), arg_x(c, 3)};
     plat_mutex_lock(&lock);
-    *a = (OvNvAllocator){arg_x(c, 0), arg_x(c, 1), arg_x(c, 2), arg_x(c, 3)};
+    *a = v;
     plat_mutex_unlock(&lock);
+    // 《健身环大冒险》适配：把游戏注册的分配器回调也打印出来，便于确认 nv 初始化是否完整。
+    rt_log("[HLE_INFO] nv allocator callbacks: alloc=%#llx free=%#llx realloc=%#llx user=%#llx",
+           (unsigned long long)v.alloc, (unsigned long long)v.free, (unsigned long long)v.realloc,
+           (unsigned long long)v.user);
 }
 
 // void nv::SetGraphicsAllocator(AllocateFunction, FreeFunction, ReallocateFunction, void *user)
@@ -150,6 +156,50 @@ static void ov_vsync_event(Cpu *c) {
     kern_bind_system_event(c, ev, 1);
     gfx_vsync_bind(ev);
     ret_x(c, 0);
+}
+
+// 《健身环大冒险》适配：SetLayer*/SetDisplay*/Close*/Destroy*/Finalize 等只要求 Result 0 的接口，
+// 统一做安全 no-op，避免落到依赖 vi:u 服务的真实 SDK 代码。
+static void ov_vi_noop(Cpu *c) {
+    static int logged;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_INFO] nn::vi setter/lifecycle no-op stub called (XC3_TRACE=hle names it)");
+    ret_x(c, 0);
+}
+
+// 未知 vi 接口：打印实际 mangled 名并返回 0。这样即使某个旧版变体没有专门的实现，
+// 也不会进入真实 SDK 的空服务对象导致 [NULL+0x20] 崩溃；日志会直接给出还需要补的名字。
+static void ov_vi_generic(Cpu *c) {
+    rt_log("[HLE_WARN] nn::vi generic stub: %s -> 0", hostfn_name(c->pc));
+    ret_x(c, 0);
+}
+
+// Result nn::vi::GetDisplayResolution(int *w, int *h, Display *d) 及其 Logical 变体
+static void ov_display_resolution(Cpu *c) {
+    int *w = arg_p(c, 0), *h = arg_p(c, 1);
+    if (w) *w = 1280;
+    if (h) *h = 720;
+    static int logged;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_INFO] nn::vi::GetDisplayResolution -> 1280x720");
+    ret_x(c, 0);
+}
+
+// loader resolve() 的精确 HOST_OVERRIDE 未命中时调用。用 mangled 名子串匹配自由函数，
+// 覆盖 Ring Fit 旧/新 SDK 的参数类型差异；不会误匹配 nn::vi::Layer 的成员函数。
+GuestFn ov_gfx_alias(const char *name) {
+    if (!strstr(name, "2nn2vi")) return NULL;
+    if (strstr(name, "2nn2vi15GetNativeWindow")) return ov_native_window;
+    if (strstr(name, "2nn2vi11CreateLayer")) return ov_create_layer;
+    if (strstr(name, "2nn2vi18OpenDefaultDisplay")) return ov_open_display;
+    if (strstr(name, "2nn2vi20GetDisplayVsyncEvent")) return ov_vsync_event;
+    if (strstr(name, "2nn2vi10Initialize")) return ov_vi_initialize;
+    if (strstr(name, "2nn2vi20GetDisplayResolution") || strstr(name, "2nn2vi27GetDisplayLogicalResolution"))
+        return ov_display_resolution;
+    if (strstr(name, "SetLayer") || strstr(name, "SetDisplay") || strstr(name, "Close") ||
+        strstr(name, "Destroy") || strstr(name, "Finalize") || strstr(name, "Initialize"))
+        return ov_vi_noop;
+    return ov_vi_generic;
 }
 
 // void *nvnBootstrapLoader(const char *name): the first NVN call

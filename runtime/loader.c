@@ -408,6 +408,12 @@ static Res resolve(Mod *m, uint32_t si, int jump) {
     } else if ((f = hostfn_override(name))) {
         r = (Res){hostfn_register(name, f), RES_OVERRIDE};
         mark_used(0, name);
+    } else if ((f = ov_gfx_alias(name))) {
+        // 《健身环大冒险》适配：Ring Fit 的 SDK 可能使用不同 mangled 名的 nn::vi 接口
+        // （例如 GetNativeWindow 旧版参数是 NativeWindowHandle* 而不是 void**）。
+        // 精确表未命中时按子串绑定到同一组安全实现，避免落到依赖 vi:u 服务的真实 SDK 代码。
+        r = (Res){hostfn_register(name, f), RES_OVERRIDE};
+        rt_log("[HLE_INFO] loader: %s bound by vi/nv alias", name);
     } else if (guest) {
         r = (Res){guest, RES_GUEST};
     } else if ((m->syms[si].info >> 4) == STB_WEAK) {
