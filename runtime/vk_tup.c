@@ -133,6 +133,14 @@ static int knob(const char *key) {   // test keys, unset by default
 // few compares. A 256-entry memo keyed by the shader pointer used to sit here; a town's few thousand fragment shaders
 // kept evicting each other, and most draws hashed their SPIR-V again.
 int vk_tup_role(const GfxShader *fs) {
+    // 《健身环大冒险》适配：ROLE_HASH 里的 5 个重建 pass 哈希（8a739994...、3860d1fb... 等）和 1 个
+    // 拷贝 shader 哈希都是按 XC3 的 SPIR-V 计算的。Ring Fit 的着色器哈希不同，匹配不会命中，但每个 draw
+    // 仍会白白计算 FNV 哈希；更稳妥的是直接停用，让游戏使用自己的时域重建和拷贝。日志只打印一次。
+    static int warned;
+    if (!__atomic_load_n(&warned, __ATOMIC_RELAXED) && !__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_WARN] XC3 temporal-upscale shader hashes disabled.");
+    return VK_TUP_NONE;
+    // ---- 以下为 XC3 原实现，保留作参考；为 Ring Fit 采集新哈希后再恢复 ----
     if (!fs) return VK_TUP_NONE;
     uint64_t h = gfx_shader_spirv_fnv(fs);
     int role = VK_TUP_NONE;

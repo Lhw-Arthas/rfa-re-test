@@ -729,7 +729,20 @@ static _Thread_local int ui_on_output, ui_in_rect;
 // ui_cam is the last camera block bound on the output target, 0 after a change of target.
 static _Thread_local uint64_t ui_cam;
 
+// 《健身环大冒险》适配：上面的 UI_BIND_RET / UI_BIND_LR / UI_CLIP_LR / UI_ROOT_LR 都是 XC3 main 模块的
+// 返回地址。Ring Fit 的界面绘制函数不同，继续比对会在每次 UBO 绑定时遍历 guest 调用栈，还可能误判并
+// 改写 UI 的变换矩阵；因此统一停用。日志只打印一次；原实现保留在下方，等为 Ring Fit 定位到新的界面
+// 绘制函数后再恢复。
+static int xc3_ui_fit_hooks_disabled(void) {
+    static int warned;
+    if (!__atomic_load_n(&warned, __ATOMIC_RELAXED) && !__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_WARN] XC3 UI-fit hooks disabled.");
+    return 1;
+}
+
 static void ui_note_target(const tex_t *t) {
+    // 《健身环大冒险》适配：不再根据 XC3 的输出目标尺寸记录 UI 状态。
+    if (xc3_ui_fit_hooks_disabled()) return;
     unsigned out[2], scene[2];
     res_sizes(out, scene);
     ui_on_output = t && t->d.width == out[0] && t->d.height == out[1];
@@ -875,6 +888,8 @@ static float ui_shift(uint64_t node, float lo, float hi, float k) {
 
 // The camera block (ui_cam): 4x4, bound by the same wrapper as the elements' transforms.
 static void ui_note_cam(const Cpu *c, int st, uint64_t addr, uint64_t size) {
+    // 《健身环大冒险》适配：不再依据 XC3 的返回地址记录 UI 相机矩阵。
+    if (xc3_ui_fit_hooks_disabled()) return;
     if (res_ui_fit() >= 1 || !ui_on_output || st != 0 || c->x[30] != UI_BIND_RET) return;
     ui_cam = size >= 0x40 ? addr : 0;
 }
@@ -882,7 +897,9 @@ static void ui_note_cam(const Cpu *c, int st, uint64_t addr, uint64_t size) {
 static void ui_fit(const Cpu *c, int st, uint64_t addr, uint64_t size) {
     static _Thread_local struct { uint64_t addr; float x; } done[64];
     float k = res_ui_fit();
-    if (k >= 1 || !ui_on_output || ui_in_rect || st != 0 || c->x[30] != UI_BIND_RET || size < 0x80 || size > 0x400 ||
+    // 《健身环大冒险》适配：保持游戏原生 UI 矩阵，不做超宽屏横向压缩。
+    if (xc3_ui_fit_hooks_disabled() || k >= 1 || !ui_on_output || ui_in_rect || st != 0 || c->x[30] != UI_BIND_RET ||
+        size < 0x80 || size > 0x400 ||
         ui_frame_lr(c->x[29]) != UI_BIND_LR)
         return;
     // The blocks are read as they are, as the uniform snapshots do: they lie in the game's memory.
@@ -917,7 +934,8 @@ static void ui_fit(const Cpu *c, int st, uint64_t addr, uint64_t size) {
 // A clipping pane's viewport or scissor (x, y, w, h in frame pixels) narrows about the frame's centre like the elements.
 static void ui_rect(const Cpu *c, float r[4], int viewport) {
     float k = res_ui_fit();
-    if (k >= 1 || !ui_on_output) return;
+    // 《健身环大冒险》适配：保持游戏原生的 viewport/scissor，不做超宽屏窄化。
+    if (xc3_ui_fit_hooks_disabled() || k >= 1 || !ui_on_output) return;
     unsigned out[2], scene[2];
     res_sizes(out, scene);
     if (r[0] <= 0 && r[2] >= (float)out[0]) {   // full width: the scene composite or the end of a clipping pane

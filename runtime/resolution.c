@@ -136,7 +136,24 @@ int res_heapdef_build(const void *in, size_t n, void **out, size_t *out_n) {
 void res_heapdef_served(void) {}
 
 void res_init(void) {
+    // 纯宿主侧配置照常解析（只读 xc3.ini / 环境变量，不碰 guest 内存），保证 res_sizes()/res_ui_fit()
+    // 在停用下面的 XC3 表补丁后仍有合法默认值（1920x1080，R.on 保持 0）。
     decide();
+    // 显式清掉 XC3 的 3D 渲染缩放与“已改写分辨率表”标记，避免 xc3.ini 里残留的 XC3_RENDER_SCALE
+    // 让 res_scene_on() 误判为启用缩放路径；R.on = 0 表示游戏保持自身分辨率。
+    R.scale = 0;
+    R.on = 0;
+    // 即使将来误把 XC3 补丁表重新接回构建，也在启动时强制关闭分辨率相关的补丁集。
+    // rt_patch_switch 只改宿主侧开关；没有补丁表时 rt_patch_set 返回 -1，这里是安全的空操作。
+    rt_patch_switch(rt_patch_set("scene"), 0);
+    rt_patch_switch(rt_patch_set("uifit"), 0);
+    rt_patch_switch(rt_patch_set("resbuf"), 0);
+    // 《健身环大冒险》适配：原逻辑会在 main+0x14dfd8c（2.2.1）/ main+0x119ec0c（1.0.0）搜索
+    // {1920,1080,1280,720} 并改写游戏的分辨率表，还会写入 scene/canvas/uifit 补丁页。这些地址只对 XC3 成立，
+    // Ring Fit 上可能写坏只读数据；因此整体停用，游戏保持自身分辨率，宿主窗口缩放与显示设置不受影响。
+    rt_log("[HLE_WARN] XC3 resolution table patch disabled for Ring Fit.");
+    return;
+    // ---- 以下为 XC3 原实现，保留作参考；为 Ring Fit 重新定位分辨率结构后再恢复 ----
     scene_scale();
     ui_canvas_init();   // the shipped canvas is right whatever the table holds
     rt_patch_switch(rt_patch_set("uifit"), 0);   // ui_fit_init turns it on once the resolution is in place

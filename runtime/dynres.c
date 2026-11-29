@@ -29,6 +29,15 @@ static struct {
 } D = {.cfg_seen = ~0u};
 
 int dynres_on(void) {
+    // 《健身环大冒险》适配：动态分辨率依赖 XC3 每帧 4 次 timestamp report 的配对时序，并用
+    // GAME_BUDGET_NS = 1e9/60 伪造 60fps 预算来驱动游戏自己的降分辨率。Ring Fit 没有这套结构，
+    // 继续运行会误改计时数据，因此直接关闭；调用方会保留游戏原始的 GPU 计时上报。
+    // 日志只打印一次（本函数可能每帧被调用），避免刷屏。
+    static int warned;
+    if (!__atomic_load_n(&warned, __ATOMIC_RELAXED) && !__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_WARN] XC3 dynamic resolution disabled for Ring Fit.");
+    return 0;
+    // ---- 以下为 XC3 原实现，保留作参考；为 Ring Fit 接入动态分辨率后再恢复 ----
     unsigned v = cfg_version();
     if (v != D.cfg_seen) {
         D.cfg_seen = v;

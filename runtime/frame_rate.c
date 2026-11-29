@@ -55,6 +55,17 @@ static uint64_t last_ns;
 static double samples[STEP_SAMPLES];
 static unsigned sample_count, sample_next;
 
+// 《健身环大冒险》适配：本文件里的 XC3 地址（vsync 计数 main+0x1b42db0、actor 世界链
+// main+0x4728538 / main+0x3add238、剧情事件播放器 main+0x334a34、play-report main+0x1b4d688）
+// 全部停用。返回 1 时调用方直接走安全的默认路径，不再读取 Ring Fit 的 guest 内存，避免误判
+// “过场/剧情播放中”而把帧率锁到 30FPS。日志只打印一次，避免每帧刷屏。
+static int xc3_frame_rate_hooks_disabled(void) {
+    static int warned;
+    if (!__atomic_load_n(&warned, __ATOMIC_RELAXED) && !__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_WARN] XC3 frame_rate memory hooks disabled.");
+    return 1;
+}
+
 static void step_store(float seconds) {
     step_now = seconds;
     float ratio = seconds * 30.0f;
@@ -79,6 +90,8 @@ static void vsyncs_store(void) {
 }
 
 static int vsyncs_find(void) {
+    // 《健身环大冒险》适配：不读取 XC3 的 vsync 计数地址，返回 0 表示保留游戏自己的整帧步进。
+    if (xc3_frame_rate_hooks_disabled()) return 0;
     uint32_t v;
     if (!plat_mem_read(MOD_MAIN_BASE + 0x1b42db0, &v, sizeof v) || (v != 0xffffffffu && v != 2)) return 0;
     vsyncs_word = (_Atomic uint32_t *)(uintptr_t)(MOD_MAIN_BASE + 0x1b42db0);
@@ -86,6 +99,9 @@ static int vsyncs_find(void) {
 }
 
 void frame_step_init(void) {
+    // 《健身环大冒险》适配：XC3 的 vsync/补丁页初始化整体停用；limit 等宿主设置由
+    // frame_limit_live() 在每帧按需读取，不依赖这里。
+    if (xc3_frame_rate_hooks_disabled()) return;
     int realtime = rt_patch_set("realtime");
     if (!vsyncs_find()) {
         rt_log("frame rate: the vsync count is not at main+0x1b42db0; shipping 30 fps whole-vsync steps");
@@ -196,6 +212,8 @@ static uint64_t read_ptr(uint64_t a) {
 // 1.2.1: [main+0x4728538] (1.4.3: [main+0x3add238]) +0x1e8 scene, its component 13 lists the resident actors; the one
 // named "Player" has its position at +0x2b4 (MacNativeGames world_survey.c, game_version.h XC3_GAME_V121/V143).
 static int player_pos(float xyz[3]) {
+    // 《健身环大冒险》适配：不遍历 XC3 的 scene/actor 链，XC3_SPEED_PROBE 的速度行保持为空。
+    if (xc3_frame_rate_hooks_disabled()) return 0;
     uint64_t module = read_ptr(MOD_MAIN_BASE + (RT_V143 ? 0x3add238 : 0x4728538)), scene = module ? read_ptr(module + 0x1e8) : 0;
     int32_t count = 0;
     if (!scene || !read_guest(scene + 0x50, &count, 4) || count < 14 || count > 256) return 0;
@@ -279,6 +297,10 @@ static void world_clock(double dt, double step) {
 static int cut_on = -1;
 
 static int cutscene(void) {
+    // 《健身环大冒险》适配：原实现会读补丁页 +0x70/+0x78、main+0x1b4d688 的 play-report 和
+    // main+0x334a34 的事件播放器来判定“过场/剧情”，这些全是 XC3 地址。停用后永远返回 0，
+    // 帧率保持玩家设置的 limit，不会误锁 30FPS。
+    if (xc3_frame_rate_hooks_disabled()) return 0;
     if (cut_on < 0) cut_on = !(cfg_get("XC3_CUTSCENE_30") && !cfg_bool("XC3_CUTSCENE_30"));
     if (!cut_on || !step_word) return 0;
     uint64_t obj = 0;
