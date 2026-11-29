@@ -16,7 +16,10 @@
 #define ST_FREE 0u
 #define ST_STACK 0xBu
 #define PERM_RW 3u
-#define PROGRAM_ID 0x010074f013262000ull   // XC3
+// 《健身环大冒险》1.2.0 的 Title ID（与 fs_host.c 的 RINGFIT_APPLICATION_ID 保持一致）。
+// 来源：../rom/exefs/main.npdm 的 ACID/ACI0 头（小端字节 00 40 C2 08 F0 2F 00 01）。
+// svcGetInfo(InfoType 18 = ProgramId) 返回它，游戏据此确认“自己是谁”；错误的值会影响存档与内容判断。
+#define PROGRAM_ID 0x01002FF008C24000ull
 
 static uint64_t g_svcs;
 void (*volatile svc_test_exit_hook)(unsigned code);
@@ -118,7 +121,17 @@ static void get_info(Cpu *c, uint64_t pc) {
     case 11:                                    // random entropy
         if (!plat_random(&v, sizeof v)) rt_fatal("GetInfo 11: no random bytes from the system");
         break;
-    case 18: v = PROGRAM_ID; break;
+    case 18:
+        // 《健身环大冒险》适配：打印一次 ProgramId，方便从日志确认游戏读到的是 Ring Fit 的 Title ID。
+        // 该 case 可能被多个线程调用，用原子“先读后写”保证只打印一次。
+        v = PROGRAM_ID;
+        {
+            static int warned;
+            if (!__atomic_load_n(&warned, __ATOMIC_RELAXED) && !__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED))
+                rt_log("svc: GetInfo(ProgramId) = %#llx (Ring Fit Adventure 1.2.0)",
+                       (unsigned long long)PROGRAM_ID);
+        }
+        break;
     case 20: v = user_exception_context(); break;   // the SDK keeps e.g. the dying message at +0x1C0
     case 23: v = 1; break;
     default: {

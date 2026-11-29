@@ -37,15 +37,21 @@ from pathlib import Path
 WIN = os.name == 'nt'
 EXE = '.exe' if WIN else ''
 UCRT = Path(r'C:\msys64\ucrt64\bin')
-SUPPORTED = ('2.2.1',)   # updates the installer builds; the check identifies the player's by hash
-BASE = '1.0.0'           # the base game's version, checked by hash too
-GAME_EXE = 'xc3' + EXE   # the game's name in the install folder
-APP_ID = 0x010074F013262000   # XC3; its add-on content has title ids APP_ID + 0x1000 + index
+# 《健身环大冒险》适配：安装器当前只构建 1.2.0 更新版。
+# BASE 是基础游戏的版本（Ring Fit 基础版 1.0.0），SUPPORTED 是安装器支持并会构建的更新版本；
+# 两者都用 tools/data/expected-xc3-<version>.json 的哈希来识别玩家自己的文件。
+# 注意：这两个 JSON 目前仍是 XC3 的基准数据，必须先为 Ring Fit 重新生成（1.0.0 与 1.2.0），
+# 结构参照 tools/data/expected-xc3-2.2.1.json；哈希取自 Ring Fit 自己的 exefs/romfs。
+# 在 expected-xc3-1.2.0.json 出现之前，安装器的 check 步骤会报 check.release_incomplete。
+SUPPORTED = ('1.2.0',)   # Ring Fit Adventure 1.2.0（原 XC3 2.2.1 已移除）
+BASE = '1.0.0'           # Ring Fit Adventure 基础版 1.0.0
+GAME_EXE = 'xc3' + EXE   # 暂保留原可执行文件名，避免牵动构建/发布脚本；后续可统一改名
+APP_ID = 0x01002FF008C24000   # Ring Fit Adventure 1.2.0；追加内容 ID = APP_ID + 0x1000 + index
 TOOLS_FALLBACK = Path(__file__).resolve().parent.parent.parent.parent / 'totk-pc-recomp'
 
 
 def version_tag(version):
-    """'2.2.1' -> 'upd': the version name of build_game.py (its generated/ and build/ folders)."""
+    """'1.2.0' -> 'upd': the version name of build_game.py (its generated/ and build/ folders)."""
     return 'upd'
 
 

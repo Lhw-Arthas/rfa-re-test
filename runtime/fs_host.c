@@ -28,7 +28,13 @@
 #include "prompts.h"
 #include "romfs_path.h"
 
-#define XC3_APPLICATION_ID 0x010074f013262000ull   // XC3 (the name stays to keep the diff against XC3 Recomp small)
+// 《健身环大冒险》1.2.0 的 Application/Title ID。
+// 来源：../rom/exefs/main.npdm 的 ACID 头 title_id_min/title_id_max 与 ACI0 头 title_id，
+// 小端字节为 00 40 C2 08 F0 2F 00 01，即 0x01002FF008C24000。
+// 用途：nn::fs 的 MountSaveData / MountSaveDataReadOnly 与 IsSaveDataExisting 用它识别“本作”的存档；
+// 传入其他 Title ID 时按“其他作品”处理（数据联动奖励的存档在本 host 上不存在）。
+// 追加内容（AOC）的 Title ID = 本值 + 0x1000 + index。
+#define RINGFIT_APPLICATION_ID 0x01002FF008C24000ull
 #define FILE_BASE 0x200000000ull
 #define DIR_BASE 0x300000000ull
 #define NFILES 1024
@@ -588,7 +594,7 @@ static uint32_t mount_save(const char *name, const uint64_t *uid) {
 
 static uint8_t save_exists(uint64_t application, const uint64_t *uid) {
     ready();
-    return application == XC3_APPLICATION_ID && my_uid(uid);
+    return application == RINGFIT_APPLICATION_ID && my_uid(uid);
 }
 
 // Other titles' save data (data-link bonuses) is not present on this host.
@@ -1062,7 +1068,7 @@ static void ov_set_allocator(Cpu *c) { (void)c; }
 // Result EnsureSaveData(const Uid &): the save directory is created on mount, so there is nothing to make ahead.
 static void ov_ensure_save(Cpu *c) { ret_x(c, my_uid(arg_p(c, 0)) ? 0 : FS_R_TARGET_NOT_FOUND); }
 // bool IsSaveDataExisting(const Uid &): the overload for the calling application.
-static void ov_save_exists_own(Cpu *c) { ret_x(c, save_exists(XC3_APPLICATION_ID, arg_p(c, 0))); }
+static void ov_save_exists_own(Cpu *c) { ret_x(c, save_exists(RINGFIT_APPLICATION_ID, arg_p(c, 0))); }
 #undef I32
 #undef I64
 
@@ -1494,7 +1500,7 @@ static void probe_save_tx(const uint64_t *uid) {
     committed = gen;
 
     // the read-only mount shows the committed save and refuses changes
-    CHECK(tx_write(a, 99) && RES(S_MOUNT_SAVE_RO, U("ro"), XC3_APPLICATION_ID, U(uid)) == 0 &&
+    CHECK(tx_write(a, 99) && RES(S_MOUNT_SAVE_RO, U("ro"), RINGFIT_APPLICATION_ID, U(uid)) == 0 &&
           tx_read("ro:/tx_a.sav") == committed && RES(S_OPEN_FILE, U(&h), U("ro:/tx_a.sav"), FS_OPEN_WRITE) ==
           FS_R_UNSUPPORTED_OPEN && RES(S_CREATE_FILE, U("ro:/x"), 0) == FS_R_UNSUPPORTED_OPEN &&
           RES(S_RENAME_FILE, U("save:/tx_a.sav"), U("ro:/y")) == FS_R_INVALID_PATH, "MountSaveDataReadOnly");
@@ -1525,9 +1531,9 @@ static void probe_storage(void) {
     CHECK(RES(S_MOUNT_SAVE, U("save"), U(other)) == FS_R_TARGET_NOT_FOUND, "MountSaveData for another user");
     CHECK(RES(S_MOUNT_SAVE, U("save"), U(uid)) == 0, "MountSaveData");
     CHECK(RES(S_MOUNT_SAVE, U("save"), U(uid)) == FS_R_ALREADY_EXISTS, "MountSaveData twice");
-    CHECK((CALL(S_SAVE_EXISTS, XC3_APPLICATION_ID, U(uid)) & 0xff) == 1 &&
-          (CALL(S_SAVE_EXISTS, XC3_APPLICATION_ID + 0x1000, U(uid)) & 0xff) == 0, "IsSaveDataExisting");
-    CHECK(RES(S_MOUNT_SAVE_RO, U("other"), XC3_APPLICATION_ID + 0x1000, U(uid)) == FS_R_TARGET_NOT_FOUND,
+    CHECK((CALL(S_SAVE_EXISTS, RINGFIT_APPLICATION_ID, U(uid)) & 0xff) == 1 &&
+          (CALL(S_SAVE_EXISTS, RINGFIT_APPLICATION_ID + 0x1000, U(uid)) & 0xff) == 0, "IsSaveDataExisting");
+    CHECK(RES(S_MOUNT_SAVE_RO, U("other"), RINGFIT_APPLICATION_ID + 0x1000, U(uid)) == FS_R_TARGET_NOT_FOUND,
           "MountSaveDataReadOnly of another title");
     CHECK(!fs_save_busy(), "idle at start");
 
