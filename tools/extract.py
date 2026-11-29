@@ -15,28 +15,51 @@ printed.
 """
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import tomllib
-from pathlib import Path
+import zipfile
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
 VENDOR = ROOT / 'tools' / 'vendor' / 'macnativegames'
 # The vendored scripts import each other by bare module name, so their directory goes on the path before importing them.
 sys.path.insert(0, str(VENDOR))
 from extract_exefs import (common_tickets, container_entries, load_keys, nca_inventory,  # noqa: E402
-                           record_offset, require)
+                           read_nca_header, record_offset, require)
 from package_select import program_nca  # noqa: E402
 from extract_romfs import index_romfs  # noqa: E402
 from extract_update_romfs import copy_range, hactool_prod_keys  # noqa: E402
 
 DATA = ROOT / 'tools' / 'data'
 EXEFS_CODE = ('main', 'sdk', 'subsdk0', 'rtld')
+
+# 《健身环大冒险》适配：Switch 系统共享字体数据 NCA。Title ID 来自 pineapple-src 的
+# ns/platform_service_manager.h（FontArchives）；0810=扩展，0811=标准，0812=韩文，
+# 0813=繁体中文，0814=简体中文（同时含 org 与 ext 两个字库）。0815/0816 不是字体档案。
+# 输出名同时用于 fonts/<name>.ttf（解密后的 TTF）和 shared-fonts/<序号>-<name>.bfttf（key=0 BFTTF，运行时直接读取）。
+SHARED_FONTS = (
+    ('standard', '0100000000000811', 'nintendo_udsg-r_std_003.bfttf'),
+    ('chinese-simplified', '0100000000000814', 'nintendo_udsg-r_org_zh-cn_003.bfttf'),
+    ('chinese-simplified-extension', '0100000000000814', 'nintendo_udsg-r_ext_zh-cn_003.bfttf'),
+    ('chinese-traditional', '0100000000000813', 'nintendo_udjxh-db_zh-tw_003.bfttf'),
+    ('korean', '0100000000000812', 'nintendo_udsg-r_ko_003.bfttf'),
+    ('nintendo-extension', '0100000000000810', 'nintendo_ext_003.bfttf'),
+)
+SHARED_FONT_NAMES = tuple(name for name, _, _ in SHARED_FONTS)
+SHARED_FONT_TITLES = tuple(sorted({title for _, title, _ in SHARED_FONTS}))
+# runtime/ipc_pl.c 的 pl:u 后端按 SharedFontType 序号读取 shared-fonts/<序号>-<name>.bfttf，
+# runtime/ov_system.c 的 nn::pl 覆盖也使用同一份共享内存；顺序必须与上面 SHARED_FONTS 一致
+# （0=标准、1=简中、2=简中扩展、3=繁中、4=韩文、5=扩展）。
+SHARED_FONT_BFTTF = tuple(f'{index}-{name}.bfttf' for index, (name, _, _) in enumerate(SHARED_FONTS))
+BFTTF_MAGIC = 0x7f9a0218   # BFTTF 明文首字：密文首字 XOR 该值得到 32 位头密钥
 LONG_HEX = re.compile(r'[0-9A-Fa-f]{32,}')
 # hactool prints three RSA signature lines: the NCA's two and the ACID's in the NPDM. They say nothing about the data,
 # and a clang build reads all three as (FAIL) on genuine files: the multiply assembly in the bundled mbedtls (bn_mul.h,
@@ -204,6 +227,187 @@ def run_hactool(command, environment):
     """(exit code, stdout and stderr with long hex strings removed). hactool prints UTF-8 (its manifest)."""
     completed = subprocess.run(command, env=environment, capture_output=True, encoding='utf-8', errors='replace')
     return completed.returncode, LONG_HEX.sub('<hex removed>', completed.stdout + completed.stderr)
+
+
+# ---- 安装器：从 Switch 固件提取 6 个系统共享字体 ------------------------------------------------
+def _nca_header_bytes(raw, size, keys):
+    """前 0xc00 字节解密为 NCA 头；不是 NCA、尺寸不符或 prod.keys 不对时返回 None。"""
+    if len(raw) < 0xc00:
+        return None
+    try:
+        return read_nca_header(io.BytesIO(raw), 0, size, keys)
+    except ValueError:
+        return None
+
+
+def _firmware_nca_sources(firmware, keys, work, log):
+    """扫描固件目录或 .zip，返回 {Title ID: NCA 路径}；只保留系统共享字体 data NCA。
+    目录既支持解包固件（任意层级 .nca / 00），也支持模拟器的 registered/ 目录。"""
+    wanted = set(SHARED_FONT_TITLES)
+    found = {}
+
+    if firmware.is_dir():
+        root = firmware / 'registered' if (firmware / 'registered').is_dir() else firmware
+        for path in sorted(root.rglob('*')):
+            if not path.is_file() or (path.suffix.lower() != '.nca' and path.name != '00'):
+                continue
+            try:
+                with path.open('rb') as f:
+                    raw = f.read(0xc00)
+                size = path.stat().st_size
+                hdr = _nca_header_bytes(raw, size, keys)
+                if not hdr or hdr[0x200:0x204] != b'NCA3':
+                    continue
+                title = f'{struct.unpack_from("<Q", hdr, 0x210)[0]:016x}'
+                if hdr[0x205] == 4 and title in wanted:
+                    if title in found:
+                        log(f'字体: 固件里 {title} 出现多次，使用第一个')
+                    else:
+                        found[title] = path
+            except (OSError, ValueError):
+                continue
+        return found
+
+    if firmware.is_file() and zipfile.is_zipfile(firmware):
+        nca_dir = work / 'nca'
+        nca_dir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(firmware) as zf:
+            for info in zf.infolist():
+                # zip 可能由 Windows 工具创建，成员名里带反斜杠；统一成 / 后再取文件名。
+                member = info.filename.replace('\\', '/')
+                base = PurePosixPath(member).name
+                if info.is_dir() or (not member.lower().endswith('.nca') and base != '00'):
+                    continue
+                try:
+                    with zf.open(info) as f:
+                        raw = f.read(0xc00)
+                    hdr = _nca_header_bytes(raw, info.file_size, keys)
+                    if not hdr or hdr[0x200:0x204] != b'NCA3':
+                        continue
+                    title = f'{struct.unpack_from("<Q", hdr, 0x210)[0]:016x}'
+                    if hdr[0x205] != 4 or title not in wanted:
+                        continue
+                    if title in found:
+                        log(f'字体: 固件里 {title} 出现多次，使用第一个')
+                        continue
+                    dst = nca_dir / f'{title}.nca'
+                    with zf.open(info) as src, dst.open('wb') as out:
+                        shutil.copyfileobj(src, out, 8 << 20)
+                    found[title] = dst
+                except (OSError, ValueError):
+                    continue
+        return found
+    raise ValueError(f'固件必须是目录或 .zip 文件：{firmware}')
+
+
+def _bfttf_to_ttf(data, source):
+    """BFTTF 是 8 字节加密头 + 与头密钥异或的 sfnt 负载。
+
+    解密头得到 32 位密钥与负载长度，再按大端字密钥解密负载；返回游戏/运行时可直接使用的
+    标准 TrueType/OpenType 字节。只解密头、原样保留负载会把密文当成 TTF，游戏读取会失败。
+    """
+    if len(data) < 12:
+        raise ValueError(f'{source} 太短，不是 BFTTF 字体')
+    magic, size = struct.unpack_from('>II', data, 0)
+    key = magic ^ BFTTF_MAGIC
+    decoded = size ^ key
+    if decoded + 8 != len(data) or decoded < 12:
+        raise ValueError(f'{source} 的 BFTTF 长度不匹配')
+    key_bytes = key.to_bytes(4, 'big')
+    ttf = bytes(b ^ key_bytes[i & 3] for i, b in enumerate(data[8:8 + decoded]))
+    first = struct.unpack_from('>I', ttf, 0)[0]
+    if first not in (0x00010000, 0x4f54544f):
+        raise ValueError(f'{source} 的 BFTTF 负载不是 TrueType/OpenType')
+    return ttf
+
+
+def extract_shared_fonts(firmware, keys_path, hactool, output, work, log=say):
+    """用 hactool 从固件提取 6 个系统共享字体，同时写出两份产物：
+
+    - output/<name>.ttf：解密 8 字节 BFTTF 头和负载后的标准 TrueType/OpenType 字体；
+    - output 同级的 shared-fonts/<序号>-<name>.bfttf：key=0 BFTTF（8 字节头 + 明文 TTF），
+      runtime/ipc_pl.c 直接把该条目放进共享内存，Address=条目+8 即 TTF 起点。
+
+    firmware: 解包固件目录或固件 .zip；keys_path: prod.keys；hactool: 随安装器分发的 hactool；
+    output: 安装目录的 fonts/；work: 临时目录（失败时保留 logs/ 供诊断，调用方负责清理）。
+    失败抛 ValueError（中文说明），成功返回 manifest 的 fonts 列表。"""
+    firmware, keys_path, hactool = Path(firmware), Path(keys_path), Path(hactool)
+    output, work = Path(output), Path(work)
+    if not firmware.exists():
+        raise ValueError(f'固件路径不存在：{firmware}')
+    if not keys_path.is_file():
+        raise ValueError(f'找不到 prod.keys：{keys_path}')
+    if not hactool.is_file():
+        raise ValueError(f'安装器目录里找不到 hactool：{hactool}')
+    keys = load_keys(keys_path)
+    if 'header_key' not in keys:
+        raise ValueError('prod.keys 缺少 header_key，无法读取固件 NCA 头')
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    found = _firmware_nca_sources(firmware, keys, work, log)
+    missing = sorted(set(SHARED_FONT_TITLES) - found.keys())
+    if missing:
+        raise ValueError('固件缺少共享字体 NCA：' + ', '.join(missing) +
+                         '；请确认固件完整、prod.keys 与固件匹配，或留空跳过。')
+
+    hactool_keys = work / 'hactool.keys'
+    hactool_prod_keys(keys_path, hactool_keys)
+    stage, logs = work / 'fonts', work / 'logs'
+    stage.mkdir()
+    logs.mkdir()
+    stage_shared = work / 'shared-fonts'
+    stage_shared.mkdir()
+
+    romfs_cache = {}
+    report = []
+    for index, (name, title, bfttf_name) in enumerate(SHARED_FONTS):
+        romfs = romfs_cache.get(title)
+        if romfs is None:
+            romfs = work / 'romfs' / title
+            # 只建父目录：hactool 的 --romfsdir 会自己创建目标目录（与 tools/extract_xc3.py 的用法一致）。
+            romfs.parent.mkdir(parents=True, exist_ok=True)
+            command = [str(hactool), '-y', '--disablekeywarns', '--suppresskeys', '-k', str(hactool_keys),
+                       f'--romfsdir={romfs}', str(found[title])]
+            code, text = run_hactool(command, dict(os.environ))
+            log_path = logs / f'{title}.log'
+            log_path.write_text(text, encoding='utf-8')
+            # 与 merge_romfs 相同的判定：签名行在 clang 版 hactool 里会误报 FAIL，先剔除；其余 FAIL/Error 才是真失败。
+            checked = '\n'.join(line for line in text.splitlines() if not UNSIGNED.match(line))
+            if code or HACTOOL_ERROR.search(checked) or not romfs.is_dir():
+                raise ValueError(f'hactool 提取 {title} 失败（NCA 校验未通过），日志 {log_path}')
+            romfs_cache[title] = romfs
+
+        match = next(romfs.rglob(bfttf_name), None)
+        if match is None:
+            raise ValueError(f'{title} 的 RomFS 中找不到 {bfttf_name}')
+        data = match.read_bytes()
+        ttf = _bfttf_to_ttf(data, match)
+        out = stage / f'{name}.ttf'
+        out.write_bytes(ttf)
+        # 运行时（runtime/ipc_pl.c）把字体放进共享内存时使用 key=0 的规范 BFTTF：
+        # word0=0x7f9a0218，word1=明文长度，随后直接是明文 TTF。这样 ov_bfttf_size() 能正常
+        # 解析，Address=条目+8 也正好是 TTF 起点，不需要游戏再做任何解密。
+        shared = struct.pack('>II', BFTTF_MAGIC, len(ttf)) + ttf
+        (stage_shared / f'{index}-{name}.bfttf').write_bytes(shared)
+        report.append(dict(type=name, title_id=title, file=bfttf_name, ttf_bytes=len(ttf), ttf_sha256=sha256(out),
+                           bfttf_bytes=len(shared), bfttf_sha256=hashlib.sha256(shared).hexdigest()))
+        log(f'字体: {name}.ttf <- {title}/{bfttf_name} ({len(ttf)} bytes)')
+
+    manifest = dict(format=2, firmware=str(firmware), fonts=report)
+    (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + '\n',
+                                         encoding='utf-8')
+    # 两份产物都先写进 work，最后才替换安装目录，避免中途失败留下半套字体。
+    for path in (output, output.parent / 'shared-fonts'):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        elif path.exists() or path.is_symlink():
+            path.unlink()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(stage), str(output))
+    shutil.move(str(stage_shared), str(output.parent / 'shared-fonts'))
+    hactool_keys.unlink(missing_ok=True)   # 临时 hactool key 副本不留在安装/临时目录
+    return report
 
 
 def damaged_merge_input(hactool, hactool_keys, environment, base, update, base_nca, log_path):

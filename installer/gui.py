@@ -51,7 +51,7 @@ class App:
         self.run_args = run_args or {}   # extra CLI options for tests: temp, verify
         self.log_entries = []            # events and raw lines of the run, rendered by render_log
         self.bound = []                  # (widget, option, id, params) retranslated on a language switch
-        self.vars = {n: tk.StringVar() for n in ('base', 'update', 'dlc', 'keys', 'dest')}
+        self.vars = {n: tk.StringVar() for n in ('base', 'update', 'dlc', 'keys', 'firmware', 'dest')}
         self.vars['lang'] = tk.StringVar()
         self.lang_code = default_game_language(ui_lang)
         self.screen = None
@@ -185,8 +185,10 @@ class App:
         grid = ttk.Frame(f)
         grid.pack(fill='x')
         grid.columnconfigure(1, weight=1)
+        # firmware 行使用字面文本：它是《健身环大冒险》新增的可选项，未进旧版 en/ru 文本表。
         rows = (('base', 'ui.base', 'ui.pick_game'), ('update', 'ui.update', 'ui.pick_update'),
-                ('dlc', 'ui.dlc', 'ui.pick_dlc'), ('keys', 'ui.keys', 'ui.pick_keys'))
+                ('dlc', 'ui.dlc', 'ui.pick_dlc'), ('keys', 'ui.keys', 'ui.pick_keys'),
+                ('firmware', 'Firmware (optional)', 'Choose Switch firmware folder or .zip'))
         self.form_rows = {}
         for i, (name, label_id, pick_id) in enumerate(rows):
             lab = self.label(grid, label_id)
@@ -265,7 +267,8 @@ class App:
 
     def form(self):
         return Form(base=self.vars['base'].get(), update=self.vars['update'].get(), dlc=self.vars['dlc'].get(),
-                    keys=self.vars['keys'].get(), lang=self.selected_lang(), dest=self.vars['dest'].get())
+                    keys=self.vars['keys'].get(), firmware=self.vars['firmware'].get(), lang=self.selected_lang(),
+                    dest=self.vars['dest'].get())
 
     def refresh_form(self):
         form = self.form()
@@ -284,6 +287,15 @@ class App:
             types = [(self.cat('ui.type_nsp'), '*.nsp'), (self.cat('ui.type_all'), '*.*')]
         if name == 'keys':
             types = [(self.cat('ui.type_keys'), '*.keys'), (self.cat('ui.type_all'), '*.*')]
+        if name == 'firmware':   # 固件可以是解包目录，也可以是包含 NCA 的 .zip；先选目录，取消后再选 zip
+            title = self.cat(pick_id) if self.cat.has(pick_id) else pick_id
+            path = filedialog.askdirectory(title=title, mustexist=True)
+            if not path:
+                ztypes = [('Firmware .zip', '*.zip'), (self.cat('ui.type_all'), '*.*')]
+                path = filedialog.askopenfilename(title=title, filetypes=ztypes)
+            if path:
+                self.vars[name].set(os.path.normpath(path))
+            return
         if name == 'dlc':   # every add-on is a file of its own: the dialog takes several, the field lists them
             paths = filedialog.askopenfilenames(title=self.cat(pick_id), filetypes=types)
             if isinstance(paths, str):   # some Tk builds on Linux return the Tcl list as one string

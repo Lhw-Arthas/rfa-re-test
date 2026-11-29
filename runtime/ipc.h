@@ -43,6 +43,16 @@ typedef void (*IpcHandler)(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
 // 它再通过 CreateAppletResource 返回 IAppletResource 子会话。
 void hid_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
 
+// 《健身环大冒险》适配：pl:u 平台共享字体后端（ipc_pl.c）。
+// 共享内存里依次放 6 个 key=0 的 BFTTF 条目（8 字节头 + 明文 TTF），
+// offset 已跳过头部，size 是明文 TTF 字节数；缺失字体用最小合法 TTF 占位。
+#define PL_SHARED_FONT_COUNT 6u
+#define PL_SHARED_FONT_MEM_SIZE 0x1100000u
+void pl_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
+const uint8_t *pl_shared_font_memory(uint64_t *size);   // guest 可见的整个共享内存
+int pl_shared_font_region(unsigned type, uint32_t *offset, uint32_t *size);   // 0..5 -> 明文 TTF 区域
+uint32_t pl_shared_font_handle(void);                   // 新的 KERN_TMEM copy handle，调用方负责响应/关闭
+
 // One server object. Every kernel handle to it (the first one, CloneCurrentObject copies) holds a reference; the
 // last CloseHandle calls close(state).
 struct IpcSession {

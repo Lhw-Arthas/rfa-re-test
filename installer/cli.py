@@ -1,5 +1,5 @@
-"""Command line: python -m installer --base FILE --update FILE --keys FILE [--dlc FILE ...] --lang CODE --dest DIR
-                                     [--root DIR] [--temp DIR] [--verify]
+"""Command line: python -m installer --base FILE --update FILE --keys FILE [--dlc FILE ...] [--firmware DIR|ZIP]
+                                     --lang CODE --dest DIR [--root DIR] [--temp DIR] [--verify]
 
 A first install needs every option. On a folder with xc3-install.json (resume after a cancel or failure, or update
 with a newer release) only --dest is needed: --lang defaults to the recorded language, and the game files are needed
@@ -49,6 +49,8 @@ def main(argv=None):
     ap.add_argument('--update', type=Path, help='2.2.1 update NSP')
     ap.add_argument('--dlc', type=Path, nargs='*', help='add-on content NSPs (optional)')
     ap.add_argument('--keys', type=Path, help='prod.keys')
+    ap.add_argument('--firmware', type=Path,
+                    help='optional Switch firmware directory or .zip for system shared fonts (used at cleanup)')
     ap.add_argument('--lang', help='game language, a Switch language code (en-US, en-GB, ja, de, ru, ...)')
     ap.add_argument('--dest', type=Path, required=True, help='install folder')
     ap.add_argument('--root', type=Path, help='release folder or repository (default: the folder above installer/)')

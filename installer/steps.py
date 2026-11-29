@@ -6,7 +6,8 @@ bundled hactool; lift and compile run the bundled Python on recomp/gen.py and to
 with the bundled clang (hostcheck.c).
 
 Install folder: exefs/, romfs/ (romfs.bin, index.json), aoc/<index>/ (the add-on content's RomFS), profile/, xc3.exe
-and its DLLs, romfs-index.bin, xc3_xlate.exe, shader-prepared.bin, shader-cache/, xc3.ini, xc3-install.json.
+and its DLLs, romfs-index.bin, xc3_xlate.exe, shader-prepared.bin, shader-cache/, fonts/ + shared-fonts/ (when a
+firmware was chosen), xc3.ini, xc3-install.json.
 Temp folder (<temp>/<dest name>-<hash>): check/ (ExeFS of both inputs, the host check), gen/ (C), build/ (objects),
 logs/ (kept by the cleanup).
 """
@@ -238,7 +239,8 @@ class Check(Step):
             raise InstallError('check.lang_missing')
         if lang not in ini.LANGUAGES:
             raise InstallError('check.lang_unknown', lang=lang, known=', '.join(ini.LANGUAGES))
-        if lang in ini.NEED_SHARED_FONTS:
+        # 选择了固件时，cleanup 会提取系统字体；旧警告（“安装器不提取字体”）只在没有固件时保留。
+        if lang in ini.NEED_SHARED_FONTS and not getattr(ctx.options, 'firmware', None):
             rep.warning('warn.lang_needs_fonts', lang=lang)
         ctx.lang = lang
         ctx.temp.mkdir(parents=True, exist_ok=True)
@@ -825,6 +827,65 @@ class Prepare(Step):
 
 # ---- 6. clean up
 
+def fonts_ready(folder, firmware=None):
+    """安装目录字体是否齐全：fonts/ 里 6 个 .ttf，且 shared-fonts/ 里 6 个运行时直接读取的 .bfttf。
+    给出 firmware 时还要求 manifest 记录的是同一个固件，换固件后会重新提取。"""
+    if not all((folder / f'{name}.ttf').is_file() for name in extract.SHARED_FONT_NAMES):
+        return False
+    shared = folder.parent / 'shared-fonts'
+    if not all((shared / name).is_file() for name in extract.SHARED_FONT_BFTTF):
+        return False
+    if firmware is None:
+        return True
+    try:
+        manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(manifest, dict):   # 损坏/手改的 manifest 不能让安装失败
+        return False
+    return manifest.get('firmware') == str(Path(firmware))
+
+
+def ensure_shared_fonts(ctx):
+    """《健身环大冒险》适配：可选地从玩家选择的 Switch 固件提取 6 个共享字体。
+    字体只影响需要系统字库的文字；缺失时通过 warning 事件给出中文提示并继续，绝不因此让安装失败。
+    注意：这里不能用 print 输出，stdout 是安装器的 JSON 事件协议，GUI/测试会把杂行当成 stray。"""
+    rep = ctx.reporter
+    firmware = getattr(ctx.options, 'firmware', None)
+    fonts = ctx.dest / 'fonts'
+    if not firmware:
+        if not fonts_ready(fonts):
+            rep.warning('字体: 未选择 Switch 固件目录/固件 zip，已跳过系统共享字体提取；需要系统字体的文字可能不显示。'
+                        '可重新运行安装器并在固件一栏选择固件来补齐。')
+        return
+    firmware = Path(firmware)
+    if fonts_ready(fonts, firmware):
+        rep.log(f'fonts: {fonts} already holds the six fonts for {firmware}; skipping')
+        return
+    keys = getattr(ctx.options, 'keys', None)
+    if not keys:
+        rep.warning('字体: 已选择固件但未提供 prod.keys，已跳过系统共享字体提取。')
+        return
+    rep.log(f'fonts: extracting from {firmware} with hactool')
+    try:
+        # log 必须走 rep.log：extract_shared_fonts 默认的 say() 会 print 到 stdout，破坏 JSON 事件流。
+        report = extract.extract_shared_fonts(firmware, Path(keys), ctx.layout.hactool, fonts,
+                                              ctx.temp / 'fonts', log=rep.log)
+        rep.log(f'fonts: extracted {len(report)} fonts to {fonts} and {fonts.parent / "shared-fonts"}')
+    except Exception as e:   # 字体是可选增强：任何失败都只警告，不阻断安装/开发测试
+        rep.log(f'fonts: {type(e).__name__}: {e}')
+        # 临时目录里的 hactool 日志在 cleanup 末尾会被删掉，先复制到保留的 <temp>/logs/fonts 供排查。
+        work, kept = ctx.temp / 'fonts', ctx.temp / 'logs' / 'fonts'
+        try:
+            if (work / 'logs').is_dir():
+                shutil.copytree(work / 'logs', kept, dirs_exist_ok=True)
+        except OSError as copy_error:
+            rep.log(f'fonts: could not keep the hactool logs: {copy_error}')
+        rep.warning(f'字体: 从固件提取共享字体失败，已跳过：{e}。游戏仍可启动；缺字体时中文/韩文文字可能显示空白。'
+                    f'修正固件或 prod.keys 后重新运行安装器即可。详细日志（若已生成）：{kept}')
+        remove(work)
+
+
 class Cleanup(Step):
     id = 'cleanup'
     always = True
@@ -838,10 +899,12 @@ class Cleanup(Step):
             raise InstallError('cleanup.ini_failed', detail=str(e)) from None
         ctx.state['lang'] = ctx.lang
         (dest / 'profile').mkdir(exist_ok=True)
+        # 可选字体提取放在安装最后：不参与编译，失败也只打印警告；每次安装/恢复都会检查 fonts/ 是否完整。
+        ensure_shared_fonts(ctx)
         rep.progress('cleanup', 'temp', force=True)
         for stale in dest.glob('update-merge-*'):
             remove(stale)
-        for name in ('gen', 'build', 'check', 'dlc', 'icon'):   # icon: the game's artwork older releases put on xc3.exe
+        for name in ('gen', 'build', 'check', 'dlc', 'icon', 'fonts'):   # icon: 旧版本放到 xc3.exe 上的图标
             remove(ctx.temp / name)
         return {}
 

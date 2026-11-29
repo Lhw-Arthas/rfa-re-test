@@ -11,7 +11,7 @@
 //   XC3_OPERATION_MODE=docked|handheld   operation and performance mode reported to the game (default docked)
 //   XC3_ASSUME_FOCUS=1                GetCurrentFocusState always reports in focus, whatever the window says; the
 //                                      window opens without taking focus (gfx_window_win.c), for scripted runs
-//   XC3_SHARED_FONTS=<dir>            nn::pl shared fonts (tools/extract_fonts.py output), default
+//   XC3_SHARED_FONTS=<dir>            nn::pl shared-fonts directory (the installer's fonts/ is its sibling), default
 //                                      <romfs>/../../firmware/shared-fonts
 #include <ctype.h>
 #include <stdio.h>
@@ -23,6 +23,7 @@
 #include "cfg.h"
 #include "fs.h"
 #include "host.h"
+#include "ipc.h"
 #include "ov.h"
 #include "platform/platform.h"
 
@@ -851,18 +852,15 @@ static void ov_location_updated(Cpu *c) {
     ret_x(c, 0);
 }
 
-// ==== nn::pl shared fonts (shared_font.c). XC3 asks for them only from its font loader, only with Simplified Chinese,
-// Korean or Traditional Chinese text, and only for type 0; tools/extract_fonts.py writes
-// them from the user's firmware. Each type is read on first use into guest-visible memory as the BFTTF file the pl
-// shared memory holds; Address is 8 bytes past the file start (after the BFTTF header) and Size the decoded font size,
-// as in MNG. The load state is always Loaded: the game spins until it is, so missing files stop with a named fatal at
-// Address/Size instead of a hang. XC3_SHARED_FONTS=<dir> overrides <romfs>/../../firmware/shared-fonts.
-#define SHARED_FONT_TYPES 6
+// ==== nn::pl shared fonts (ipc_pl.c). Ring Fit asks the pl:u service for the six system fonts
+// (RequestLoad / GetSize / GetSharedMemoryAddressOffset / GetSharedMemoryNativeHandle /
+// GetSharedFontInOrderOfPriority). ipc_pl.c owns one 0x1100000-byte guest-visible image holding the fonts as
+// key=0 BFTTF entries: an 8-byte header followed by the *plain* TrueType payload. The three SDK functions
+// below are overrides that bypass IPC; they must return the same image, because the raw BFTTF payload in
+// firmware is XOR-encrypted and pointing Address at file+8 would hand the game ciphertext, not a font.
+// ipc_pl.c also reads the installer's sibling fonts/*.ttf and falls back to a minimal valid TTF when a
+// firmware was not extracted. XC3_SHARED_FONTS=<dir> overrides the shared-fonts directory.
 #define BFTTF_MAGIC 0x7f9a0218u
-static const char *const font_files[SHARED_FONT_TYPES] = {
-    "0-standard.bfttf", "1-chinese-simplified.bfttf", "2-chinese-simplified-extension.bfttf",
-    "3-chinese-traditional.bfttf", "4-korean.bfttf", "5-nintendo-extension.bfttf"};
-static struct { PlatMutex lock; const uint8_t *file[SHARED_FONT_TYPES]; uint64_t size[SHARED_FONT_TYPES]; } fonts;
 
 const char *ov_shared_font_dir(char *buf, size_t n) {
     const char *e = cfg_get("XC3_SHARED_FONTS");
@@ -889,52 +887,31 @@ uint64_t ov_bfttf_size(const uint8_t *p, uint64_t len) {
     return (uint64_t)size + 8 == len && (first == 0x00010000u || first == 0x4f54544fu) ? size : 0;
 }
 
-static const char *font_type_name(int64_t t) { return font_files[t] + 2; }
-
 static int64_t font_type(Cpu *c, const char *fn) {
     int64_t t = (int32_t)arg_x(c, 0);
-    if (t < 0 || t >= SHARED_FONT_TYPES) rt_fatal("nn::pl::%s: invalid shared font type %lld", fn, (long long)t);
+    if (t < 0 || t >= PL_SHARED_FONT_COUNT) rt_fatal("nn::pl::%s: invalid shared font type %lld", fn, (long long)t);
     return t;
 }
 static void ov_font_state(Cpu *c) { font_type(c, "GetSharedFontLoadState"); ret_x(c, 1); }
 
-// The font of type t, read and checked on first use; a named fatal when it is missing or damaged.
-static const uint8_t *font_data(Cpu *c, const char *fn, int64_t t) {
-    plat_mutex_lock(&fonts.lock);
-    if (!fonts.file[t]) {
-        char dir[PLAT_PATH_MAX], path[PLAT_PATH_MAX + 64], lr[96];
-        snprintf(path, sizeof path, "%s/%s", ov_shared_font_dir(dir, sizeof dir), font_files[t]);
-        FILE *f = fopen(path, "rb");
-        if (!f)
-            rt_fatal("nn::pl::%s(%lld) from %s: no shared font %s (needed for Chinese and Korean text); run "
-                     "tools/extract_fonts.py --firmware <firmware NCA dir> or set XC3_SHARED_FONTS", fn, (long long)t,
-                     caller(c, lr, sizeof lr), path);
-        plat_fseek64(f, 0, SEEK_END);
-        int64_t len = plat_ftell64(f);
-        plat_fseek64(f, 0, SEEK_SET);
-        if (len < 12 || len > (64 << 20)) rt_fatal("nn::pl: shared font %s: size %lld", path, (long long)len);
-        uint8_t *p = mem_kernel_alloc((uint64_t)len, 16);
-        size_t got = fread(p, 1, (size_t)len, f);
-        fclose(f);
-        uint64_t size = got == (size_t)len ? ov_bfttf_size(p, (uint64_t)len) : 0;
-        if (!size) rt_fatal("nn::pl: shared font %s is not a BFTTF font", path);
-        fonts.size[t] = size;
-        __atomic_store_n(&fonts.file[t], p, __ATOMIC_RELEASE);
-        rt_log("pl: shared font %lld (%s): %llu bytes from %s", (long long)t, font_type_name(t),
-               (unsigned long long)size, path);
-    }
-    const uint8_t *p = fonts.file[t];
-    plat_mutex_unlock(&fonts.lock);
-    return p;
-}
+// ipc_pl.c 的共享内存中每个字体是 “8 字节 key=0 BFTTF 头 + 明文 TTF”；这里返回明文负载地址，
+// 与 pl:u 的 GetSharedMemoryAddressOffset + 客户端映射基址得到的是同一块数据。缺字体时 ipc_pl.c
+// 已用最小合法 TTF 占位，所以不会返回空指针/0 长度。
 static void ov_font_address(Cpu *c) {
     int64_t t = font_type(c, "GetSharedFontAddress");
-    ret_x(c, (uint64_t)(uintptr_t)(font_data(c, "GetSharedFontAddress", t) + 8));
+    uint32_t offset = 0, size = 0;
+    pl_shared_font_region((unsigned)t, &offset, &size);
+    uint64_t bytes = 0;
+    const uint8_t *base = pl_shared_font_memory(&bytes);
+    if (!base || !size || (uint64_t)offset + size > bytes)
+        rt_fatal("nn::pl::GetSharedFontAddress(%lld): shared font image is not available", (long long)t);
+    ret_x(c, (uint64_t)(uintptr_t)(base + offset));
 }
 static void ov_font_size(Cpu *c) {
     int64_t t = font_type(c, "GetSharedFontSize");
-    font_data(c, "GetSharedFontSize", t);
-    ret_x(c, fonts.size[t]);
+    uint32_t offset = 0, size = 0;
+    pl_shared_font_region((unsigned)t, &offset, &size);
+    ret_x(c, size);
 }
 
 // ---- XC3: oe calls XC3 never makes

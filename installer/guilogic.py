@@ -112,6 +112,7 @@ class Form:
     update: str = ''
     dlc: str = ''          # optional: the add-on content NSPs, separated by ;
     keys: str = ''
+    firmware: str = ''     # optional: Switch firmware directory or .zip for the system shared fonts
     lang: str = ''
     dest: str = ''
 
@@ -131,8 +132,9 @@ class Form:
         return self.installed_state() is not None
 
     def problems(self):
-        """Ids of the entries that are missing or wrong, in screen order. A folder with xc3-install.json needs only
-        itself; the CLI asks for the game files when it must extract again."""
+        """Ids of the entries that are missing or wrong, in screen order (the optional firmware messages are literal
+        Chinese). A folder with xc3-install.json needs only itself; the CLI asks for the game files when it must
+        extract again."""
         found = []
         update = self.update_mode()
         if not self.dest.strip():
@@ -153,12 +155,19 @@ class Form:
                     found.append(f'ui.missing_{name}')
         if any(not Path(p).is_file() for p in self.dlc_files()):
             found.append('ui.missing_dlc')
+        # 《健身环大冒险》适配：固件是可选项；填了就必须是存在的目录或 .zip，留空则跳过字体提取。
+        if self.firmware.strip():
+            path = Path(self.firmware.strip())
+            if not path.exists():
+                found.append('固件路径不存在（可留空跳过字体提取）')
+            elif path.is_file() and path.suffix.lower() != '.zip':
+                found.append('固件必须是目录或 .zip 文件（可留空跳过字体提取）')
         return found
 
     def command(self, python, root=None, temp=None, verify=False):
         cmd = [str(python), '-m', 'installer']
         for flag, value in (('--base', self.base), ('--update', self.update), ('--keys', self.keys),
-                            ('--lang', self.lang), ('--dest', self.dest)):
+                            ('--firmware', self.firmware), ('--lang', self.lang), ('--dest', self.dest)):
             if value.strip():
                 cmd += [flag, value.strip()]
         if self.dlc_files():

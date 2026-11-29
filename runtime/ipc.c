@@ -28,6 +28,9 @@ static const struct { const char *name; IpcHandler handler; } services[] = {
     // 《健身环大冒险》适配：nn::hid::InitializeDebugPad 通过 sm: 打开 "hid"；
     // 后端在 ipc_hid.c（CreateAppletResource + IAppletResource::GetSharedMemoryHandle）。
     {"hid", hid_server_handler},
+    // 共享字体：游戏经 "pl:u" 的 RequestLoad/GetSharedFontInOrderOfPriority 取系统字体；
+    // 后端在 ipc_pl.c，共享内存 0x1100000 字节，与 hid 的 0x40000 是各自独立的 KERN_TMEM 对象。
+    {"pl:u", pl_server_handler},
 };
 
 static volatile int32_t g_live;
@@ -313,8 +316,10 @@ static uint32_t map_transfer_memory(uint64_t handle, uint64_t addr, uint64_t siz
         return R_INVALID_ADDRESS;
     }
     if (addr != t->addr) memcpy((void *)(uintptr_t)addr, (void *)(uintptr_t)t->addr, size);
-    rt_log("[HLE_INFO] ipc: mapped transfer memory handle=%#x at %#llx+%#llx",
-           (uint32_t)handle, (unsigned long long)addr, (unsigned long long)size);
+    // 日志同时打印源地址：hid 的 0x40000 与 pl:u 的 0x1100000 共享内存各有独立句柄/源缓冲区，
+    // 这里按 handle 查表复制，客户端把两块内存映射到不同虚拟地址时不会互相覆盖。
+    rt_log("[HLE_INFO] ipc: mapped transfer memory handle=%#x src=%#llx dst=%#llx+%#llx",
+           (uint32_t)handle, (unsigned long long)t->addr, (unsigned long long)addr, (unsigned long long)size);
     return 0;
 }
 
