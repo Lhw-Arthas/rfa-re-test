@@ -164,11 +164,14 @@ void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
 
 static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
     __atomic_fetch_add(&g_svcs, 1, __ATOMIC_RELAXED);
-    // 《健身环大冒险》适配：XC3_TRACE=hle 时也追踪与 IPC 相关的 SVC（0x15 创建传输内存、0x1F 连接
-    // 命名端口、0x21/0x22 发送同步请求）。日志里的 at main+... 就是发起 sm:/服务请求的 guest 地址，
-    // 与 ipc.c 的 [HLE_IPC] 服务名/命令号行配合，可定位崩溃前最后一条 IPC。其他 SVC 仍只在 svc 位打印。
+    // 《健身环大冒险》适配：XC3_TRACE=hle 时也追踪与 IPC/共享内存相关的 SVC（0x13/0x14 映射共享内存、
+    // 0x15 创建传输内存、0x1F 连接命名端口、0x21/0x22 发送同步请求、0x51/0x52 映射传输内存）。
+    // 日志里的 at main+... 就是发起 sm:/服务请求的 guest 地址，与 ipc.c 的服务名/命令号行配合，
+    // 可定位崩溃前最后一条 IPC。其他 SVC 仍只在 svc 位打印。
     int trace_svc = (rt_trace & RT_TRACE_SVC) != 0;
-    if (!trace_svc && (rt_trace & RT_TRACE_HLE) && (imm == 0x15 || imm == 0x1F || imm == 0x21 || imm == 0x22))
+    if (!trace_svc && (rt_trace & RT_TRACE_HLE) &&
+        (imm == 0x13 || imm == 0x14 || imm == 0x15 || imm == 0x1F || imm == 0x21 || imm == 0x22 ||
+         imm == 0x51 || imm == 0x52))
         trace_svc = 1;
     if (trace_svc) {
         char at[160];
@@ -179,7 +182,7 @@ static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
     if (kern_svc(c, imm)) return;
     uint64_t *x = c->x;
     switch (imm) {
-    case 0x15: case 0x1F: case 0x21: case 0x22:
+    case 0x13: case 0x14: case 0x15: case 0x1F: case 0x21: case 0x22: case 0x51: case 0x52:
         if (ipc_svc(c, imm)) return;
         svc_fatal(c, imm, pc, "not handled by ipc.c");
     case 0x01: {   // SetHeapSize(x1 size -> x1 address)

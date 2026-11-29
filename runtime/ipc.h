@@ -39,6 +39,10 @@ typedef struct {
 typedef struct IpcSession IpcSession;
 typedef void (*IpcHandler)(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
 
+// 《健身环大冒险》适配：hid 服务后端（ipc_hid.c）。sm: 服务表的 "hid" 项指向它；
+// 它再通过 CreateAppletResource 返回 IAppletResource 子会话。
+void hid_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
+
 // One server object. Every kernel handle to it (the first one, CloneCurrentObject copies) holds a reference; the
 // last CloseHandle calls close(state).
 struct IpcSession {

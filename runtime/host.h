@@ -252,7 +252,7 @@ typedef struct { uint64_t svcs, threads, host_calls; } RtStats;
 RtStats rt_stats(void);                                    // host_calls: hostfn_calls()
 
 // ---- IPC (ipc.c)
-int ipc_svc(Cpu *c, uint32_t imm);                         // 0x15, 0x1F, 0x21, 0x22; 1 if handled
+int ipc_svc(Cpu *c, uint32_t imm);                         // 0x13/0x14/0x15/0x1F/0x21/0x22/0x51/0x52; 1 if handled
 void ipc_handle_closed(int kind, void *obj);               // CloseHandle on a KERN_SESSION/KERN_TMEM handle
 
 // ---- file system (romfs.c / fs_host.c)

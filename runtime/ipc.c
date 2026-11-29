@@ -25,6 +25,9 @@ enum { T_CLOSE = 2, T_REQUEST = 4, T_CONTROL = 5, T_REQUEST_CTX = 6, T_CONTROL_C
 // Services sm: hands out. Anything else is a named fatal.
 static const struct { const char *name; IpcHandler handler; } services[] = {
     {"audren:u", audren_manager_handler},
+    // 《健身环大冒险》适配：nn::hid::InitializeDebugPad 通过 sm: 打开 "hid"；
+    // 后端在 ipc_hid.c（CreateAppletResource + IAppletResource::GetSharedMemoryHandle）。
+    {"hid", hid_server_handler},
 };
 
 static volatile int32_t g_live;
@@ -291,10 +294,42 @@ static void sm_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
     }
 }
 
+// 《健身环大冒险》适配：hid 的 IAppletResource::GetSharedMemoryHandle 返回共享内存句柄后，
+// 客户端会用 svcMapSharedMemory(0x13) 或 svcMapTransferMemory(0x51) 把它映射到自己的地址空间。
+// 这里的 KERN_TMEM 对象已经指向 mem_kernel_alloc 分配的 guest 可见缓冲区；映射时把内容复制到
+// 客户端请求的地址即可（首次为全零；后续若服务端更新缓冲区，需要重新映射/同步）。
+static uint32_t map_transfer_memory(uint64_t handle, uint64_t addr, uint64_t size) {
+    IpcTransferMemory *t = kern_handle_get((uint32_t)handle, KERN_TMEM);
+    if (!t) return IPC_R_BAD_HANDLE;
+    if (!size) size = t->size;
+    if (!addr || (addr & 0xfff) || (size & 0xfff) || size > t->size || !t->size)
+        return R_INVALID_ADDRESS;
+    if (!plat_mem_readable(t->addr, size)) return R_INVALID_ADDRESS;
+    // 客户端通常先用 AllocateAddressRegion 预留地址、再映射共享内存；预留页在 Windows 上是
+    // PAGE_NOACCESS，需要先 commit 才能写入。若该地址本来就可读（已在堆里），直接复制。
+    if (!plat_mem_readable(addr, size) && !plat_mem_commit(addr, size)) {
+        rt_log("[HLE_WARN] ipc: cannot map shared memory at %#llx+%#llx (not reserved/committed)",
+               (unsigned long long)addr, (unsigned long long)size);
+        return R_INVALID_ADDRESS;
+    }
+    if (addr != t->addr) memcpy((void *)(uintptr_t)addr, (void *)(uintptr_t)t->addr, size);
+    rt_log("[HLE_INFO] ipc: mapped transfer memory handle=%#x at %#llx+%#llx",
+           (uint32_t)handle, (unsigned long long)addr, (unsigned long long)size);
+    return 0;
+}
+
 // ---- SVCs
 int ipc_svc(Cpu *c, uint32_t imm) {
     uint64_t *x = c->x;
     switch (imm) {
+    case 0x13: case 0x51: {   // MapSharedMemory / MapTransferMemory(handle, addr, size, perm)
+        x[0] = map_transfer_memory(x[0], x[1], x[2]);
+        return 1;
+    }
+    case 0x14: case 0x52: {   // UnmapSharedMemory / UnmapTransferMemory：HLE 缓冲区常驻，无需真正解除
+        x[0] = 0;
+        return 1;
+    }
     case 0x1F: {   // ConnectToNamedPort(x1 name -> w1 handle)
         char name[13] = {0};
         const char *p = (const char *)(uintptr_t)x[1];
