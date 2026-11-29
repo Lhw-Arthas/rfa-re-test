@@ -155,6 +155,13 @@ static void ov_vsync_event(Cpu *c) {
                arg_p(c, 1), display);
     kern_bind_system_event(c, ev, 1);
     gfx_vsync_bind(ev);
+    // 《健身环大冒险》适配：确认游戏确实通过宿主 override 拿到了 vsync 事件（而不是走 guest 的 vi 实现）。
+    // 这条日志与 gfx_present.c 的 "vsync system event ... bound" / "vsync tick" 应成对出现；
+    // 如果游戏停在 vsync 等待而这里没有日志，说明 GetDisplayVsyncEvent 没有被宿主接管。
+    static volatile int32_t vsync_logs;
+    if (plat_xadd32(&vsync_logs, 1) < 4)
+        rt_log("[HLE_INFO] nn::vi::GetDisplayVsyncEvent: event=%#llx display=%p -> bound to host vsync thread",
+               (unsigned long long)ev, arg_p(c, 1));
     ret_x(c, 0);
 }
 

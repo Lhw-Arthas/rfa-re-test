@@ -57,6 +57,10 @@ void menu_vk_release(void);               // before the device goes away (gfx_wi
 // ---- what the menu asks of the platform side (gfx_window_win.c, gfx_window_sdl.c)
 void gfx_window_apply_settings(void);     // XC3_FULLSCREEN or XC3_WINDOW_SIZE changed: the window follows
 void gfx_window_request_close(void);      // as the window's close button: the process ends
+// 《健身环大冒险》适配：游戏不再提交新帧时，按 F1 也能立刻看到菜单。
+// 由 vk_backend.c 把一个“黑色背景 + ImGui 菜单”的 Present 任务排进已有的 Present 线程；
+// 不直接在这个线程画 ImGui，保证 ImGui/Vulkan 后端的线程亲和性不变。
+void gfx_present_menu_refresh(void);
 int gfx_window_monitor_size(int *w, int *h);   // pixels of the monitor the window is on; 0 when unknown
 double gfx_window_refresh_hz(void);            // its refresh rate (XC3_FPS_LIMIT=display); 0 when unknown
 // The present mode the swapchain got, as a XC3_VK_PRESENT value ("fifo" when mailbox is missing); "" before the first

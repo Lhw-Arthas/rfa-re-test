@@ -530,13 +530,47 @@ void nvn_replayed_syncs_fence(uint64_t f) {
 NVN_API(nvnSyncWait) {
     const sync_t *s = arg_p(c, 0);
     uint64_t timeout = arg_x(c, 1);
-    if (!s->fenced) { ret_x(c, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); return; }
     const GfxBackend *b = gfx_backend();
-    if (b->fence_done() >= s->fence) { b->cpu_synced(s->fence); ret_x(c, NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED); return; }
+    uint64_t done = b->fence_done();
+    // 《健身环大冒险》适配：nvnSyncWait 是“第 0 帧后停滞”的常见阻塞点，这里加前 5 次诊断日志。
+    //   fenced=0：这个 NVNsync 从未 FenceSync 过，按 NVN 语义立即返回 TIMEOUT_EXPIRED；
+    //   fenced=1 且 done < fence：游戏线程会真正阻塞在 fence_wait，日志中会先出现 BLOCKING 行；
+    //   如果 BLOCKING 行之后没有对应的返回行，就是 GPU fence 永远没完成的直接证据。
+    static volatile int32_t sync_logs, sync_block_logs;
+    if (!s->fenced) {
+        if (plat_xadd32(&sync_logs, 1) < 5)
+            rt_log("[HLE_INFO] nvnSyncWait: tid=%u sync=%p fenced=0 fence=0 done=%llu timeout=%llu -> TIMEOUT_EXPIRED",
+                   plat_thread_id(), (const void *)s, (unsigned long long)done, (unsigned long long)timeout);
+        ret_x(c, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+        return;
+    }
+    if (done >= s->fence) {
+        b->cpu_synced(s->fence);
+        if (plat_xadd32(&sync_logs, 1) < 5)
+            rt_log("[HLE_INFO] nvnSyncWait: tid=%u sync=%p fenced=%u fence=%llu done=%llu timeout=%llu -> ALREADY_SIGNALED",
+                   plat_thread_id(), (const void *)s, s->fenced, (unsigned long long)s->fence,
+                   (unsigned long long)done, (unsigned long long)timeout);
+        ret_x(c, NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED);
+        return;
+    }
     int ok;
     {
         NVN_BLOCKING();
+        int log_block = plat_xadd32(&sync_block_logs, 1) < 5;
+        uint64_t t0 = kern_now_ns();
+        if (log_block)
+            rt_log("[HLE_INFO] nvnSyncWait: tid=%u sync=%p BLOCKING fence=%llu done=%llu timeout=%llu",
+                   plat_thread_id(), (const void *)s, (unsigned long long)s->fence, (unsigned long long)done,
+                   (unsigned long long)timeout);
         ok = b->fence_wait(s->fence, timeout);
+        uint64_t ms = (kern_now_ns() - t0) / 1000000ull;
+        uint64_t done_now = b->fence_done();
+        // 阻塞超过 50 ms 的等待也打印，即使前 5 次名额已经用完：这类行就是卡顿/停帧的位置。
+        // done_before/done_now 能直接看出等待期间 GPU 时间线有没有前进。
+        if (log_block || ms >= 50)
+            rt_log("[HLE_INFO] nvnSyncWait: tid=%u sync=%p fence=%llu done_before=%llu done_now=%llu -> %s after %llu ms",
+                   plat_thread_id(), (const void *)s, (unsigned long long)s->fence, (unsigned long long)done,
+                   (unsigned long long)done_now, ok ? "SATISFIED" : "TIMEOUT_EXPIRED", (unsigned long long)ms);
     }
     if (ok) b->cpu_synced(s->fence);
     ret_x(c, ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);

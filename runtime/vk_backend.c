@@ -33,12 +33,27 @@
 
 #define WEAK __attribute__((weak))
 
-typedef struct { VkImage image; VkFormat format; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value, fg; } PresentJob;
+typedef struct {
+    VkImage image;
+    VkFormat format;
+    int w, h, has_crop, crop[4];
+    int menu_only;   // 1：《健身环大冒险》F1 停帧刷新用——黑底 + ImGui，不采样游戏纹理
+    uint64_t frame, at, queued, value, fg;
+} PresentJob;
 
 static PlatMutex pl = PLAT_MUTEX_INIT;
 static PlatCond pcv = PLAT_COND_INIT;   // job queued, job taken, job submitted
 static PresentJob job;
 static int pending, busy, present_thread;
+// 《健身环大冒险》适配：游戏停帧时 F1 菜单的主动上屏状态。以下变量全部在 pl 下读写。
+// menu_refresh_wanted: 菜单状态或菜单输入变了，需要再 Present 一次才能上屏。
+// last_game_at_ns: 最近一次游戏提交 Present 的时间；超过 MENU_IDLE_NS 没有新帧就视为游戏停帧。
+// menu_change_ns: 最近一次菜单变化/输入的时间，用来判断某个游戏帧是否已经采用了新状态。
+static int menu_refresh_wanted;
+static uint64_t last_game_at_ns, menu_change_ns, menu_refresh_last_ns;
+
+#define MENU_IDLE_NS 400000000ull        // 400 ms 没有游戏帧：认为游戏停住，需要主动补一帧
+#define MENU_REFRESH_MIN_NS 33000000ull  // 菜单补帧最多约 30 Hz，鼠标拖动时不会刷爆 Present 队列
 
 // Sleeps on a high-resolution timer to 1 ms before at, then yields until at: the timer alone wakes up to ~0.5 ms late.
 static void wait_until(uint64_t at) {
@@ -52,22 +67,65 @@ static void present_main(void *arg) {
     uint64_t last = 0, last_queued = 0;
     plat_mutex_lock(&pl);
     for (;;) {
-        while (!pending) plat_cond_wait(&pcv, &pl);
+        // 等一个 Present 任务。没有游戏帧但菜单需要刷新时，自己到点排一个 menu-only 任务。
+        for (;;) {
+            if (pending) break;
+            if (!menu_refresh_wanted) {
+                plat_cond_wait(&pcv, &pl);
+                continue;
+            }
+            uint64_t now = kern_now_ns();
+            if (menu_refresh_last_ns && now - menu_refresh_last_ns < MENU_REFRESH_MIN_NS) {
+                plat_cond_wait_ns(&pcv, &pl, MENU_REFRESH_MIN_NS - (now - menu_refresh_last_ns));
+                continue;
+            }
+            // 游戏还在出帧就不补黑帧：那一帧的 present_image() 会把菜单一起画上，
+            // 补黑帧反而会让玩家看到一次闪黑。只有超过 MENU_IDLE_NS 没有游戏帧才主动上屏。
+            uint64_t idle_at = last_game_at_ns + MENU_IDLE_NS;
+            if (now < idle_at) {
+                plat_cond_wait_ns(&pcv, &pl, idle_at - now);
+                continue;
+            }
+            PresentJob mj = {0};
+            mj.menu_only = 1;
+            mj.frame = 0;   // menu-only 帧不属于游戏帧计数，仅用于诊断日志
+            mj.at = now;
+            mj.queued = now;
+            job = mj;
+            pending = 1;
+            menu_refresh_wanted = 0;
+            menu_refresh_last_ns = now;
+            // 前 5 次说明 F1 补帧逻辑已触发；如果之后没有 "present: menu-only" 行，
+            // 说明卡在 gfx_present.c 的 Swapchain/ImGui 初始化，而不是没进补帧逻辑。
+            static volatile int32_t menu_sched_logs;
+            if (plat_xadd32(&menu_sched_logs, 1) < 5)
+                rt_log("[HLE_INFO] present: menu-only refresh queued (game idle %llu ms)",
+                       (unsigned long long)((now - last_game_at_ns) / 1000000ull));
+            break;
+        }
         PresentJob j = job;
         pending = 0;
         busy = 1;
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         uint64_t tb = kern_now_ns();
-        if (flight_on) vk_thumbs_frame(j.frame);
-        vk_present_frame_id(j.fg);   // frame generation matches the present to the frame's inputs by it
-        vk_present_blit(j.image, VK_IMAGE_LAYOUT_GENERAL, j.format, j.w, j.h, j.has_crop ? j.crop : NULL);
+        if (j.menu_only) {
+            // 黑底 + ImGui 菜单：不读取任何游戏纹理，游戏停帧或纹理已释放也不会用到悬空 VkImage。
+            vk_present_menu_blit();
+        } else {
+            if (flight_on) vk_thumbs_frame(j.frame);
+            vk_present_frame_id(j.fg);   // frame generation matches the present to the frame's inputs by it
+            vk_present_blit(j.image, VK_IMAGE_LAYOUT_GENERAL, j.format, j.w, j.h, j.has_crop ? j.crop : NULL);
+        }
         uint64_t f = vk_sync_submit(NULL, 0);   // a timeline value after the blit: deferred destruction waits for the blit too
         if (j.value && f != j.value)
             rt_fatal("vk: the present of frame %llu signalled %llu, queued as %llu", (unsigned long long)j.frame,
                      (unsigned long long)f, (unsigned long long)j.value);
         plat_mutex_lock(&pl);
         busy = 0;
+        // 这个游戏帧入队前菜单状态就已经确定：present_image() 已经把它画进这一帧，
+        // 不需要再补黑帧，把停帧补帧的意图清掉，避免菜单打开时游戏画面被黑帧覆盖。
+        if (!j.menu_only && menu_change_ns <= j.queued) menu_refresh_wanted = 0;
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         uint64_t t0 = kern_now_ns();
@@ -78,15 +136,18 @@ static void present_main(void *arg) {
         // XC3_TRACE=present: one line per present: the host present's interval, the interval of the game's present
         // calls (when the host present went out before back-edge pacing), the wait, how far past its target it went,
         // and the time the blit (with its fence wait and image acquire) and the host present call took
-        if (rt_trace & RT_TRACE_PRESENT)
+        // menu-only 帧不属于游戏帧，不参与 present 间隔统计（否则下一帧游戏的 interval 会被它污染）。
+        if ((rt_trace & RT_TRACE_PRESENT) && !j.menu_only)
             rt_log("present: frame %llu interval %.3f ms, game %.3f ms, waited %.3f ms, %.3f ms past target, taken %.3f ms "
                    "after the game's present, blit %.3f ms, flip %.3f ms",
                    (unsigned long long)j.frame, last ? (t1 - last) / 1e6 : 0.0,
                    last_queued ? (j.queued - last_queued) / 1e6 : 0.0, (t1 - t0) / 1e6,
                    j.at && t1 > j.at ? (t1 - j.at) / 1e6 : 0.0,
                    j.queued && tb > j.queued ? (tb - j.queued) / 1e6 : 0.0, (t0 - tb) / 1e6, (t2 - t1) / 1e6);
-        last = t1;
-        last_queued = j.queued;
+        if (!j.menu_only) {
+            last = t1;
+            last_queued = j.queued;
+        }
         vk_pipeline_autosave();   // starts the autosave thread once
         plat_mutex_lock(&pl);
     }
@@ -135,12 +196,37 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
         if (!plat_thread_spawn(present_main, NULL, "vk present", 0)) rt_fatal("vk: cannot start the present thread");
         present_thread = 1;
     }
+    // 记录游戏最近一次出帧的时间：F1 补帧逻辑用它判断游戏是否已经停住（见 present_main）。
+    last_game_at_ns = kern_now_ns();
     while (pending) plat_cond_wait(&pcv, &pl);   // one present in waiting at most
     job = j;
     pending = 1;
     plat_cond_broadcast(&pcv);
     plat_mutex_unlock(&pl);
     if (rdoc_active()) { vk_present_drain(); rdoc_after_present(frame); }
+}
+
+// 《健身环大冒险》适配：F1 菜单的主动刷新入口（runtime/ui/menu.cpp 的 menu_toggle / menu_event_* 调用）。
+// 只设置“需要一帧”的意图并唤醒 Present 线程，不在窗口线程碰 Vulkan/ImGui：
+//   - 游戏仍在出帧（最近 MENU_IDLE_NS 内有 present）：不补黑帧，下一帧游戏 Present 会把菜单画上；
+//   - 游戏已停帧（例如第 0 帧后卡在存档/着色器编译）：Present 线程排一个 menu-only 任务，
+//     用黑色背景 + ImGui 菜单走原有的 vkQueueSubmit2/vkQueuePresentKHR 路径，不采样任何游戏纹理。
+void gfx_present_menu_refresh(void) {
+    uint64_t now = kern_now_ns();
+    plat_mutex_lock(&pl);
+    // 记录菜单变化时间：present_main 用它判断某个游戏帧入队后菜单状态是否可能已经变了。
+    menu_change_ns = now;
+    menu_refresh_wanted = 1;
+    // 第一次使用时启动 Present 线程；即使游戏从未提交过任何帧，F1 也能上屏。
+    if (!present_thread) {
+        if (!plat_thread_spawn(present_main, NULL, "vk present", 0)) {
+            plat_mutex_unlock(&pl);
+            rt_fatal("vk: cannot start the present thread");
+        }
+        present_thread = 1;
+    }
+    plat_cond_broadcast(&pcv);
+    plat_mutex_unlock(&pl);
 }
 
 // ---- Asynchronous replay

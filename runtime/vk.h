@@ -98,6 +98,11 @@ void vk_present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, in
 // vk_present_image split in two: vk_present_blit submits the blit and leaves the present waiting, vk_present_flip
 // queues it. The next blit or a swapchain rebuild queues a waiting present first.
 void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]);
+// vk_present_menu_blit: the present used when the game has stopped submitting frames but the menu must still go to
+// the screen (F1). Records a present of a black background at the swapchain's size with the ImGui overlay on top
+// (gfx_present.c present_image with src == NULL), and leaves the flip to vk_present_flip like vk_present_blit.
+// 《健身环大冒险》适配：游戏停帧时 F1 菜单靠它主动上屏，不依赖 nvnQueuePresentTexture。
+void vk_present_menu_blit(void);
 // FSR 1 on the present (vk_fsr.c): records EASU (+ RCAS) of src's crop rectangle {x, y, w, h} into the dw x dh
 // rectangle at {dx, dy} of dst, a swapchain image in TRANSFER_DST; src is in GENERAL and fmt its format. 0 = nothing
 // recorded (the setting says bilinear, no upscale is needed, or FSR is not available): the caller blits.

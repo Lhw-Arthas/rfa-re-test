@@ -66,13 +66,18 @@ static PlatMutex open_lock = PLAT_MUTEX_INIT;
 static int change_open(int want) {
     plat_mutex_lock(&open_lock);
     int open = want < 0 ? !g_open.load() : want;
-    if (g_open.load() != open) {
+    int changed = g_open.load() != open;
+    if (changed) {
         g_open.store(open);
         g_reset.store(1);
         input_menu(open);
         rt_log("menu: %s", open ? "open" : "closed");
     }
     plat_mutex_unlock(&open_lock);
+    // 《健身环大冒险》适配：任何来源的开关（F1、Continue、Esc、测试钩子）都要请求一次宿主 Present。
+    // 只在状态真的变化时请求，避免菜单后端失败后 set_open(0) 每帧重复排补帧任务。
+    // 游戏停帧时靠它主动刷新；游戏正常出帧时会等下一帧游戏 Present 一起画，不会闪黑。
+    if (changed) gfx_present_menu_refresh();
     return open;
 }
 
@@ -81,7 +86,7 @@ static void set_open(int open) { change_open(open); }
 static int g_failed_flag();
 extern "C" int menu_is_open(void) { return g_open.load(std::memory_order_relaxed); }
 extern "C" void menu_toggle(void) {
-    if (!g_failed_flag()) change_open(-1);
+    if (!g_failed_flag()) change_open(-1);   // change_open 内会请求宿主 Present（停帧时主动刷新菜单）
 }
 
 // ---- events from the window adapter, queued while the menu is open; the present path hands them to ImGui
@@ -97,6 +102,9 @@ static void push(Ev e) {
     if (e.type == EV_POS && ev_n && ev_q[ev_n - 1].type == EV_POS) ev_q[ev_n - 1] = e;   // only the newest position
     else if (ev_n < EV_MAX) ev_q[ev_n++] = e;
     plat_mutex_unlock(&ev_lock);
+    // 《健身环大冒险》适配：游戏停帧时没有游戏 Present 会消费这些输入，菜单看起来“点了没反应”。
+    // 这里请求一次菜单 Present；gfx_present_menu_refresh 自己会节流，并且游戏正常出帧时不会补黑帧。
+    gfx_present_menu_refresh();
 }
 
 extern "C" void menu_event_key(int key, int down) { push({EV_KEY, key, down, 0, 0}); }

@@ -203,6 +203,12 @@ static void vsync_main(void *arg) {
         plat_mutex_unlock_shared(&g_vs_lock);
         for (int i = 0; i < nc; i++) plat_inc32(ctr[i]);
         for (int i = 0; i < ne; i++) kern_signal_system_event(ev[i]);
+        // 《健身环大冒险》适配：前 3 个 tick 证明 vsync 线程真的在跑。
+        // 如果游戏停在 nn::vi::GetDisplayVsyncEvent 的等待上，日志里应该能同时看到
+        // “event bound”和这些 tick；两者都没有则说明游戏走的是 guest 的 vi 实现。
+        if (n <= 3 && (ne || nc))
+            rt_log("[HLE_INFO] gfx: vsync tick %llu signalled %d system event(s) (+%d counters)",
+                   (unsigned long long)n, ne, nc);
     }
     return;
 }
@@ -224,6 +230,8 @@ void gfx_vsync_bind(uint64_t system_event) {
     if (!have) {
         if (g_vs_nev == 16) rt_fatal("gfx: more than 16 vsync events");
         g_vs_ev[g_vs_nev++] = system_event;
+        // 《健身环大冒险》适配：确认 nn::vi::GetDisplayVsyncEvent 拿到了宿主事件并绑定成功。
+        rt_log("[HLE_INFO] gfx: vsync system event %#llx bound (%d total)", (unsigned long long)system_event, g_vs_nev);
     }
     plat_mutex_unlock(&g_vs_lock);
     vsync_ensure();
@@ -766,7 +774,11 @@ static int present_hdr(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat 
 }
 
 static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], int defer) {
-    int general = layout == VK_IMAGE_LAYOUT_GENERAL;
+    // 《健身环大冒险》适配：src == NULL 表示“没有新的游戏帧，只画宿主 UI（ImGui 菜单）”。
+    // 这条路径不采样任何游戏纹理，避免游戏停帧后纹理已被释放导致悬空 VkImage；
+    // 背景用黑色 Clear，随后仍然正常走 overlay + vkQueuePresentKHR，F1 菜单因此能立即上屏。
+    int have_src = src != VK_NULL_HANDLE && w > 0 && h > 0;
+    int general = have_src && layout == VK_IMAGE_LAYOUT_GENERAL;
     gfx_window_start();
     VkCtx *c = vk_ctx();
     plat_rmutex_lock(&g_pl);
@@ -809,16 +821,22 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     }
 
     int cx = 0, cy = 0, cw = w, ch = h;
-    if (crop && crop[2] > 0 && crop[3] > 0) { cx = crop[0]; cy = crop[1]; cw = crop[2]; ch = crop[3]; }
-    if (cx < 0) cx = 0;
-    if (cy < 0) cy = 0;
-    if (cx + cw > w) cw = w - cx;
-    if (cy + ch > h) ch = h - cy;
+    if (!have_src) {
+        // menu-only：没有游戏纹理，画面区域就是整个 swapchain（黑底由下面无条件 Clear）。
+        cw = (int)g_sc_ext.width;
+        ch = (int)g_sc_ext.height;
+    } else {
+        if (crop && crop[2] > 0 && crop[3] > 0) { cx = crop[0]; cy = crop[1]; cw = crop[2]; ch = crop[3]; }
+        if (cx < 0) cx = 0;
+        if (cy < 0) cy = 0;
+        if (cx + cw > w) cw = w - cx;
+        if (cy + ch > h) ch = h - cy;
+    }
     window_settings_live();
     // The menu overlay: laid out before recording (its first frame starts the ImGui back end and uploads the font)
     const char *menu_shot = NULL;
     // HDR: the overlay draws into an RGBA8 image of ours (present_hdr), not into the HDR10 swapchain image
-    int hdr = general && src && vk_hdr_active();
+    int hdr = general && vk_hdr_active();
     MenuTarget mt = {c->instance, c->phys, c->device, c->gfx_family, c->gfx_queue,
                      hdr ? VK_FORMAT_R8G8B8A8_UNORM : g_sc_fmt, g_sc_ext.width, g_sc_ext.height, cw, ch, g_scaler};
     int overlay = g_sc_view[idx] &&
@@ -826,9 +844,22 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     // 《健身环大冒险》适配：确认游戏帧真的到达宿主 Present，并记录菜单是否进入叠加绘制。
     // 如果日志里一直没有任何 present 行，说明游戏还没走到 nvnQueuePresentTexture（例如卡在存档初始化），
     // F1 菜单当然也没有 present 可以叠加；这不是 Swapchain 本身的问题。
-    if (plat_xadd32(&g_present_ok_logs, 1) < 5)
-        rt_log("[HLE_INFO] present: frame=%u swapchain=%ux%u src_tex=%p src=%dx%d menu_open=%d overlay=%d",
-               g_frame, g_sc_ext.width, g_sc_ext.height, (void *)src, w, h, menu_is_open(), overlay);
+    // 前 5 帧必打；之后每 5 秒至少打一行，这样“游戏很慢”和“游戏完全停住”在日志里能区分开。
+    if (!have_src) {
+        static volatile int32_t menu_present_logs;
+        if (plat_xadd32(&menu_present_logs, 1) < 3)
+            rt_log("[HLE_INFO] present: menu-only frame=%u swapchain=%ux%u menu_open=%d overlay=%d (game idle; F1 refresh)",
+                   g_frame, g_sc_ext.width, g_sc_ext.height, menu_is_open(), overlay);
+    } else {
+        static uint64_t last_log_ns;
+        uint64_t now = kern_now_ns();
+        int32_t n = plat_xadd32(&g_present_ok_logs, 1);
+        if (n < 5 || now - last_log_ns > 5000000000ull) {
+            last_log_ns = now;
+            rt_log("[HLE_INFO] present: frame=%u swapchain=%ux%u src_tex=%p src=%dx%d menu_open=%d overlay=%d",
+                   g_frame, g_sc_ext.width, g_sc_ext.height, (void *)src, w, h, menu_is_open(), overlay);
+        }
+    }
     static char shot_now[600];
     if (!menu_shot && shot_pending) {
         memcpy(shot_now, shot_path, sizeof shot_now);
@@ -855,7 +886,8 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     if (hdr && present_hdr(cb, slot, src, fmt, w, h, rect, to, overlay, dst, &fsr, &hl)) {
         overlay = 0;   // drawn into the HDR picture already
     } else {
-    if (to[2] != (int)g_sc_ext.width || to[3] != (int)g_sc_ext.height) {   // black bars beside or above and below it
+    // 黑边 Clear；menu-only 没有游戏画面，也必须 Clear 成全黑再叠加菜单。
+    if (!have_src || to[2] != (int)g_sc_ext.width || to[3] != (int)g_sc_ext.height) {
         VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
         VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
@@ -865,9 +897,9 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     }
     // FSR (XC3_UPSCALER) when the picture's rectangle is larger than the crop; else the bilinear blit
     fsr = general && vk_fsr_record(cb, slot, src, fmt, w, h, rect, dst, to[0], to[1], (uint32_t)to[2], (uint32_t)to[3]);
-    g_scaler = fsr ? 2 : cw != to[2] || ch != to[3];
-    hl = src && hudless_record(cb, slot, w, h, rect, to, fsr);
-    if (!fsr) {
+    if (have_src) g_scaler = fsr ? 2 : cw != to[2] || ch != to[3];
+    hl = have_src && hudless_record(cb, slot, w, h, rect, to, fsr);
+    if (!fsr && have_src) {
         if (general)   // a GENERAL source (vk_texture.c images): earlier submissions' writes become visible to the blit here
             sync_barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                          VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -884,7 +916,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     // DLSS Frame Generation, once it had a HUD-less picture, gets one with every frame: a frame without (a loading
     // screen, a frame the upscaler did not draw) hands it the back buffer itself, which differs from itself nowhere. A
     // frame left untagged made DLSS-G read the last one's freed tag and crash (nvngx_dlssg.dll, an access at 0x48).
-    if (!hl && g_hl && vk_fg_mode() == VK_FG_DLSS && g_hl_w == g_sc_ext.width && g_hl_h == g_sc_ext.height &&
+    if (have_src && !hl && g_hl && vk_fg_mode() == VK_FG_DLSS && g_hl_w == g_sc_ext.width && g_hl_h == g_sc_ext.height &&
         g_hl_fmt == g_sc_fmt) {
         const VkPipelineStageFlags2 XF = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         sync_barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, XF,
@@ -960,7 +992,8 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         g_flip_idx = idx;
         g_flip_fg = g_fg_next;
         memcpy(g_flip_rect, to, sizeof to);
-        g_flip_allow = !menu_is_open();
+        // menu-only（黑底 + 菜单）帧不参与 DLSS Frame Generation：没有游戏画面可插帧。
+        g_flip_allow = have_src && !menu_is_open();
         g_flip_hl = hl && !cfg_get("XC3_FG_NO_HUDLESS");   // (a test switch)
         if (!defer) flip_locked();
     } else {
@@ -986,6 +1019,14 @@ void vk_present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, in
 
 void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]) {
     present_image(src, layout, fmt, w, h, crop, 1);
+}
+
+// 《健身环大冒险》适配：游戏停帧时 F1 菜单的宿主 Present。
+// 用 src == NULL 走 present_image 的 menu-only 分支：整屏 Clear 成黑色，再叠加 ImGui，
+// 最后和正常帧一样由 present_main 调用 vk_sync_submit + vk_present_flip（内部 vkQueuePresentKHR）。
+// 不读取游戏纹理，游戏停住/纹理释放时也能安全刷新。
+void vk_present_menu_blit(void) {
+    present_image(VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, VK_FORMAT_UNDEFINED, 0, 0, NULL, 1);
 }
 
 void vk_present_frame_id(uint64_t id) {

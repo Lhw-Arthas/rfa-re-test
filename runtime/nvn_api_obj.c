@@ -700,9 +700,21 @@ NVN_API(nvnWindowAcquireTexture) {
     sync_t *s = arg_p(c, 1);
     int *out = arg_p(c, 2);
     NVN_BLOCKING();
+    uint64_t acquire_t0 = kern_now_ns();
     int idx = o->active ? o->next++ % o->active : 0;
     *out = idx;
     uint64_t at = idx < 4 ? o->avail[idx] : 0;
+    // 《健身环大冒险》适配：前 5 次 acquire 打印完整状态，判断第 0 帧之后游戏是否还在取下一张图，
+    // 以及它是否卡在 avail（显示时间）或 done（GPU fence）上。
+    // tid 用来区分调用线程：主线程停止取图但其他线程仍在跑，会直接显示为不同 tid。
+    static volatile int32_t acquire_logs;
+    int32_t acquire_n = plat_xadd32(&acquire_logs, 1);
+    if (acquire_n < 5)
+        rt_log("[HLE_INFO] nvnWindowAcquireTexture: tid=%u window=%p idx=%d next=%d active=%d avail=%llu done=%llu "
+               "sync=%p fenced=%u fence=%llu",
+               plat_thread_id(), (void *)o, idx, o->next, o->active, (unsigned long long)at,
+               (unsigned long long)(idx < 4 ? o->done[idx] : 0), (void *)s, s ? s->fenced : 0,
+               (unsigned long long)(s ? s->fence : 0));
     if (at) {
         uint64_t p0 = perf_begin();
         sleep_until(at);
@@ -732,6 +744,20 @@ NVN_API(nvnWindowAcquireTexture) {
         s->fenced = 3;
         s->fence = 0;
     }
+    // 如果 acquire 在 pacing/fence 上阻塞超过 100 ms，单独打印（最多 12 次）：
+    // 这是“游戏确实卡在取下一张纹理”的直接证据；日志会给出它等的是 avail 还是 GPU 的 done。
+    static volatile int32_t slow_logs;
+    uint64_t blocked_ms = (kern_now_ns() - acquire_t0) / 1000000ull;
+    if (blocked_ms >= 100 && plat_xadd32(&slow_logs, 1) < 12)
+        rt_log("[HLE_WARN] nvnWindowAcquireTexture: tid=%u idx=%d blocked %llu ms (avail=%llu done=%llu now_done=%llu)",
+               plat_thread_id(), idx, (unsigned long long)blocked_ms, (unsigned long long)at,
+               (unsigned long long)(idx < 4 ? o->done[idx] : 0), (unsigned long long)gfx_backend()->fence_done());
+    // 前 5 次 acquire 的出口：textureAvailableSync 被置为 fenced=3/fence=0（已满足），
+    // 游戏随后 nvnSyncWait 应该立即得到 ALREADY_SIGNALED；如果日志里这里之后没有 SyncWait，
+    // 说明游戏卡在 acquire 与 SyncWait 之间的逻辑。
+    if (acquire_n < 5)
+        rt_log("[HLE_INFO] nvnWindowAcquireTexture: tid=%u -> idx=%d sync=%p fenced=%u fence=%llu (available)",
+               plat_thread_id(), idx, (void *)s, s ? s->fenced : 0, (unsigned long long)(s ? s->fence : 0));
     ret_x(c, NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS);
 }
 
@@ -741,12 +767,16 @@ NVN_API(nvnWindowAcquireTexture) {
 // 第一个 queue 参数不参与实现，只做非空检查；把旧签名的 x1/x2/x3 前移到 window 实现的 x0/x1/x2。
 NVN_API(nvnQueueAcquireTexture) {
     uint64_t queue = c->x[0], window = c->x[1], sync = c->x[2], index = c->x[3];
-    static int logged;
-    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
-        rt_log("[HLE_INFO] nvnQueueAcquireTexture -> bridged to nvnWindowAcquireTexture "
-               "(queue=%#llx window=%#llx sync=%#llx index=%#llx)",
-               (unsigned long long)queue, (unsigned long long)window, (unsigned long long)sync,
-               (unsigned long long)index);
+    // 《健身环大冒险》适配：前 5 次打印入口与桥接结果。若 frame=0 之后日志里再也没有这一行，
+    // 说明游戏主循环没有再走到“取下一张纹理”，停滞点在 Present 之前的游戏逻辑或服务调用里，
+    // 而不是宿主 Swapchain/Vulkan。
+    static volatile int32_t bridge_logs;
+    int32_t bridge_n = plat_xadd32(&bridge_logs, 1);
+    int log_this = bridge_n < 5;
+    if (log_this)
+        rt_log("[HLE_INFO] nvnQueueAcquireTexture: tid=%u queue=%#llx window=%#llx sync=%#llx index=%#llx (call %d)",
+               plat_thread_id(), (unsigned long long)queue, (unsigned long long)window,
+               (unsigned long long)sync, (unsigned long long)index, bridge_n);
     if (!queue)
         rt_log("[HLE_WARN] nvnQueueAcquireTexture: NULL queue; continuing through the window bridge");
     if (!window || !index) {
@@ -759,6 +789,10 @@ NVN_API(nvnQueueAcquireTexture) {
     c->x[1] = sync;
     c->x[2] = index;
     nvnp_nvnWindowAcquireTexture(c);
+    if (log_this && index) {
+        // acquire 已返回：打印拿到的纹理下标和 result（0 == SUCCESS），与 window 实现的诊断行配对。
+        rt_log("[HLE_INFO] nvnQueueAcquireTexture: -> idx=%d result=%d", *(int *)(uintptr_t)index, (int)c->x[0]);
+    }
     // NVN_QUEUE_ACQUIRE_TEXTURE_RESULT_SUCCESS 与 NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS 都是 0，
     // 因此 window 实现放在 x0 的返回值可以直接作为 queue 结果返回。
 }
