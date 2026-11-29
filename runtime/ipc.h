@@ -42,6 +42,13 @@ typedef void (*IpcHandler)(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
 // 《健身环大冒险》适配：hid 服务后端（ipc_hid.c）。sm: 服务表的 "hid" 项指向它；
 // 它再通过 CreateAppletResource 返回 IAppletResource 子会话。
 void hid_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
+// 在 ldr_load 之后、hostfn_seal 之前调用：把 sdk 模块里 GetNpadStyleSet 的导入 GOT 槽
+// （sdk+0x11E4468，唯一调用者是 sdk+0x357290）换成按 NpadIdType 返回 JoyDual 的 host 函数。
+// 原因见 ipc_hid.c 顶部注释：SDK 会清零客户端映射的 HID 共享内存，低层 getter 因此返回 0x58cca。
+void hid_patch_sdk_style_get(void);
+// 诊断：把当前 HID 共享内存里的 Player1 style_tag / JoyDual 连接位打印到日志。
+// ov_diag.c 在 NN_ABORT 时调用，用来确认异常发生时共享内存是否已被 SDK 清零。
+void hid_debug_dump_state(const char *why);
 
 // 《健身环大冒险》适配：pl:u 平台共享字体后端（ipc_pl.c）。
 // 共享内存里依次放 6 个 key=0 的 BFTTF 条目（8 字节头 + 明文 TTF），
@@ -76,7 +83,18 @@ __attribute__((noreturn)) void ipc_unimplemented(const IpcSession *s, const IpcR
 #define IPC_ARG(rq, T, off) (*(const T *)ipc_arg((rq), (off), sizeof(T)))
 
 // Transfer memory from svcCreateTransferMemory (0x15), a KERN_TMEM handle object.
-typedef struct { uint64_t addr, size; uint32_t perm; } IpcTransferMemory;
+//
+// 《健身环大冒险》适配：本运行时的 svcMapSharedMemory(0x13)/svcMapTransferMemory(0x51) 目前是
+// “把源缓冲区复制到客户端地址”，而不是真正的物理页别名。因此映射完成后，客户端（guest）看到的是
+// 另一份副本，服务端继续写 addr 指向的源缓冲区时 guest 看不到；反之 guest 写副本时服务端也看不到。
+// on_map 在复制完成后回调，让共享内存服务把内部指针切到客户端地址（hid 就是这样处理 Npad 状态的）。
+// 非 NULL 时由 map_transfer_memory 在复制完成后调用 on_map(map_ctx, 客户端地址)。
+typedef struct {
+    uint64_t addr, size;
+    uint32_t perm;
+    void (*on_map)(void *ctx, uint64_t addr);
+    void *map_ctx;
+} IpcTransferMemory;
 
 // Server objects alive now and closed so far (the probe checks CloseHandle releases them).
 long ipc_sessions_live(void);

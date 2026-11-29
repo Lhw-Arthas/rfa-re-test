@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "host.h"
+#include "ipc.h"
 #include "platform/platform.h"
 
 // 读取 guest 的 NUL 结尾字符串；不可读/为空时返回固定占位文本。buf 始终以 NUL 结尾。
@@ -58,6 +59,10 @@ static void ov_abort_impl(Cpu *c) {
     result_text(c->x[4], result, sizeof result, &result_is_ptr);
     ldr_describe(c->x[30] - 4, caller, sizeof caller);
 
+    // 诊断 HID 断言：打印 Player1 的 style_tag 与 JoyDual 连接位。
+    // 若这里是 0，说明 SDK 在映射后把共享内存清空，低层 GetNpadStyleSet 因此返回 0x58cca。
+    hid_debug_dump_state("NN_ABORT");
+
     rt_log("[HLE_FATAL] NN_ABORT at %s:%d (%s): %s, result=%s (arg x4=%#llx%s)", fl, line, f, e, result,
            (unsigned long long)c->x[4], result_is_ptr ? "" : ", not readable");
     rt_log("[HLE_FATAL] NN_ABORT caller %s", caller);
@@ -75,8 +80,8 @@ HOST_OVERRIDE("_ZN2nn4diag6detail10VAbortImplEPKcS3_S3_iPKNS_6ResultEPKNS_2os17U
                ov_vabort_impl);
 HOST_OVERRIDE("_ZN2nn4diag6detail9AbortImplEPKcS3_S3_iPKNS_6ResultEPKNS_2os17UserExceptionInfoE",
                ov_abort_impl);
-// 生成代码里 f_7002f57290 的 abort 调用传了 6 个参数（expr/func/file/line/result/fmt），
-// 对应下面这个重载；它是实际最先命中的符号，VAbortImpl 只是内部再调用。
+// 生成代码里 f_7002f57290 的 abort 调用传了 6 个参数（expr/func/file/line/result/fmt）。
+// 这里先注册几个常见的非变参重载；本游戏实际命中的是文件末尾带 ...z 的变参版本。
 HOST_OVERRIDE("_ZN2nn4diag6detail9AbortImplEPKcS3_S3_iPKNS_6ResultES3_", ov_abort_impl);
 HOST_OVERRIDE("_ZN2nn4diag6detail9AbortImplEPKcS3_S3_iPKNS_6ResultE", ov_abort_impl);
 HOST_OVERRIDE("_ZN2nn4diag6detail9AbortImplEPKcS3_S3_iNS_6ResultE", ov_abort_impl);
@@ -84,3 +89,8 @@ HOST_OVERRIDE("_ZN2nn4diag6detail9AbortImplEPKcS3_S3_i", ov_abort_impl);
 HOST_OVERRIDE("_ZN2nn4diag6detail9AbortImplEPKcS3_S3_iRKNS_6ResultE", ov_abort_impl);
 HOST_OVERRIDE("_ZN2nn4diag6detail10VAbortImplEPKcS3_S3_iPKNS_6ResultES3_St9__va_list",
                ov_vabort_impl);
+// 《健身环大冒险》实际命中的是带 C 变参的 AbortImpl（...S3_z）。之前只覆盖了非变参版本，
+// 结果跑到 SDK 自己的 AbortImpl 里再调用被覆盖的 VAbortImpl，日志只能看到 AbortImpl+0x54。
+// 直接覆盖这个精确符号后，ov_abort_impl 打印的 caller 就是真正的断言点（如 sdk+0x357318）。
+// 变参部分不展开，只读取前 5 个参数，避免在崩溃路径里再次越界。
+HOST_OVERRIDE("_ZN2nn4diag6detail9AbortImplEPKcS3_S3_iPKNS_6ResultES3_z", ov_abort_impl);

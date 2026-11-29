@@ -15,6 +15,7 @@
 #include "cfg.h"
 #include "fs.h"
 #include "gfx.h"
+#include "ipc.h"
 #include "nvn_api.h"
 #include "vk.h"
 #include "platform/platform.h"
@@ -470,6 +471,11 @@ void rt_boot(void) {
     // Shaders and pipelines recorded in earlier runs are made ready while the modules load; the guest waits for them.
     PlatThread *warm = plat_thread_new(prewarm_main, NULL, "prewarm");
     ldr_load(rt_config()->exefs);
+    // 《健身环大冒险》适配：sdk+0x357290 的 GetNpadStyleSet 会调用 GOT 0x7003DE4468 处的
+    // 导入函数，后者读取被 SDK 自己清零的 HID 共享内存并返回 ResultNpadNotConnected(0x58CCA)。
+    // 在 hostfn_seal 之前把这个 GOT 槽换成 host 函数，按 NpadIdType 返回 JoyDual/Handheld/未连接。
+    // 必须在 ldr_load 之后（GOT 已重定位）、hostfn_seal 之前（hostfn_register 仍可用）。
+    hid_patch_sdk_style_get();
     rt_patches_init();
     // 《健身环大冒险》适配：以下三个初始化都是 XC3 专属逻辑，暂时禁用（函数体保留，后续按 Ring Fit 重写）：
     //   frame_step_init()  —— 按 XC3 的 main+0x1b42db0 vsync 计数做 60FPS/实时帧步进；

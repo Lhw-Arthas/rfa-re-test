@@ -307,7 +307,12 @@ static void sm_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
 // 《健身环大冒险》适配：hid 的 IAppletResource::GetSharedMemoryHandle 返回共享内存句柄后，
 // 客户端会用 svcMapSharedMemory(0x13) 或 svcMapTransferMemory(0x51) 把它映射到自己的地址空间。
 // 这里的 KERN_TMEM 对象已经指向 mem_kernel_alloc 分配的 guest 可见缓冲区；映射时把内容复制到
-// 客户端请求的地址即可（首次为全零；后续若服务端更新缓冲区，需要重新映射/同步）。
+// 客户端请求的地址（本项目没有真正的物理页别名，所以复制后 guest 和服务端各有一份副本）。
+//
+// 关键：HID 的 SDK 客户端在映射之后会自己往这块内存写初始化数据（包括把 Npad 的 style_tag
+// 清零），之后它的 GetNpadStyleSet 只读客户端这份副本。服务端如果继续写源缓冲区，SDK 永远
+// 看不到。因此复制完成后调用 on_map 回调，让 hid 后端把 g_hid.shared 切到客户端地址；之后
+// 服务端的所有读写都落在 SDK/guest 真正看到的那份内存上。
 static uint32_t map_transfer_memory(uint64_t handle, uint64_t addr, uint64_t size) {
     IpcTransferMemory *t = kern_handle_get((uint32_t)handle, KERN_TMEM);
     if (!t) return IPC_R_BAD_HANDLE;
@@ -327,6 +332,8 @@ static uint32_t map_transfer_memory(uint64_t handle, uint64_t addr, uint64_t siz
     // 这里按 handle 查表复制，客户端把两块内存映射到不同虚拟地址时不会互相覆盖。
     rt_log("[HLE_INFO] ipc: mapped transfer memory handle=%#x src=%#llx dst=%#llx+%#llx",
            (uint32_t)handle, (unsigned long long)t->addr, (unsigned long long)addr, (unsigned long long)size);
+    // 副本已经就绪：通知共享内存服务切换视图（hid 会在回调里把 Npad 状态指针设为 addr）。
+    if (t->on_map) t->on_map(t->map_ctx, addr);
     return 0;
 }
 

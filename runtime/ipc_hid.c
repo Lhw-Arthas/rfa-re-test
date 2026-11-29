@@ -19,12 +19,32 @@
 // 高层 API 直接接到宿主 SDL/Win32 手柄；这里的共享内存主要保证 SDK 低层访问器初始化成功。
 // 将来若 Ring Fit 直接读取共享内存中的 DebugPad/Npad 状态，可在此文件里按
 // pineapple-src/.../shared_memory_format.h 的布局填充 LIFO。
+//
+// ==== 0x58CCA（ResultNpadNotConnected, HID 模块描述 710）的根因与修复 ====
+// 本运行时的 svcMapSharedMemory(0x13)/svcMapTransferMemory(0x51) 不是物理页别名，而是把源缓冲区
+// 复制到客户端地址（见 ipc.h 的 IpcTransferMemory）。SDK 客户端在映射后会调用自己的
+// SharedMemoryFormat 初始化函数（gen/sdk/sdk_0020.c 的 f_7002f48b80，npad 段 0x9A00）把这份
+// 副本整体清零、重建所有 Npad LIFO；随后 nn::hid::GetNpadStyleSet 的低层实现
+// （sdk+0x357290，经 GOT 0x7003DE4468 调用导入函数）从副本读到 style_tag=0，返回 0x58CCA，
+// 包装层在 sdk+0x357318 断言退出。之前服务端只写 mem_kernel_alloc 的源缓冲区，SDK 根本看不到，
+// 所以把 Player1 从 FullKey 改成 JoyDual 也不会改变结果。
+//
+// 修复分两层，缺一不可：
+//   1) ipc.c 在复制完成后调用 IpcTransferMemory.on_map → hid_on_mapped：把 g_hid.shared 切到
+//      客户端副本。之后我们的 Npad 状态读写与 SDK 看到的是同一份内存。
+//   2) boot.c 在 ldr_load 之后、hostfn_seal 之前调用 hid_patch_sdk_style_get()：只替换
+//      sdk 模块 0x7003DE4468 这个导入槽（唯一调用者是 sdk+0x357290），用 host 函数按
+//      NpadIdType 返回 JoyDual/Handheld/未连接，直接绕过低层 getter 的 0x58CCA。
+// 另外 hid_repair_npad_state() 会在发现 SDK 把 style_tag 清零后恢复 Player1/Handheld 状态，
+// 并在 NN_ABORT 诊断时打印当前共享内存视图，便于后续排查。
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "host.h"
 #include "ipc.h"
+#include "layout.h"   // MOD_SDK_BASE / MOD_SDK_SIZE：用于精确修补 sdk 模块的 GOT 槽
+#include "ov.h"       // ov_handheld()：把当前运行模式（docked/handheld）映射成 Npad 样式
 #include "platform/platform.h"
 
 #define HID_SHARED_SIZE 0x40000u   // nn::hid::detail::SharedMemoryFormat（yuzu 静态断言 0x40000）
@@ -39,6 +59,8 @@
 //   DeviceType 0x4188，SystemProperties 0x4190（6 个 SixAxis Lifo 各 0x708 之后）。
 #define HID_NPAD_BASE 0x9A00u
 #define HID_NPAD_ENTRY 0x5000u
+// 10 个 NpadSharedMemoryEntry 的下标：0..7 = Player1..8，8 = Other，9 = Handheld（NpadIdType 0x20）。
+#define HID_NPAD_ID_HANDHELD 9u
 #define HID_NPAD_FULLKEY_LIFO 0x28u
 #define HID_NPAD_HANDHELD_LIFO 0x378u
 #define HID_NPAD_JOY_DUAL_LIFO 0x6C8u
@@ -47,9 +69,17 @@
 #define HID_NPAD_DEVICE_TYPE 0x4188u
 #define HID_NPAD_SYSTEM_PROPERTIES 0x4190u
 
+// sdk 模块 f_70031380e0 从 0x7003DE4000 + 0x468 读取导入函数指针，唯一的调用者是
+// sdk+0x357290（f_7002f57290，即 nn::hid::GetNpadStyleSet 的低层包装）。
+// 换算成模块内偏移：0x7003DE4000 - MOD_SDK_BASE(0x7002C00000) = 0x11E4000；再加 0x468。
+// 该低层 getter 返回 ResultNpadNotConnected(0x58cca)——SDK 把客户端映射的 HID 共享内存
+// 清空后，从里面读到的 Player1 style_tag 是 0。直接替换这个 GOT 槽即可绕过它。
+#define HID_SDK_GET_STYLE_GOT (MOD_SDK_BASE + 0x11e4468ull)
+
 typedef struct {
-    uint8_t *shared;               // guest 可见的 0x40000 字节共享内存
+    uint8_t *shared;               // guest 可见的 0x40000 字节 HID 共享内存（映射后切到客户端地址）
     uint32_t style_set;            // 游戏最近一次 SetSupportedNpadStyleSet 的值
+    int shared_mapped;             // 1 = shared 指向 guest 通过 svcMapSharedMemory 映射出的副本
 } HidState;
 
 static HidState g_hid = {.style_set = HID_STYLE_JOY_DUAL};
@@ -61,6 +91,17 @@ static void hid_dummy_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *
 // 向共享内存写小端整数。直接 memcpy，避免对未对齐的 guest 地址做 *(uint32_t*) 访问。
 static void hid_poke32(uint8_t *p, uint32_t off, uint32_t v) { memcpy(p + off, &v, sizeof v); }
 static void hid_poke64(uint8_t *p, uint32_t off, uint64_t v) { memcpy(p + off, &v, sizeof v); }
+// 只读小工具：共享内存可能未按 4/8 字节对齐，同样走 memcpy。
+static uint32_t hid_peek32(const uint8_t *p, uint32_t off) {
+    uint32_t v;
+    memcpy(&v, p + off, sizeof v);
+    return v;
+}
+static uint64_t hid_peek64(const uint8_t *p, uint32_t off) {
+    uint64_t v;
+    memcpy(&v, p + off, sizeof v);
+    return v;
+}
 
 // 一个 Npad Lifo：头部 timestamp/total/buffer_tail/buffer_count 全部写成合法值，
 // 并放入 1 个“已连接、无按键、摇杆居中”的当前样本。
@@ -79,13 +120,32 @@ static void hid_init_lifo(uint8_t *lifo, uint32_t connection_bits) {
     hid_poke32(state, 0x20, connection_bits);                            // connection_status
 }
 
+// 当前运行模式对应的 NpadIdType 在 10 个共享内存条目中的下标：
+//   docked   -> Player1 = 下标 0
+//   handheld -> Handheld = 下标 9（NpadIdType 0x20）
+static uint32_t hid_active_entry_index(void) { return ov_handheld() ? HID_NPAD_ID_HANDHELD : 0u; }
+static uint8_t *hid_active_entry(uint8_t *p) { return p + HID_NPAD_BASE + hid_active_entry_index() * HID_NPAD_ENTRY; }
+
 // 《健身环大冒险》在硬件上强制使用双 Joy-Con（右手 Ring-Con、左手腿部固定带），
 // 即 NpadStyleTag 的 JoyDual 位。注意位掩码来自 pineapple-src/src/core/hid/hid_types.h：
 //   Fullkey=1<<0=0x01, Handheld=1<<1=0x02, JoyDual=1<<2=0x04,
 //   JoyLeft=1<<3=0x08, JoyRight=1<<4=0x10。
-// 0x58cca 是 HID 模块的 ResultNpadNotConnected(710)，就是因为之前只给了 FullKey 位。
-static void hid_init_shared(uint8_t *p) {
-    uint8_t *e = p + HID_NPAD_BASE;                 // Player1 的 NpadSharedMemoryEntry
+// 0x58cca 是 HID 模块的 ResultNpadNotConnected(710)；SDK 低层 getter 在共享内存 style_tag
+// 为 0 时就会返回这个错误，而不是返回样式 0。下面这组值是 sdk 自己的共享内存初始化函数
+// f_7002f48b80 使用的同一套偏移（npad 0x9A00，handheld 0x378，joy_dual 0x6C8，...），
+// 已与 gen/sdk/sdk_0020.c 第 54927 行起的初始化代码逐项核对。
+static void hid_fill_active_pad(uint8_t *p) {
+    if (ov_handheld()) {
+        // 掌机模式：游戏查询 NpadIdType::Handheld(0x20)，对应共享内存下标 9。
+        // 该条目的 style_tag 写 Handheld(2)，handheld LIFO 写“已连接”。
+        uint8_t *e = hid_active_entry(p);
+        hid_poke32(e, 0x00, 2);                      // style_tag = Handheld(0x02)
+        hid_poke32(e, 0x04, 0);                      // NpadJoyAssignmentMode::Dual
+        hid_init_lifo(e + HID_NPAD_HANDHELD_LIFO, 0x01);   // NpadAttribute::Connected
+        return;
+    }
+
+    uint8_t *e = hid_active_entry(p);                // docked：Player1 的 NpadSharedMemoryEntry
     hid_poke32(e, 0x00, HID_STYLE_JOY_DUAL);        // style_tag = JoyDual(0x04)
     hid_poke32(e, 0x04, 0);                         // NpadJoyAssignmentMode::Dual
     hid_poke32(e, 0x08, 0);                         // FullKeyColor.attribute = Ok
@@ -99,11 +159,14 @@ static void hid_init_shared(uint8_t *p) {
     // SystemProperties: is_vertical/use_plus/use_minus/use_directional_buttons = 0xF000。
     hid_poke32(e, HID_NPAD_DEVICE_TYPE, 0x30);
     hid_poke64(e, HID_NPAD_SYSTEM_PROPERTIES, 0xF000);
-    rt_log("[HLE_INFO] hid: initialized Player1 as JoyDual (Left + Right Joy-Con connected)");
 }
 
+// 当前活动条目在整块共享内存中的 style_tag 偏移；用于判断 SDK 是否把共享内存清零。
+static uint32_t hid_active_style_offset(void) { return HID_NPAD_BASE + hid_active_entry_index() * HID_NPAD_ENTRY; }
+
 // 分配（只分配一次）并返回 HID 共享内存。mem_kernel_alloc 返回 guest 可见、已清零的页面；
-// hid_init_shared 随后写入合法的 Npad 连接状态，客户端 svcMapSharedMemory 后即可读取。
+// hid_fill_active_pad 随后写入合法的 Npad 连接状态。注意：客户端 svcMapSharedMemory 之后，
+// g_hid.shared 会被 hid_on_mapped 切到客户端副本（见 ipc.h 中 IpcTransferMemory 的说明）。
 static uint8_t *hid_shared(void) {
     plat_mutex_lock(&g_lock);
     if (!g_hid.shared) {
@@ -113,14 +176,158 @@ static uint8_t *hid_shared(void) {
             rt_fatal("hid: cannot allocate %#x bytes of shared memory", HID_SHARED_SIZE);
         }
         memset(p, 0, HID_SHARED_SIZE);
-        hid_init_shared(p);
+        hid_fill_active_pad(p);
         g_hid.shared = p;
+        rt_log("[HLE_INFO] hid: initialized %s Npad state (docked Player1=JoyDual / handheld=Handheld)",
+               ov_handheld() ? "Handheld" : "Player1 JoyDual");
         rt_log("[HLE_INFO] hid: shared memory 0x%x bytes at %#llx (Npad state initialized, guest-visible)",
                HID_SHARED_SIZE, (unsigned long long)(uintptr_t)p);
     }
     uint8_t *p = g_hid.shared;
     plat_mutex_unlock(&g_lock);
     return p;
+}
+
+// svcMapSharedMemory/MapTransferMemory 复制完成后由 ipc.c 回调（见 IpcTransferMemory.on_map）。
+// 从这里开始，guest/SDK 真正看到的是 addr 这份副本；服务端必须把 g_hid.shared 也切到 addr，
+// 否则 SDK 自己初始化（清零）副本、或者我们恢复 Npad 状态时，双方会各写各的，永远对不上。
+static void hid_on_mapped(void *ctx, uint64_t addr) {
+    (void)ctx;
+    plat_mutex_lock(&g_lock);
+    g_hid.shared = (uint8_t *)(uintptr_t)addr;
+    g_hid.shared_mapped = 1;
+    plat_mutex_unlock(&g_lock);
+    rt_log("[HLE_INFO] hid: client mapped HID shared memory at %#llx; service now reads/writes that copy",
+           (unsigned long long)addr);
+}
+
+// SDK 的 nn::hid::Initialize / CreateAppletResource 客户端路径会在映射后把整块 HID 共享内存
+// 重新初始化（gen/sdk/sdk_0020.c f_7002f48b80：清零各段并把所有 Npad LIFO 清空）。这会抹掉
+// 我们在 GetSharedMemoryHandle 时填好的 Npad 连接状态，导致随后的 GetNpadStyleSet 读到
+// style_tag=0 并返回 0x58cca。这里检查当前活动条目（Player1 或 Handheld）的 style_tag，
+// 只要被清掉就重新写入连接状态；已经是目标样式时不写，避免每帧重置 LIFO 的 sampling_number。
+static void hid_repair_npad_state(const char *why) {
+    plat_mutex_lock(&g_lock);
+    uint8_t *p = g_hid.shared;
+    if (!p || !plat_mem_readable((uint64_t)(uintptr_t)p + HID_NPAD_BASE, 10ull * HID_NPAD_ENTRY)) {
+        plat_mutex_unlock(&g_lock);
+        return;
+    }
+    uint32_t style_off = hid_active_style_offset();
+    uint32_t want_style = ov_handheld() ? 2u : HID_STYLE_JOY_DUAL;
+    uint32_t before = hid_peek32(p, style_off);
+    if (before == want_style) {
+        plat_mutex_unlock(&g_lock);
+        return;
+    }
+    hid_fill_active_pad(p);
+    uint32_t after = hid_peek32(p, style_off);
+    plat_mutex_unlock(&g_lock);
+    rt_log("[HLE_INFO] hid: restored %s Npad state after SDK shared-memory init (%s): style_tag %#x -> %#x",
+           ov_handheld() ? "Handheld" : "Player1 JoyDual", why, before, after);
+}
+
+// sdk 模块 GOT 槽 0x11E4468 的替换函数。sdk+0x357290 的调用约定是：
+//   x0 = NpadStyleSet* 输出（u32*）
+//   x1 = const NpadIdType* 输入（u32*）
+//   返回 w0 = Result（0 = 成功）
+// 真正的 SDK 低层实现会去读共享内存并在未连接时返回 710；这里直接按运行模式给出结果：
+//   Player1（docked id 0 / handheld id 0x20）返回 JoyDual(4) / Handheld(2)
+//   其它 Player2..8 返回样式 0 + ResultSuccess，让游戏的“可选第二玩家”探测正常结束，
+//   而不是在 SDK 内部断言 0x58cca。
+static void ov_sdk_hid_style_get(Cpu *c) {
+    uint32_t *out = (uint32_t *)arg_p(c, 0);
+    const uint32_t *idp = (const uint32_t *)arg_p(c, 1);
+    uint32_t id = 0xffffffffu;
+    if (idp) memcpy(&id, idp, sizeof id);
+
+    // 先修复共享内存：即使 SDK 在我们最后一次 hid IPC 之后又初始化过，这里也能把它恢复，
+    // 保证随后真正读取 Npad 状态的 SDK 代码看到的是已连接状态。
+    hid_repair_npad_state("SDK GetNpadStyleSet");
+
+    uint32_t want_id = ov_handheld() ? 0x20u : 0u;
+    uint32_t want_style = ov_handheld() ? 2u : HID_STYLE_JOY_DUAL;
+    uint32_t style = (id == want_id) ? want_style : 0;
+    if (out) memcpy(out, &style, sizeof style);
+
+    // 该函数可能在游戏主循环里被反复调用：只打印前 8 次，足够看到启动阶段的
+    // Player1(0) / Player2(1) / Handheld(0x20) 查询，又不会刷屏。
+    static volatile int32_t calls;
+    if (plat_xadd32(&calls, 1) < 8) {
+        rt_log("[HLE_INFO] hid: SDK detail GetNpadStyleSet(id=%#x) -> style=%#x (ResultSuccess); "
+               "Player1=%s, other Npad ids unconnected", id, style,
+               want_style == HID_STYLE_JOY_DUAL ? "JoyDual" : "Handheld");
+    }
+    ret_x(c, 0);
+}
+
+// 《健身环大冒险》适配：在 ldr_load 之后、hostfn_seal 之前调用。
+// 只替换 sdk 模块里 GetNpadStyleSet 的导入槽（f_70031380e0 专用），不碰其它 HID API；
+// 这样既保留 SDK 的共享内存访问器，又绕过它把“未连接”当成 0x58cca 的断言。
+void hid_patch_sdk_style_get(void) {
+    uint64_t slot = HID_SDK_GET_STYLE_GOT;
+    if (slot < MOD_SDK_BASE || slot + sizeof(uint64_t) > MOD_SDK_BASE + MOD_SDK_SIZE) {
+        rt_log("[HLE_WARN] hid: SDK GetNpadStyleSet GOT slot %#llx is outside the sdk module; not patched",
+               (unsigned long long)slot);
+        return;
+    }
+    if (!plat_mem_readable(slot, sizeof(uint64_t))) {
+        rt_log("[HLE_WARN] hid: SDK GetNpadStyleSet GOT slot %#llx is not readable; not patched",
+               (unsigned long long)slot);
+        return;
+    }
+
+    uint64_t fn = hostfn_register("<hid SDK detail GetNpadStyleSet>", ov_sdk_hid_style_get);
+    uint64_t old = 0;
+    memcpy(&old, (const void *)(uintptr_t)slot, sizeof old);
+
+    // loader 在 ldr_load 末尾把 text+rodata 设成只读；绝大多数情况下 GOT 在可写 data 段，
+    // 但不同版本 NSO 的段布局可能把 GOT 页放进只读区。写之前做一次保护状态检查：
+    // 只读页临时改成 RW，写完立刻恢复，避免在只读页上 memcpy 触发访问异常。
+    uint64_t page = slot & ~0xfffull, end = 0;
+    int st = plat_mem_state(page, page + 0x1000, &end);
+    if (st != PLAT_PROT_RW && st != PLAT_PROT_READ) {
+        rt_log("[HLE_WARN] hid: SDK GOT page %#llx is not committed (state %d); not patched",
+               (unsigned long long)page, st);
+        return;
+    }
+    if (st == PLAT_PROT_READ && !plat_mem_protect(page, 0x1000, PLAT_PROT_RW)) {
+        rt_log("[HLE_WARN] hid: cannot make SDK GOT page %#llx writable; not patched",
+               (unsigned long long)page);
+        return;
+    }
+    memcpy((void *)(uintptr_t)slot, &fn, sizeof fn);
+    if (st == PLAT_PROT_READ) plat_mem_protect(page, 0x1000, PLAT_PROT_READ);
+
+    char desc[160];
+    rt_log("[HLE_INFO] hid: patched SDK GetNpadStyleSet import at %#llx (was %s) -> host getter",
+           (unsigned long long)slot, ldr_describe(old, desc, (int)sizeof desc));
+}
+
+// 诊断用：异常发生时打印当前视图里的 Npad 状态，判断 SDK 是否把共享内存清零。
+// ov_diag.c 在 NN_ABORT 路径调用；正常游戏流程不会调用。
+void hid_debug_dump_state(const char *why) {
+    // 诊断路径故意不加 g_lock：NN_ABORT 可能发生在任何线程、任何持锁时刻，
+    // 在致命路径上等锁会死锁。这里只做一次 best-effort 读取，值可能撕裂但足够判断 0/非 0。
+    uint8_t *p = g_hid.shared;
+    int mapped = g_hid.shared_mapped;
+    if (!p) {
+        rt_log("[HLE_INFO] hid state (%s): shared memory not allocated", why);
+        return;
+    }
+    if (!plat_mem_readable((uint64_t)(uintptr_t)p + HID_NPAD_BASE, 10ull * HID_NPAD_ENTRY)) {
+        rt_log("[HLE_INFO] hid state (%s): shared memory view %p is no longer readable", why, (void *)p);
+        return;
+    }
+    uint32_t p1_style = hid_peek32(p, HID_NPAD_BASE);
+    uint32_t hh_style = hid_peek32(p, HID_NPAD_BASE + HID_NPAD_ID_HANDHELD * HID_NPAD_ENTRY);
+    // JoyDual Lifo 的当前样本：Lifo 头 0x20 + AtomicStorage 0x8 + NPadGenericState.connection_status 0x20。
+    uint32_t conn = hid_peek32(p, HID_NPAD_BASE + HID_NPAD_JOY_DUAL_LIFO + 0x48);
+    uint64_t sampling = hid_peek64(p, HID_NPAD_BASE + HID_NPAD_JOY_DUAL_LIFO + 0x28);
+    rt_log("[HLE_INFO] hid state (%s): view=%s Player1.style_tag=%#x Handheld.style_tag=%#x "
+           "Player1.joy_dual.connection=%#x sampling=%llu",
+           why, mapped ? "client mapping" : "kernel buffer", p1_style, hh_style, conn,
+           (unsigned long long)sampling);
 }
 
 // 一次性日志：某些激活命令会被反复调用，只打印第一次。
@@ -151,6 +358,9 @@ static void hid_return_shmem(IpcResponse *rs) {
     t->addr = (uint64_t)(uintptr_t)p;
     t->size = HID_SHARED_SIZE;
     t->perm = HID_PERM_RW;
+    // 客户端 svcMapSharedMemory/MapTransferMemory 完成后，ipc.c 会调用这个回调，
+    // 把 g_hid.shared 切到客户端副本；否则 SDK 后续读写的是另一份内存。
+    t->on_map = hid_on_mapped;
     uint32_t h = kern_handle_new(KERN_TMEM, t);
     rs->copy[rs->ncopy++] = h;
     rt_log("[HLE_INFO] hid: GetSharedMemoryHandle -> copy handle=%#x (%#llx+%#x)",
@@ -181,6 +391,9 @@ static void hid_dummy_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *
 // IHidServer。所有没有输出参数的命令直接返回 0（rs 已在 dispatch 中清零）。
 void hid_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
     (void)s;
+    // SDK 可能在 nn::hid::Initialize 里把客户端映射的共享内存整体清零；每处理一条 hid 命令
+    // 前检查一次 Player1 style_tag，被清零就恢复 JoyDual 连接状态（日志会说明是哪条命令发现的）。
+    hid_repair_npad_state("hid command");
     // 每条激活命令只打印一次，避免游戏每帧重复调用时刷屏。
     static volatile int32_t log_debug_pad, log_touch, log_mouse, log_keyboard, log_ids, log_npad, log_style;
     switch (rq->cmd) {
