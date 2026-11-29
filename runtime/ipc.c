@@ -31,6 +31,15 @@ static volatile int32_t g_live;
 static volatile int64_t g_released, g_requests;
 static _Thread_local const Cpu *t_req;   // guest context of the request being served
 
+// 《健身环大冒险》适配：原项目只有 XC3_TRACE=ipc 才打印 IPC 命令与结果，而排查图形/网络初始化崩溃时
+// 用户打开的是 XC3_TRACE=hle。这里让 hle 位也打开 IPC 追踪，保证 HLE ENTER/RETURN 与 sm:/IPC 日志
+// 在同一个日志流里按时间顺序出现；单独设置 XC3_TRACE=ipc 仍然有效。
+static int ipc_trace_enabled(void) { return (rt_trace & (RT_TRACE_IPC | RT_TRACE_HLE)) != 0; }
+
+// sm: 的请求量很小（启动时 RegisterClient + 若干 GetServiceHandle），无论是否打开追踪都打印；
+// 其他服务（例如 audren:u 的周期命令）只在 ipc/hle 追踪位打开时打印，避免默认日志被刷屏。
+static int ipc_log_enabled(const IpcSession *s) { return ipc_trace_enabled() || !strcmp(s->name, "sm:"); }
+
 long ipc_sessions_live(void) { return plat_cas32(&g_live, 0, 0); }
 uint64_t ipc_sessions_released(void) { return (uint64_t)plat_cas64(&g_released, 0, 0); }
 
@@ -56,7 +65,7 @@ void ipc_handle_closed(int kind, void *obj) {
     if (kind != KERN_SESSION) rt_fatal("ipc_handle_closed: handle kind %d", kind);
     IpcSession *s = obj;
     if (plat_dec32(&s->refs)) return;
-    if (rt_trace & RT_TRACE_IPC) rt_log("ipc: %s closed", s->name);
+    if (ipc_log_enabled(s)) rt_log("[HLE_IPC] %s session closed", s->name);
     if (s->close) s->close(s->state);
     free(s);
     plat_dec32(&g_live);
@@ -104,8 +113,8 @@ void ipc_out(IpcResponse *rs, const void *p, uint32_t n) {
 
 void ipc_unimplemented(const IpcSession *s, const IpcRequest *rq) {
     fflush(stdout);
-    rt_logf("ipc: %s command %u (type %u, data %u bytes, x%u a%u b%u w%u c%u, copy %u move %u)\n", s->name,
-            rq->cmd, rq->type, rq->data_size, rq->nx, rq->na, rq->nb, rq->nw, rq->nc, rq->ncopy, rq->nmove);
+    rt_logf("[HLE_WARN] ipc: %s command %u (type %u, data %u bytes, x%u a%u b%u w%u c%u, copy %u move %u)\n",
+            s->name, rq->cmd, rq->type, rq->data_size, rq->nx, rq->na, rq->nb, rq->nw, rq->nc, rq->ncopy, rq->nmove);
     ipc_backtrace();
     rt_fatal("ipc: %s command %u is not implemented", s->name, rq->cmd);
 }
@@ -236,11 +245,19 @@ static void dispatch(IpcSession *s, uint32_t *m) {
         ipc_backtrace();
         rt_fatal("ipc: %s message type %u is not implemented", s->name, rq.type);
     }
+    if (ipc_log_enabled(s)) {
+        char d[160];
+        // 请求入口日志：即使 handler 内部 fatal 或崩溃，也能看到最后一条发往哪个服务、哪个命令号。
+        rt_log("[HLE_IPC] %s <- %s cmd=%u (type %u, data %u bytes) from %s", s->name,
+               tipc ? "tipc" : rq.type == T_CONTROL || rq.type == T_CONTROL_CTX ? "control" : "cmd", rq.cmd,
+               rq.type, rq.data_size, t_req ? ldr_describe(t_req->x[30], d, sizeof d) : "host");
+    }
     if (rq.type == T_CONTROL || rq.type == T_CONTROL_CTX) control(s, &rq, &rs);
     else s->handler(s, &rq, &rs);
-    if (rt_trace & RT_TRACE_IPC) {
+    if (ipc_log_enabled(s)) {
         char d[160];
-        rt_log("ipc: %s %s %u -> %#x (copy %u move %u) from %s", s->name,
+        // 关键排查日志：服务名、请求类型、命令号与最终 Result 在同一行，崩溃前最后一条 IPC 一目了然。
+        rt_log("[HLE_IPC] %s %s cmd=%u -> result=%#x (copy %u move %u) from %s", s->name,
                tipc ? "tipc" : rq.type == T_CONTROL || rq.type == T_CONTROL_CTX ? "control" : "cmd", rq.cmd,
                rs.result, rs.ncopy, rs.nmove, t_req ? ldr_describe(t_req->x[30], d, sizeof d) : "host");
     }
@@ -254,12 +271,18 @@ static void sm_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
     case 1: {         // GetServiceHandle(name)
         char name[9] = {0};
         memcpy(name, ipc_arg(rq, 0, 8), 8);
+        // 无论是否打开 XC3_TRACE，sm: 的服务名都打印：启动阶段数量很少，且这是“游戏接下来要访问哪个服务”
+        // 最直接的证据。命令号与结果是 dispatch() 的 [HLE_IPC] 行。
+        rt_log("[HLE_IPC] sm::GetServiceHandle(\"%s\")", name);
         for (unsigned i = 0; i < sizeof services / sizeof *services; i++)
             if (!strcmp(services[i].name, name)) {
-                rs->move[rs->nmove++] = ipc_session_new(services[i].name, services[i].handler, NULL, NULL);
-                rt_log("ipc: opened service %s", services[i].name);
+                uint32_t handle = ipc_session_new(services[i].name, services[i].handler, NULL, NULL);
+                rs->move[rs->nmove++] = handle;
+                rt_log("[HLE_IPC] sm::GetServiceHandle(\"%s\") -> handle=%#x", services[i].name, handle);
                 return;
             }
+        // 未实现的服务不能静默返回空句柄：明确报出名字后停止，避免游戏拿着 0 句柄继续跑并在 +0x20 崩溃。
+        rt_log("[HLE_WARN] sm: service \"%s\" has no host backend", name);
         fflush(stdout);
         ipc_backtrace();
         rt_fatal("sm: service \"%s\" is not implemented", name);
@@ -279,11 +302,14 @@ int ipc_svc(Cpu *c, uint32_t imm) {
         for (int i = 0; i < 12 && p[i]; i++) name[i] = p[i];
         if (strcmp(name, "sm:")) {
             t_req = c;
+            rt_log("[HLE_WARN] ConnectToNamedPort(\"%s\"): only sm: is served", name);
             ipc_backtrace();
             rt_fatal("ConnectToNamedPort(\"%s\"): only sm: is served", name);
         }
         x[0] = 0;
         x[1] = ipc_session_new("sm:", sm_handler, NULL, NULL);
+        // 启动阶段唯一允许直接连接的命名端口；打印句柄值，便于与后续 svcSendSyncRequest 的句柄对照。
+        rt_log("[HLE_IPC] ConnectToNamedPort(\"sm:\") -> handle=%#x", (uint32_t)x[1]);
         return 1;
     }
     case 0x21: case 0x22: {   // SendSyncRequest(w0 handle) / WithUserBuffer(x0 buffer, x1 size, w2 handle)

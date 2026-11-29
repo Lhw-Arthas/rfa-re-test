@@ -475,6 +475,11 @@ static void ov_account_initialize(Cpu *c) {
     uint64_t uid[2];
     (void)c;
     account_uid(uid);
+    // 《健身环大冒险》适配：确认本地存档账号已经生成。后面的 TryOpenPreselectedUser/GetUserId 都依赖这个
+    // Uid；如果这里没有输出，说明游戏调用的 account 初始化符号与我们的 override 不一致，需要看
+    // XC3_TRACE=hle 的 ENTER 行。hi 在前、lo 在后，拼起来就是存档目录名使用的 128 位 Uid。
+    rt_log("[HLE_INFO] nn::account::Initialize: local user uid=%016llx%016llx (offline, persisted)",
+           (unsigned long long)uid[1], (unsigned long long)uid[0]);
 }
 
 // bool TryOpenPreselectedUser(UserHandle *out)
@@ -491,6 +496,12 @@ static void ov_open_user(Cpu *c) {
             ok = 1;
         }
     plat_mutex_unlock(&account_lock);
+    // 《健身环大冒险》适配：UserHandle 不是内核句柄，而是 {Uid, token} 结构。这里打印 token 与 Uid，
+    // 便于确认游戏拿到的是有效用户；若游戏随后崩溃且 x0 为 0，至少能排除“这里返回了 false/空用户”。
+    if (ok)
+        rt_log("[HLE_INFO] nn::account::TryOpenPreselectedUser -> true (uid=%016llx%016llx, token=%llu)",
+               (unsigned long long)out->uid.hi, (unsigned long long)out->uid.lo,
+               (unsigned long long)out->token);
     ret_x(c, (uint64_t)ok);
 }
 
@@ -940,6 +951,17 @@ static void ov_pseudo_device_id(Cpu *c) {
 #define NIFM_R_NO_NETWORK 0x6a46eu   // module 110 (nifm), description 3400: network not available
 static void ov_nifm_unavailable(Cpu *c) { ret_x(c, NIFM_R_NO_NETWORK); }
 
+// Result nn::nifm::Initialize()
+// 《健身环大冒险》适配：原实现直接返回 0（成功），但本机根本没有 nifm:u 服务，SDK 内部的 nifm
+// 静态对象仍是空指针。游戏若相信“初始化成功”并继续调用未覆盖的 nifm 接口，就会解引用 [0+0x20]。
+// 这里改为返回 NIFM_R_NO_NETWORK，让游戏的网络初始化走离线分支；同时打印结果，便于确认游戏是否
+// 检查了这个返回值。若日志显示游戏忽略错误继续调用 nifm，再按下一个崩溃接口补精确存根。
+static void ov_nifm_initialize(Cpu *c) {
+    rt_log("[HLE_WARN] nn::nifm::Initialize -> %#x (offline host: no nifm:u service; reporting no network)",
+           NIFM_R_NO_NETWORK);
+    ret_x(c, NIFM_R_NO_NETWORK);
+}
+
 // ---- XC3: int clock_gettime(clockid_t, struct timespec *), musl in sdk. Its CLOCK_REALTIME path reads a time service
 // session the host never opens, so std::chrono::system_clock::now threw. Every clock comes from the host instead:
 // CLOCK_REALTIME (0) from the host's wall clock, the others from its monotonic clock.
@@ -1088,7 +1110,7 @@ HOST_OVERRIDE("_ZN2nn2oe43GetUserInactivityDetectionTimeExtensionModeEv", ov_ret
 HOST_OVERRIDE("_ZN2nn2oe37IsUserInactivityDetectionTimeExtendedEv", ov_ret_zero);
 HOST_OVERRIDE("_ZN2nn2oe17GetPseudoDeviceIdEPNS_4util4UuidE", ov_pseudo_device_id);
 
-HOST_OVERRIDE("_ZN2nn4nifm10InitializeEv", ov_ret_zero);
+HOST_OVERRIDE("_ZN2nn4nifm10InitializeEv", ov_nifm_initialize);
 HOST_OVERRIDE("_ZN2nn4nifm18IsNetworkAvailableEv", ov_ret_zero);
 HOST_OVERRIDE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", ov_ret_zero);
 HOST_OVERRIDE("_ZN2nn4nifm20SubmitNetworkRequestEv", ov_nop);

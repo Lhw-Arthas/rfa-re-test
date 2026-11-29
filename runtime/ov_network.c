@@ -21,7 +21,9 @@ static void ov_ssl_fail(Cpu *c) { ret_x(c, SSL_R_UNAVAILABLE); }
 static void ov_friends_fail(Cpu *c) { ret_x(c, FRIENDS_R_UNAVAILABLE); }
 
 static void ov_socket_initialize(Cpu *c) {
-    rt_log("socket: offline host: sockets fail with ENETDOWN");
+    // 《健身环大冒险》适配：本机离线。Initialize 成功，但所有 socket 调用返回 ENETDOWN；游戏应在
+    // IsNetworkAvailable 返回 false 后跳过联网。日志用于确认它确实调用了 socket 初始化。
+    rt_log("[HLE_INFO] socket: offline host: Initialize succeeds, sockets fail with ENETDOWN");
     ret_x(c, 0);
 }
 
