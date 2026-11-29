@@ -24,15 +24,27 @@ typedef struct { int8_t players; uint8_t pad[3]; uint32_t selected; } Controller
 _Static_assert(sizeof(NpadState) == 40 && sizeof(MouseState) == 40 && sizeof(KeyboardState) == 48, "hid state ABI");
 _Static_assert(sizeof(ControllerSupportResult) == 8, "controller support result ABI");
 
-enum { STYLE_FULL_KEY = 1, STYLE_HANDHELD = 2, ATTR_CONNECTED = 1 };
+// NpadStyleSet（pineapple-src/src/core/hid/hid_types.h）：
+//   Fullkey=1<<0=0x01, Handheld=1<<1=0x02, JoyDual=1<<2=0x04,
+//   JoyLeft=1<<3=0x08, JoyRight=1<<4=0x10。
+// 《健身环大冒险》在硬件上强制双 Joy-Con（右手 Ring-Con + 左手腿部固定带），因此默认是 JoyDual；
+// 之前默认 FullKey 会让 SDK 查询 JoyDual 状态时返回 ResultNpadNotConnected(0x58cca)。
+enum {
+    STYLE_FULL_KEY = 1,
+    STYLE_HANDHELD = 2,
+    STYLE_JOY_DUAL = 4,
+    ATTR_CONNECTED = 1,
+    ATTR_LEFT_CONNECTED = 4,
+    ATTR_RIGHT_CONNECTED = 0x10,
+};
 
 static PlatMutex lock = PLAT_MUTEX_INIT;
-static uint32_t styles = STYLE_FULL_KEY;
+static uint32_t styles = STYLE_JOY_DUAL;
 static int enabled, allowed = 1, mouse_ready, keyboard_ready;
 static int64_t sample;
 
 static uint32_t pad_id(void) { return ov_handheld() ? 0x20u : 0u; }
-static uint32_t pad_style(void) { return ov_handheld() ? STYLE_HANDHELD : STYLE_FULL_KEY; }
+static uint32_t pad_style(void) { return ov_handheld() ? STYLE_HANDHELD : STYLE_JOY_DUAL; }
 
 static const uint32_t *need_id(Cpu *c, int i, const char *fn) {
     const uint32_t *id = arg_p(c, i);
@@ -47,7 +59,7 @@ static void ov_initialize_npad(Cpu *c) {
     enabled = 1;
     plat_mutex_unlock(&lock);
     rt_log("hid: controllers initialized (one connected %s controller)",
-           ov_handheld() ? "handheld" : "full-key");
+           ov_handheld() ? "handheld" : "dual Joy-Con (JoyDual)");
 }
 
 // void SetSupportedNpadIdType(const NpadIdType *ids, size_t count)
@@ -92,6 +104,8 @@ static void npad_states(Cpu *c, uint32_t want) {
     plat_mutex_unlock(&lock);
     if (live) {
         s.attributes = ATTR_CONNECTED;
+        if (want == STYLE_JOY_DUAL)
+            s.attributes |= ATTR_LEFT_CONNECTED | ATTR_RIGHT_CONNECTED;   // NpadAttribute 0x15
         input_poll(&s.buttons, &s.lx, &s.ly, &s.rx, &s.ry);
     }
     *out = s;
@@ -99,6 +113,7 @@ static void npad_states(Cpu *c, uint32_t want) {
 }
 static void ov_states_full_key(Cpu *c) { npad_states(c, STYLE_FULL_KEY); }
 static void ov_states_handheld(Cpu *c) { npad_states(c, STYLE_HANDHELD); }
+static void ov_states_joy_dual(Cpu *c) { npad_states(c, STYLE_JOY_DUAL); }
 static void ov_states_joycon(Cpu *c) { npad_states(c, 0); }
 
 // XC3. void GetNpadState(<State> *out, const NpadIdType &id): GetNpadStates with a count of one.
@@ -110,7 +125,7 @@ static void npad_state(Cpu *c, uint32_t want) {
 }
 static void ov_state_full_key(Cpu *c) { npad_state(c, STYLE_FULL_KEY); }
 static void ov_state_handheld(Cpu *c) { npad_state(c, STYLE_HANDHELD); }
-static void ov_state_joycon(Cpu *c) { npad_state(c, 0); }
+static void ov_state_joy_dual(Cpu *c) { npad_state(c, STYLE_JOY_DUAL); }
 
 // XC3: the touch screen. The host has none, so every sample holds no touches.
 // void InitializeTouchScreen()
@@ -507,13 +522,13 @@ HOST_OVERRIDE("_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm", ov_supported_ids);
 HOST_OVERRIDE("_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", ov_supported_styles);
 HOST_OVERRIDE("_ZN2nn3hid15GetNpadStyleSetERKj", ov_style_set);
 HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj", ov_states_full_key);
-HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj", ov_states_joycon);
+HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj", ov_states_joy_dual);
 HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj", ov_states_joycon);
 HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", ov_states_joycon);
 HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj", ov_states_handheld);
 HOST_OVERRIDE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", ov_state_full_key);
 HOST_OVERRIDE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", ov_state_handheld);
-HOST_OVERRIDE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj", ov_state_joycon);
+HOST_OVERRIDE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj", ov_state_joy_dual);
 HOST_OVERRIDE("_ZN2nn3hid21InitializeTouchScreenEv", ov_initialize_touch);
 HOST_OVERRIDE("_ZN2nn3hid20GetTouchScreenStatesILm16EEEiPNS0_16TouchScreenStateIXT_EEEi", ov_touch_states);
 HOST_OVERRIDE("_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE", ov_hold_type);

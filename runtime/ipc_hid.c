@@ -29,23 +29,30 @@
 
 #define HID_SHARED_SIZE 0x40000u   // nn::hid::detail::SharedMemoryFormat（yuzu 静态断言 0x40000）
 #define HID_PERM_RW 3u
-#define HID_STYLE_FULL_KEY 1u      // NpadStyleSet::Fullkey
+#define HID_STYLE_FULL_KEY 1u      // NpadStyleSet::Fullkey = 1<<0
+#define HID_STYLE_JOY_DUAL 4u      // NpadStyleSet::JoyDual = 1<<2（不是 0x10；0x10 是 JoyRight）
 
 // nn::hid::detail::SharedMemoryFormat 中 NPad 段的偏移/尺寸（yuzu shared_memory_format.h）：
 //   npad            0x9A00，每个 NpadSharedMemoryEntry 0x5000，共 10 个
-//   NpadInternalState 内 fullkey_lifo 偏移 0x28，handheld_lifo 0x378
-// 每个 Lifo 头 0x20（timestamp/total/buffer_tail/buffer_count），随后 17 个 0x30 条目。
+//   NpadInternalState 内各 Lifo 偏移（每个 Lifo 0x350：头 0x20 + 17 * 0x30 条目）：
+//     fullkey 0x28, handheld 0x378, joy_dual 0x6C8, joy_left 0xA18, joy_right 0xD68
+//   DeviceType 0x4188，SystemProperties 0x4190（6 个 SixAxis Lifo 各 0x708 之后）。
 #define HID_NPAD_BASE 0x9A00u
 #define HID_NPAD_ENTRY 0x5000u
 #define HID_NPAD_FULLKEY_LIFO 0x28u
 #define HID_NPAD_HANDHELD_LIFO 0x378u
+#define HID_NPAD_JOY_DUAL_LIFO 0x6C8u
+#define HID_NPAD_JOY_LEFT_LIFO 0xA18u
+#define HID_NPAD_JOY_RIGHT_LIFO 0xD68u
+#define HID_NPAD_DEVICE_TYPE 0x4188u
+#define HID_NPAD_SYSTEM_PROPERTIES 0x4190u
 
 typedef struct {
     uint8_t *shared;               // guest 可见的 0x40000 字节共享内存
     uint32_t style_set;            // 游戏最近一次 SetSupportedNpadStyleSet 的值
 } HidState;
 
-static HidState g_hid = {.style_set = HID_STYLE_FULL_KEY};
+static HidState g_hid = {.style_set = HID_STYLE_JOY_DUAL};
 static PlatMutex g_lock = PLAT_MUTEX_INIT;
 
 static void hid_applet_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
@@ -57,9 +64,9 @@ static void hid_poke64(uint8_t *p, uint32_t off, uint64_t v) { memcpy(p + off, &
 
 // 一个 Npad Lifo：头部 timestamp/total/buffer_tail/buffer_count 全部写成合法值，
 // 并放入 1 个“已连接、无按键、摇杆居中”的当前样本。
-// SDK 读取状态时会检查 buffer_count/tail 与 sampling number，全 0 会被当成没有控制器，
-// 进而在 nn::hid 内部断言（sdk+0x357318 就是这一类检查）。
-static void hid_init_lifo(uint8_t *lifo) {
+// connection_bits 是 NpadAttribute：bit0 is_connected、bit2 is_left_connected、
+// bit4 is_right_connected；JoyDual 双手柄应传 0x15。
+static void hid_init_lifo(uint8_t *lifo, uint32_t connection_bits) {
     hid_poke64(lifo, 0x00, kern_now_ns() ? (uint64_t)kern_now_ns() : 1);   // timestamp
     hid_poke64(lifo, 0x08, 17);                                          // total_buffer_count
     hid_poke64(lifo, 0x10, 0);                                           // buffer_tail
@@ -69,28 +76,30 @@ static void hid_init_lifo(uint8_t *lifo) {
     hid_poke64(entry, 0x00, 1);                                          // sampling_number
     uint8_t *state = entry + 0x08;                                       // NPadGenericState
     hid_poke64(state, 0x00, 1);                                          // state.sampling_number
-    hid_poke32(state, 0x20, 1);                                          // connection_status.is_connected
+    hid_poke32(state, 0x20, connection_bits);                            // connection_status
 }
 
-// 初始化一个 NpadSharedMemoryEntry：style_tag 决定 SDK 认为该 Npad 支持哪种模式。
-// FullKey=1、Handheld=2；assignment_mode=Dual(0)；颜色属性 0=Ok（不是 NoController）。
-static void hid_init_npad_entry(uint8_t *e, uint32_t style, uint32_t lifo_off) {
-    hid_poke32(e, 0x00, style);   // Core::HID::NpadStyleTag
-    hid_poke32(e, 0x04, 0);       // NpadJoyAssignmentMode::Dual
-    hid_poke32(e, 0x08, 0);       // NpadFullKeyColorState.attribute = Ok
-    hid_poke32(e, 0x14, 0);       // NpadJoyColorState.attribute = Ok
-    hid_init_lifo(e + lifo_off);
-}
-
-// 把 0x40000 字节 HID 共享内存初始化成“Player1/Player2 双手柄 + Handheld 已连接”的合法状态。
-// 其他段（DebugPad/TouchScreen/Mouse/Keyboard 等）保持全 0，对应功能未激活。
+// 《健身环大冒险》在硬件上强制使用双 Joy-Con（右手 Ring-Con、左手腿部固定带），
+// 即 NpadStyleTag 的 JoyDual 位。注意位掩码来自 pineapple-src/src/core/hid/hid_types.h：
+//   Fullkey=1<<0=0x01, Handheld=1<<1=0x02, JoyDual=1<<2=0x04,
+//   JoyLeft=1<<3=0x08, JoyRight=1<<4=0x10。
+// 0x58cca 是 HID 模块的 ResultNpadNotConnected(710)，就是因为之前只给了 FullKey 位。
 static void hid_init_shared(uint8_t *p) {
-    hid_init_npad_entry(p + HID_NPAD_BASE + 0 * HID_NPAD_ENTRY, HID_STYLE_FULL_KEY, HID_NPAD_FULLKEY_LIFO);
-    hid_init_npad_entry(p + HID_NPAD_BASE + 1 * HID_NPAD_ENTRY, HID_STYLE_FULL_KEY, HID_NPAD_FULLKEY_LIFO);
-    // Other(0x10) -> index 8，Handheld(0x20) -> index 9；部分 SDK 会先查询这两个 id。
-    hid_init_npad_entry(p + HID_NPAD_BASE + 8 * HID_NPAD_ENTRY, HID_STYLE_FULL_KEY, HID_NPAD_FULLKEY_LIFO);
-    hid_init_npad_entry(p + HID_NPAD_BASE + 9 * HID_NPAD_ENTRY, 2, HID_NPAD_HANDHELD_LIFO);
-    rt_log("[HLE_INFO] hid: initialized Npad shared memory (Player1/2/Other FullKey, Handheld connected)");
+    uint8_t *e = p + HID_NPAD_BASE;                 // Player1 的 NpadSharedMemoryEntry
+    hid_poke32(e, 0x00, HID_STYLE_JOY_DUAL);        // style_tag = JoyDual(0x04)
+    hid_poke32(e, 0x04, 0);                         // NpadJoyAssignmentMode::Dual
+    hid_poke32(e, 0x08, 0);                         // FullKeyColor.attribute = Ok
+    hid_poke32(e, 0x14, 0);                         // JoyColor.attribute = Ok
+    // JoyDual 当前样本：连接 + 左右 Joy-Con 都连接（0x15）。
+    hid_init_lifo(e + HID_NPAD_JOY_DUAL_LIFO, 0x15);
+    // 同时填左/右单手柄 LIFO，部分 SDK 会回退查询这两种样式。
+    hid_init_lifo(e + HID_NPAD_JOY_LEFT_LIFO, 0x05);
+    hid_init_lifo(e + HID_NPAD_JOY_RIGHT_LIFO, 0x11);
+    // DeviceType: joycon_left(bit4) | joycon_right(bit5) = 0x30；
+    // SystemProperties: is_vertical/use_plus/use_minus/use_directional_buttons = 0xF000。
+    hid_poke32(e, HID_NPAD_DEVICE_TYPE, 0x30);
+    hid_poke64(e, HID_NPAD_SYSTEM_PROPERTIES, 0xF000);
+    rt_log("[HLE_INFO] hid: initialized Player1 as JoyDual (Left + Right Joy-Con connected)");
 }
 
 // 分配（只分配一次）并返回 HID 共享内存。mem_kernel_alloc 返回 guest 可见、已清零的页面；
@@ -220,7 +229,7 @@ void hid_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
         return;
     case 100: {   // SetSupportedNpadStyleSet(aruid, NpadStyleSet)
         // TIPC/CMIF 输入布局：aruid(u64) 在 data+0，style(u32) 在 data+8（yuzu 的参数顺序）。
-        uint32_t style = HID_STYLE_FULL_KEY;
+        uint32_t style = HID_STYLE_JOY_DUAL;
         if (rq->data_size >= 12) memcpy(&style, rq->data + 8, sizeof style);
         if (style) {
             plat_mutex_lock(&g_lock);
