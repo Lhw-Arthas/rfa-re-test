@@ -1,0 +1,16 @@
+{
+  "version": 131072,
+  "display_version": "1.2.0",
+  "exefs_sha256": {
+    "main": "5d6be3e5455ad0d68e5d44d2ed6fda2f5d60725d026f98543c0c7078cd8e9ba1",
+    "sdk": "b7af88d302e1188892f681ed268ff2d2d16dab6a93905ab39d33dfdb369f2203",
+    "subsdk0": "1bf9b44c52f3f2347cddbb09fb7eb3aaa661d9317629823b15940d6b3c6fe173",
+    "rtld": "a71c5118f08ec8707a6c68754607ad069f5be50fa60cea6d805e0bc2ad4655a5",
+    "main.npdm": "fa189f58c024031872271a81f69a321408fde92e29cf88cf5fd5e34bb45d20ed"
+  },
+  "title_id": "01002FF008C24000",
+  "romfs": {
+    "size": 3490927584,
+    "sha256": "baa26db6ea6a6469740bf975f23b949c1475e717db6d470d93d62645d093c745"
+  }
+}

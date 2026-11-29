@@ -8,7 +8,8 @@
     "rtld": "a977ae6f4952aad94e1c69e6b4ae6a7526824fea5ff01abd7271d81ac737a624",
     "main.npdm": "45a8ecf07093d0b6a60c9ef3c2199bf4398c15bb453017a449a2d7690d433b7f"
   },
-  "title_id": "010074F013262000",
+  "title_id": "01002FF008C24000",
+  "_comment": "《健身环大冒险》适配：title_id 已改为 Ring Fit；该文件仍是 XC3 2.2.1 的旧基准，Ring Fit 请使用重新生成的 expected-xc3-1.2.0.json。",
   "romfs": {
     "size": 15194654528,
     "sha256": "5c2491c6367165afc5a74ff70fde57d2e92f1ca6b731f12232e5553fbeb10eb6"

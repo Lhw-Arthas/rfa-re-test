@@ -180,8 +180,10 @@ namespace Ryujinx.Common
                           //Xenoblade Franchise
             "0100ff500e34a000", // Xenoblade Chronicles - Definitive Edition
             "0100e95004038000", // Xenoblade Chronicles 2
-            "010074f013262000", // Xenoblade Chronicles 3
             "0100453019aa8000", // Xenoblade Chronicles: X Definitive Edition
+
+                          //Ring Fit Adventure（本 fork 的目标游戏；原 XC3 条目已移除）
+            "01002ff008c24000", // Ring Fit Adventure
 
                           //Misc Games
             "01003670066de000", // 36 Fragments of Midnight

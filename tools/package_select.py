@@ -8,7 +8,9 @@ import runpy
 from pathlib import Path
 
 VENDOR = Path(__file__).resolve().parent / 'vendor' / 'macnativegames'
-BASE_TITLE = '010074F013262000'
+# 《健身环大冒险》1.2.0 的基础版 Title ID（来自 ../rom/exefs/main.npdm 的 ACID/ACI0 头）。
+# base_records() 用它识别并丢弃“合并 XCI”里附带的更新 Meta NCA，让基础包走原来的校验。
+BASE_TITLE = '01002FF008C24000'
 
 
 def is_bktr(hdr):

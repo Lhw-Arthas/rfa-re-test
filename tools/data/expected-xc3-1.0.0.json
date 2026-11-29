@@ -1,12 +1,12 @@
 {
   "version": "1.0.0",
-  "display_version": "XC3 1.0.0",
+  "display_version": "Ring Fit Adventure 1.0.0",
   "exefs_sha256": {
-    "main": "5c5784a2c42e6317d8ee816561e521a0475485d10e54b3584e686cf00b5b60c5",
-    "sdk": "dcf4aba559fd4ef623a0d5b5462deb1a9f4111587b6e78dae24ee2dba0fc5c5a",
-    "subsdk0": "d413db23c0f1cf09d2a71c9ba0e627e1fffec14a3516ffe87c05f661308ae335",
-    "rtld": "a977ae6f4952aad94e1c69e6b4ae6a7526824fea5ff01abd7271d81ac737a624",
-    "main.npdm": "22e766a352190128f22ae03389bfdb1a9b8399befac6ebf5a55403c13d3412a0"
+    "main": "3ba4b512aac6838f6619c3988e69eb5c2ae6840ba493afbb1bde67cdfc6ba276",
+    "sdk": "754cf4b581d749fbe3d457cf66497b141ef994cf592d247919d64a37dcc30d27",
+    "subsdk0": "d22d98656a19be240b554e7db8d69126d6427232521238d665aec3509087f2cf",
+    "rtld": "e893e12a4199b0c2c15775bf03f58987fa6227923ba8a04832aabf2352d2b1b7",
+    "main.npdm": "875f515014366fc55275c5d977cff55677c05cc984ee5263c10476fab9be133a"
   },
-  "title_id": "010074F013262000"
+  "title_id": "01002FF008C24000"
 }

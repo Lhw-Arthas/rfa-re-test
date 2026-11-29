@@ -1,5 +1,5 @@
-r"""Extract Xenoblade Chronicles 3: ExeFS of the base game and the update, the update's merged RomFS, and the RomFS of
-each add-on content file.
+r"""Extract Ring Fit Adventure (the module name extract_xc3 is historical): ExeFS of the base game and the update, the
+update's merged RomFS, and the RomFS of each add-on content file.
 
     .venv-py314Scriptspython toolsextract_xc3.py --base <base.nsp> --update <update.nsp> --keys <prod.keys>
         [--dlc <dlc.nsp> ...] [--hactool <hactool.exe>] [--work build]
@@ -16,7 +16,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import extract  # noqa: E402
 
-APP_ID = 0x010074F013262000
+# 《健身环大冒险》1.2.0 的 Application/Title ID（来自 ../rom/exefs/main.npdm 的 ACID/ACI0 头）。
+# 用于识别本作的 Program NCA 与追加内容（AOC）；AOC 的 Title ID = APP_ID + 0x1000 + index。
+APP_ID = 0x01002FF008C24000
 AOC_BASE = APP_ID + 0x1000
 AOC_DATA = 5   # NCA content type of add-on content (PublicData)
 

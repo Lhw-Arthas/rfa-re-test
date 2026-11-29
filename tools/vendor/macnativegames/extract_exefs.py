@@ -12,6 +12,13 @@ import io
 from pathlib import Path
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+# 《健身环大冒险》1.2.0 的 Title ID（基础版 / 更新版）。
+# 基础版来自 ../rom/exefs/main.npdm 的 ACID/ACI0 头：0x01002FF008C24000；
+# 更新版按 Switch 惯例为基础版 + 0x800：0x01002FF008C24800。
+# 这些常量只用于识别玩家自己的 NSP/XCI，不涉及任何游戏内容。
+RINGFIT_TITLE_ID = "01002FF008C24000"
+RINGFIT_UPDATE_TITLE_ID = "01002FF008C24800"
+
 
 def require(condition, message):
     if not condition:
@@ -162,19 +169,26 @@ def program_nca(records, update=False):
         programs = [(r, h) for r, h in records if r["content_type"] == 0]
         require(len(programs) == 1, "Expected one update Program NCA; combined packages are unsupported")
         record, hdr = programs[0]
-        require(record["title_id"] == "010074F013262000", "Update belongs to another game")
+        # 《健身环大冒险》适配：更新包的 Program NCA 可能保留基础版 ID，也可能用更新版 ID，
+        # 两者都属于 Ring Fit，接受任一即可（其他作品仍然拒绝）。
+        require(record["title_id"] in (RINGFIT_TITLE_ID, RINGFIT_UPDATE_TITLE_ID),
+                "Update belongs to another game")
         require(any(hdr[0x400 + i*512 + 4] == 4 for i in range(4)), "Expected a BKTR update, not a base game")
-        require(all(r["title_id"] in ("010074F013262000", "010074F013262800") for r, _ in records), "Mixed-title update package")
+        # 更新包内允许“基础版 ID”或“更新版 ID”（部分更新 NCA 会保留基础版 ID）。
+        require(all(r["title_id"] in (RINGFIT_TITLE_ID, RINGFIT_UPDATE_TITLE_ID) for r, _ in records),
+                "Mixed-title update package")
         return record, hdr
     # Update Program NCAs can retain the base title ID; their Meta NCA carries the update ID.
     metadata = [r for r, _ in records if r['content_type'] == 1]
-    require(len(metadata) <= 1 and all(r['title_id'] == '010074F013262000' for r in metadata),
+    # 《健身环大冒险》适配：基础包的 Meta NCA 必须属于 Ring Fit 的基础 Title ID。
+    require(len(metadata) <= 1 and all(r['title_id'] == RINGFIT_TITLE_ID for r in metadata),
             'Expected base game metadata; updates, DLC and combined packages are unsupported')
     programs = [(r, h) for r, h in records if r['content_type'] == 0]
     require(len(programs) == 1, 'Expected one base Program NCA; updates, DLC and combined packages are unsupported')
     record, hdr = programs[0]
-    require(record['title_id'] == '010074F013262000',
-            'Expected Xenoblade Chronicles X: Definitive Edition base game; updates, DLC and other games are unsupported')
+    # 《健身环大冒险》适配：基础包的 Program NCA 必须是 Ring Fit（原 XC3 的 Title ID 已移除）。
+    require(record['title_id'] == RINGFIT_TITLE_ID,
+            'Expected Ring Fit Adventure base game; updates, DLC and other games are unsupported')
     return record, hdr
 
 
