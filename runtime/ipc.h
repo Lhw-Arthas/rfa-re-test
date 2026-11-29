@@ -32,6 +32,11 @@ typedef struct {
     uint32_t data_size;
     uint32_t copy[8], move[8];
     unsigned ncopy, nmove;
+    // 《健身环大冒险》适配：Domain 响应里 move[] 默认会变成 domain_object_id（写在 SFCO 数据
+    // 末尾），但少数命令返回的是真正的内核会话句柄（sm::GetServiceHandle、CloneCurrentObject），
+    // 必须继续放在 HIPC handle descriptor 里。real_moves 表示 move[] 末尾有多少个这样的
+    // “真实句柄”；其余 move[] 条目才是 domain 对象。
+    unsigned real_moves;
     IpcBuffer xout[IPC_MAX_BUF];           // pointer data the service placed into the client's C buffers
     unsigned nxout;
 } IpcResponse;
@@ -71,6 +76,11 @@ void notif_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
 // 统一安全存根：未识别命令打印 [HLE_WARN] 后返回 ResultSuccess 和全零输出。
 void system_stub_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
 
+// 《健身环大冒险》适配：HIPC CMIF Domain（域）对象表大小。
+// 域会话的主对象固定是 object_id = 1（就是 IpcSession 自身）；服务 handler 通过
+// rs->move 返回的子会话会依次注册为 2、3、...，最多 16 个。
+#define IPC_MAX_DOMAIN_OBJECTS 16u
+
 // One server object. Every kernel handle to it (the first one, CloneCurrentObject copies) holds a reference; the
 // last CloseHandle calls close(state).
 struct IpcSession {
@@ -79,6 +89,15 @@ struct IpcSession {
     void *state;
     void (*close)(void *state);
     int32_t refs;
+    // ---- HIPC CMIF Domain 状态（《健身环大冒险》适配）
+    // 游戏 SDK 在 ConvertSessionToDomain 之后，会把发给服务的 CMIF Request 包上一层
+    // CmifDomainInHeader；响应也要带 CmifDomainOutHeader。is_domain 标记本会话是否已转换。
+    int is_domain;
+    // domain_children[i] 是 object_id = i + 2 对应的子会话内核句柄；0 表示该 id 已关闭。
+    // 域对象不经过客户端的 HIPC handle descriptor，因此句柄由服务端持有，直到
+    // CloseDomainObject 或父会话销毁。
+    unsigned domain_child_count;
+    uint32_t domain_children[IPC_MAX_DOMAIN_OBJECTS];
 };
 
 uint32_t ipc_session_new(const char *name, IpcHandler handler, void *state, void (*close)(void *state));   // handle

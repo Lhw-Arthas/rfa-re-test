@@ -93,7 +93,8 @@ uint64_t ipc_sessions_released(void) { return (uint64_t)plat_cas64(&g_released, 
 uint32_t ipc_session_new(const char *name, IpcHandler handler, void *state, void (*close)(void *state)) {
     IpcSession *s = calloc(1, sizeof *s);
     if (!s) rt_fatal("ipc: session allocation");
-    *s = (IpcSession){name, handler, state, close, 1};
+    // 指定字段初始化：IpcSession 现在还有 domain 状态字段，未列出的字段由 calloc 保持为 0。
+    *s = (IpcSession){.name = name, .handler = handler, .state = state, .close = close, .refs = 1};
     plat_inc32(&g_live);
     return kern_handle_new(KERN_SESSION, s);
 }
@@ -113,6 +114,15 @@ void ipc_handle_closed(int kind, void *obj) {
     if (plat_dec32(&s->refs)) return;
     if (ipc_log_enabled(s)) rt_log("[HLE_IPC] %s session closed", s->name);
     if (s->close) s->close(s->state);
+    // 《健身环大冒险》适配：父会话销毁时，关闭所有仍存活的 domain 子对象。
+    // 这些子会话句柄只在服务端持有（客户端拿到的是 object_id），不主动关闭会泄漏。
+    // 已经通过 CloseDomainObject 关闭的槽位为 0，跳过。
+    for (unsigned i = 0; i < s->domain_child_count; i++) {
+        uint32_t child = s->domain_children[i];
+        if (!child) continue;
+        s->domain_children[i] = 0;
+        kern_handle_close(child);
+    }
     free(s);
     plat_dec32(&g_live);
     plat_inc64(&g_released);
@@ -213,15 +223,35 @@ static void parse(const uint32_t *m, IpcRequest *rq, const uint32_t **data_words
     if ((const uint8_t *)recv - (const uint8_t *)m > IPC_MSG_BYTES) rt_fatal("ipc: request exceeds the message buffer");
 }
 
-static void respond(uint32_t *m, int tipc, const IpcResponse *rs) {
+// 《健身环大冒险》适配：构建 HIPC/CMIF 响应。
+//
+// domain_out = 1 时，响应多一层 16 字节 CmifDomainOutHeader：
+//   +0x00  u32 num_out_objects（本响应新产生的域对象数量）
+//   +0x04  pad[3] = 0
+// 之后才是标准 SFCO 头（16 字节）和数据；新域对象的 u32 object_id 追加在数据末尾。
+// 这与 SDK 的 CmifDomainOutHeader + SFCO 解析顺序一致。
+//
+// 注意：域对象不走 HIPC handle descriptor；只有 rs->copy（事件/共享内存）和
+// rs->real_moves 标记的真实会话句柄才写进 handle descriptor。
+static void respond(uint32_t *m, int tipc, IpcSession *s, const IpcResponse *rs, int domain_out) {
+    if (tipc) domain_out = 0;   // TIPC 没有 CMIF 域封装
     uint32_t out[IPC_MSG_BYTES / 4];
     memset(out, 0, sizeof out);
-    unsigned special = rs->ncopy || rs->nmove;
+
+    // 非域响应：move[] 全是真实句柄。域响应：末尾 real_moves 个是真实句柄，
+    // 前面的 move[] 要转换成 domain object_id。
+    unsigned real_moves = domain_out ? rs->real_moves : rs->nmove;
+    if (real_moves > rs->nmove) real_moves = rs->nmove;
+    unsigned domain_moves = domain_out ? rs->nmove - real_moves : 0;
+    if (domain_moves > IPC_MAX_DOMAIN_OBJECTS) domain_moves = IPC_MAX_DOMAIN_OBJECTS;
+
+    unsigned special = rs->ncopy || real_moves;
     uint32_t *p = out + 2;
     if (special) {
-        *p++ = (rs->ncopy << 1) | (rs->nmove << 5);
+        *p++ = (rs->ncopy << 1) | (real_moves << 5);
         for (unsigned i = 0; i < rs->ncopy; i++) *p++ = rs->copy[i];
-        for (unsigned i = 0; i < rs->nmove; i++) *p++ = rs->move[i];
+        // 真实句柄在 move[] 的尾部（domain 对象从头部开始）。
+        for (unsigned i = 0; i < real_moves; i++) *p++ = rs->move[domain_moves + i];
     }
     for (unsigned i = 0; i < rs->nxout; i++, p += 2) {
         uint64_t a = rs->xout[i].addr;
@@ -229,31 +259,106 @@ static void respond(uint32_t *m, int tipc, const IpcResponse *rs) {
                (uint32_t)(rs->xout[i].size << 16);
         p[1] = (uint32_t)a;
     }
+
     uint8_t *words = (uint8_t *)p, *payload;
-    unsigned header = tipc ? 4 : 16;
+    unsigned header = tipc ? 4 : (domain_out ? 32 : 16);
     payload = tipc ? words : (uint8_t *)out + (((words - (uint8_t *)out) + 15) & ~15);
-    unsigned used = (unsigned)(payload - words) + header + rs->data_size;
-    unsigned nwords = tipc ? (used + 3) / 4 : (used + 16 + 3) / 4;   // CMIF keeps alignment slack like libnx
-    if ((size_t)(words - (uint8_t *)out) + nwords * 4 > IPC_MSG_BYTES) rt_fatal("ipc: response exceeds the message buffer");
-    if (tipc) memcpy(payload, &rs->result, 4);
-    else {
+
+    // 把服务 handler 通过 rs->move 返回的子会话注册到父会话的域对象表，
+    // 得到 2、3、... 的 object_id。句柄仍由服务端持有，客户端只拿到 id。
+    uint32_t object_ids[IPC_MAX_DOMAIN_OBJECTS];
+    unsigned n_ids = 0;
+    if (domain_out) {
+        for (unsigned i = 0; i < domain_moves; i++) {
+            uint32_t h = rs->move[i];
+            IpcSession *child = h ? kern_handle_get(h, KERN_SESSION) : NULL;
+            if (!child) {
+                rt_log("[HLE_WARN] ipc: %s domain move %u is not a session; object_id=0", s->name, i);
+                object_ids[n_ids++] = 0;
+                continue;
+            }
+            if (s->domain_child_count >= IPC_MAX_DOMAIN_OBJECTS) {
+                rt_log("[HLE_WARN] ipc: %s domain object table full; object_id=0", s->name);
+                object_ids[n_ids++] = 0;
+                continue;
+            }
+            unsigned id = s->domain_child_count + 2;   // 1 固定是会话主对象
+            s->domain_children[s->domain_child_count++] = h;
+            object_ids[n_ids++] = id;
+            rt_log("[HLE_IPC] %s: registered domain object handle=%#x -> object_id=%u", s->name, h, id);
+        }
+    }
+
+    unsigned data_total = rs->data_size + n_ids * 4;
+    unsigned used = (unsigned)(payload - words) + header + data_total;
+    // CMIF 约定末尾带 16 字节对齐 padding；如果一次返回的域对象 id 超过 4 个（16 字节），
+    // 再为 id 本身留出空间，保证 id 仍然位于 raw data 的最后，而不是和数据重叠。
+    unsigned extra = 16;
+    if (domain_out && n_ids * 4 > extra) extra = n_ids * 4 + 16;
+    unsigned nwords = tipc ? (used + 3) / 4 : (used + extra + 3) / 4;   // CMIF keeps alignment slack like libnx
+    // nwords 已经包含 words→payload 的对齐间隙，所以按 words 起算才是实际写入长度。
+    if ((size_t)(words - (uint8_t *)out) + nwords * 4 > IPC_MSG_BYTES)
+        rt_fatal("ipc: response exceeds the message buffer");
+    if (tipc) {
+        memcpy(payload, &rs->result, 4);
+    } else if (domain_out) {
+        uint32_t dh[4] = {n_ids, 0, 0, 0};   // CmifDomainOutHeader：num_out_objects + pad[3]
+        memcpy(payload, dh, 16);
+        uint32_t h[4] = {CMIF_OUT_MAGIC, 0, rs->result, 0};
+        memcpy(payload + 16, h, 16);
+    } else {
         uint32_t h[4] = {CMIF_OUT_MAGIC, 0, rs->result, 0};
         memcpy(payload, h, 16);
     }
     memcpy(payload + header, rs->data, rs->data_size);
+    // domain 对象的 object_id 位于整个 raw data 的末尾（客户端从 data_size 末尾倒着读取 num_objects 个
+    // u32）。SFCO 数据与 object_id 之间是 CMIF 约定的对齐填充（out 数组已全部清零）。
+    // 注意：不能把 object_id 紧贴在 rs->data 后面再补 16 字节 padding，否则客户端会从 padding 里
+    // 读到 0。这里按 nwords 的总长度把 id 放到最后 n_ids 个 u32。
+    if (n_ids) {
+        unsigned data_region = nwords * 4 - (unsigned)(payload - words);
+        unsigned ids_off = data_region >= n_ids * 4 ? data_region - n_ids * 4 : 0;
+        if (ids_off < header + rs->data_size)
+            rt_fatal("ipc: domain object ids overlap response data (data %u, ids %u)", rs->data_size, n_ids);
+        for (unsigned i = 0; i < n_ids; i++)
+            memcpy(payload + ids_off + i * 4, &object_ids[i], 4);
+    }
     out[0] = (rs->nxout & 0xf) << 16;
     out[1] = (nwords & 0x3ff) | (special ? 1u << 31 : 0);
     memcpy(m, out, IPC_MSG_BYTES);
 }
 
-// CMIF control requests. Domains are not implemented: MNG boots 1.2.1 without them.
+// CMIF 控制命令（HIPC Message Type 5/7）。
+//
+// 《健身环大冒险》适配：游戏 SDK 会在 GetServiceHandle 之后调用
+// ConvertSessionToDomain（控制命令 0），把普通会话变成 CMIF Domain 会话。
+// 这里只做协议层转换；真正的域请求解析/响应封包在 dispatch()/respond() 中。
 static void control(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
     switch (rq->cmd) {
-    case 3: { uint16_t n = POINTER_BUFFER_SIZE; IPC_OUT(rs, n); return; }   // QueryPointerBufferSize
-    case 2: case 4: rs->move[rs->nmove++] = session_clone(s); return;          // CloneCurrentObject(Ex)
+    case 0: {   // ConvertCurrentObjectToDomain -> Out<u32> object_id
+        if (s->is_domain) rt_log("[HLE_WARN] ipc: %s is already a domain; reusing object_id=1", s->name);
+        s->is_domain = 1;
+        // 主对象固定是 object_id = 1；子对象从 2 开始。
+        uint32_t object_id = 1;
+        IPC_OUT(rs, object_id);
+        rt_log("[HLE_IPC] %s: ConvertCurrentObjectToDomain -> object_id=1", s->name);
+        return;
+    }
+    case 3: {   // QueryPointerBufferSize
+        uint16_t n = POINTER_BUFFER_SIZE;
+        IPC_OUT(rs, n);
+        return;
+    }
+    case 2: case 4: {   // CloneCurrentObject(Ex)：返回真实内核会话句柄，即使当前是 domain
+        rs->move[rs->nmove++] = session_clone(s);
+        // Clone 使用 ResponseBuilder::Flags::AlwaysMoveHandles：必须保持 HIPC move handle，
+        // 不能在域响应里转换成 object_id。
+        rs->real_moves = rs->nmove;
+        return;
+    }
     default:
         ipc_backtrace();
-        rt_fatal("ipc: %s control command %u is not implemented (domains are not served)", s->name, rq->cmd);
+        rt_fatal("ipc: %s control command %u is not implemented", s->name, rq->cmd);
     }
 }
 
@@ -264,25 +369,89 @@ static void dispatch(IpcSession *s, uint32_t *m) {
     parse(m, &rq, &words, &ndata);
     if (rq.type == T_CLOSE || rq.type == T_TIPC_CLOSE) return;
     plat_inc64(&g_requests);
+
     IpcResponse rs;
     memset(&rs, 0, sizeof rs);
-    int tipc = rq.type >= T_TIPC_BASE;
+    const int tipc = rq.type >= T_TIPC_BASE;
+    const int is_control = rq.type == T_CONTROL || rq.type == T_CONTROL_CTX;
+    int domain_out = 0;        // 本次响应是否要加 CmifDomainOutHeader
+    int domain_send = 0;       // 域请求：SendMessage（word0 低 8 位 = 1）
+    int domain_close = 0;      // 域请求：CloseVirtualHandle（word0 低 8 位 = 2）
+    uint32_t domain_object_id = 0;
+
     const uint8_t *bytes = (const uint8_t *)words, *end = bytes + ndata * 4;
     if (tipc) {
         rq.cmd = rq.type - T_TIPC_BASE;
         rq.data = bytes;
         rq.data_size = (uint32_t)(end - bytes);
-    } else if (rq.type == T_REQUEST || rq.type == T_REQUEST_CTX || rq.type == T_CONTROL || rq.type == T_CONTROL_CTX) {
+    } else if (rq.type == T_REQUEST || rq.type == T_REQUEST_CTX || is_control) {
         const uint8_t *payload = (const uint8_t *)m + (((bytes - (const uint8_t *)m) + 15) & ~15);
+        if (payload + 16 > end) {
+            ipc_backtrace();
+            rt_fatal("ipc: %s: truncated CMIF header (%u data bytes)", s->name, ndata * 4);
+        }
         uint32_t h[4];
         memcpy(h, payload, 16);
-        if (h[0] != CMIF_IN_MAGIC) {
-            ipc_backtrace();
-            rt_fatal("ipc: %s: CMIF magic %#x (domain sessions are not served)", s->name, h[0]);
+
+        // 《健身环大冒险》适配：只有普通 Request 才带 CmifDomainInHeader；Control 消息没有。
+        // 会话被 ConvertCurrentObjectToDomain 转换后，payload 开头不再是 SFCI，而是：
+        //   word0: command(u8) | input_object_count(u8) | data_size(u16)
+        //   word1: object_id
+        //   word2/3: padding
+        // SendMessage 的 Domain 头之后才是真正的 SFCI；CloseVirtualHandle 则没有 SFCI。
+        if (!is_control && s->is_domain && h[0] != CMIF_IN_MAGIC) {
+            unsigned dcmd = h[0] & 0xff;              // 标准布局：1 = SendMessage, 2 = CloseVirtualHandle
+            unsigned nin = (h[0] >> 8) & 0xff;         // 标准布局：bits 8-15 = 输入对象 id 数量
+            domain_object_id = h[1];
+
+            // 兼容性检测：部分 SDK 头文件把 CmifDomainInHeader 描述成
+            //   u8 num_in_objects; u8 pad; u16 data_size; u32 object_id; u64 pad
+            // 即低 8 位不是 command 而是 num_in_objects。真正的 SendMessage 在 16 字节后
+            // 一定会出现 SFCI 魔数，因此先检查它；只要 payload+16 是 SFCI，就按 SendMessage
+            // 解析，不依赖低 8 位的具体含义。
+            uint32_t sh[4] = {0, 0, 0, 0};
+            int has_sfci = 0;
+            if (payload + 32 <= end) {
+                memcpy(sh, payload + 16, 16);
+                has_sfci = sh[0] == CMIF_IN_MAGIC;
+            }
+            if (dcmd == 1 || (dcmd == 0 && has_sfci)) {   // SendMessage
+                if (!has_sfci) {
+                    ipc_backtrace();
+                    rt_fatal("ipc: %s: domain SendMessage without SFCI", s->name);
+                }
+                // 标准布局 nin 在 bits 8-15；兼容布局 nin 在低 8 位。
+                unsigned in_count = dcmd == 1 ? nin : (h[0] & 0xff);
+                rq.cmd = sh[2];
+                rq.data = payload + 32;
+                size_t avail = (size_t)(end - (payload + 32));
+                size_t in_ids = (size_t)in_count * 4;   // 输入域对象 id 数组在原始数据尾部
+                rq.data_size = avail > in_ids ? (uint32_t)(avail - in_ids) : 0;
+                domain_send = 1;
+                domain_out = 1;
+            } else if (dcmd == 2) {   // CloseVirtualHandle
+                rq.cmd = 0;
+                rq.data = NULL;
+                rq.data_size = 0;
+                domain_close = 1;
+                domain_out = 1;
+            } else {
+                rt_log("[HLE_WARN] ipc: %s: unknown domain command %u (word0=%#x)", s->name, dcmd, h[0]);
+                rq.cmd = 0;
+                rq.data = NULL;
+                rq.data_size = 0;
+                domain_out = 1;   // 仍然按域响应封包，避免客户端解析错位
+            }
+        } else {
+            // 普通 CMIF 请求（或者 domain 会话上不带域头的请求）
+            if (h[0] != CMIF_IN_MAGIC) {
+                ipc_backtrace();
+                rt_fatal("ipc: %s: CMIF magic %#x", s->name, h[0]);
+            }
+            rq.cmd = h[2];
+            rq.data = payload + 16;
+            rq.data_size = payload + 16 <= end ? (uint32_t)(end - payload - 16) : 0;
         }
-        rq.cmd = h[2];
-        rq.data = payload + 16;
-        rq.data_size = payload + 16 <= end ? (uint32_t)(end - payload - 16) : 0;
     } else {
         fflush(stdout);
         rt_logf("ipc: %s message type %u:", s->name, rq.type);
@@ -291,23 +460,83 @@ static void dispatch(IpcSession *s, uint32_t *m) {
         ipc_backtrace();
         rt_fatal("ipc: %s message type %u is not implemented", s->name, rq.type);
     }
+
+    // 《健身环大冒险》适配：域请求/关闭只打印前 32 条，默认日志里也能直接看到
+    // 实际 object_id 与 cmd，不必再打开 XC3_TRACE=ipc。
+    if (domain_send || domain_close) {
+        static volatile int32_t domain_logs = 32;
+        if (plat_xadd32(&domain_logs, -1) > 0)
+            rt_log("[HLE_IPC] %s: %s domain object_id=%u cmd=%u (type %u, data %u bytes)", s->name,
+                   domain_close ? "CloseDomainObject" : "domain request", domain_object_id, rq.cmd,
+                   rq.type, rq.data_size);
+    }
+
+    // 选择域请求的目标对象：object_id 1 = 会话主对象，2.. = 子会话。
+    IpcSession *target = s;
+    int target_ok = 1;
+    if (domain_send) {
+        if (domain_object_id == 1) {
+            target = s;
+        } else if (domain_object_id >= 2 && domain_object_id - 2 < s->domain_child_count) {
+            uint32_t child_handle = s->domain_children[domain_object_id - 2];
+            target = child_handle ? kern_handle_get(child_handle, KERN_SESSION) : NULL;
+            if (!target) {
+                rt_log("[HLE_WARN] ipc: %s: domain object_id=%u is closed; returning success",
+                       s->name, domain_object_id);
+                target_ok = 0;
+            }
+        } else {
+            rt_log("[HLE_WARN] ipc: %s: invalid domain object_id=%u; returning success",
+                   s->name, domain_object_id);
+            target_ok = 0;
+        }
+    }
+
     if (ipc_log_enabled(s)) {
         char d[160];
         // 请求入口日志：即使 handler 内部 fatal 或崩溃，也能看到最后一条发往哪个服务、哪个命令号。
-        rt_log("[HLE_IPC] %s <- %s cmd=%u (type %u, data %u bytes) from %s", s->name,
-               tipc ? "tipc" : rq.type == T_CONTROL || rq.type == T_CONTROL_CTX ? "control" : "cmd", rq.cmd,
-               rq.type, rq.data_size, t_req ? ldr_describe(t_req->x[30], d, sizeof d) : "host");
+        if (domain_send || domain_close)
+            rt_log("[HLE_IPC] %s <- %s domain object_id=%u cmd=%u (type %u, data %u bytes) from %s", s->name,
+                   is_control ? "control" : "cmd", domain_object_id, rq.cmd, rq.type, rq.data_size,
+                   t_req ? ldr_describe(t_req->x[30], d, sizeof d) : "host");
+        else
+            rt_log("[HLE_IPC] %s <- %s cmd=%u (type %u, data %u bytes) from %s", s->name,
+                   tipc ? "tipc" : is_control ? "control" : "cmd", rq.cmd, rq.type, rq.data_size,
+                   t_req ? ldr_describe(t_req->x[30], d, sizeof d) : "host");
     }
-    if (rq.type == T_CONTROL || rq.type == T_CONTROL_CTX) control(s, &rq, &rs);
-    else s->handler(s, &rq, &rs);
+
+    if (is_control) {
+        control(s, &rq, &rs);
+    } else if (domain_close) {
+        // 域 CloseVirtualHandle：释放指定 object_id 的子会话句柄。
+        if (domain_object_id >= 2 && domain_object_id - 2 < s->domain_child_count) {
+            unsigned idx = domain_object_id - 2;
+            uint32_t child = s->domain_children[idx];
+            if (child) {
+                s->domain_children[idx] = 0;
+                kern_handle_close(child);
+                rt_log("[HLE_IPC] %s: CloseDomainObject object_id=%u -> 0", s->name, domain_object_id);
+            } else {
+                rt_log("[HLE_WARN] ipc: %s: CloseDomainObject object_id=%u is already closed",
+                       s->name, domain_object_id);
+            }
+        } else {
+            rt_log("[HLE_WARN] ipc: %s: CloseDomainObject invalid object_id=%u",
+                   s->name, domain_object_id);
+        }
+    } else if (target_ok) {
+        target->handler(target, &rq, &rs);
+    }
+
     if (ipc_log_enabled(s)) {
         char d[160];
         // 关键排查日志：服务名、请求类型、命令号与最终 Result 在同一行，崩溃前最后一条 IPC 一目了然。
-        rt_log("[HLE_IPC] %s %s cmd=%u -> result=%#x (copy %u move %u) from %s", s->name,
-               tipc ? "tipc" : rq.type == T_CONTROL || rq.type == T_CONTROL_CTX ? "control" : "cmd", rq.cmd,
-               rs.result, rs.ncopy, rs.nmove, t_req ? ldr_describe(t_req->x[30], d, sizeof d) : "host");
+        rt_log("[HLE_IPC] %s %s cmd=%u -> result=%#x (copy %u move %u real %u) from %s", s->name,
+               tipc ? "tipc" : is_control ? "control" : "cmd", rq.cmd,
+               rs.result, rs.ncopy, rs.nmove, rs.real_moves,
+               t_req ? ldr_describe(t_req->x[30], d, sizeof d) : "host");
     }
-    respond(m, tipc, &rs);
+    respond(m, tipc, s, &rs, domain_out);
 }
 
 // 通用服务会话在关闭时释放 strdup 出来的服务名。
@@ -327,6 +556,8 @@ static void sm_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
             if (!strcmp(services[i].name, name)) {
                 uint32_t handle = ipc_session_new(services[i].name, services[i].handler, NULL, NULL);
                 rs->move[rs->nmove++] = handle;
+                // 服务句柄是真正的内核会话，即使 sm: 被转换成域也必须走 HIPC move handle。
+                rs->real_moves = rs->nmove;
                 rt_log("[HLE_IPC] sm::GetServiceHandle(\"%s\") -> handle=%#x", services[i].name, handle);
                 return;
             }
@@ -341,6 +572,8 @@ static void sm_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
         if (!copy) rt_fatal("sm: service name allocation");
         uint32_t handle = ipc_session_new(copy, system_stub_handler, copy, free_name);
         rs->move[rs->nmove++] = handle;
+        // 同上：GetServiceHandle 返回的是真实内核会话句柄。
+        rs->real_moves = rs->nmove;
         rt_log("[HLE_WARN] sm: service \"%s\" is not registered; using generic safe stub "
                "(commands return 0), handle=%#x", name, handle);
         return;
