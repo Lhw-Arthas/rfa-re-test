@@ -780,13 +780,16 @@ NVN_API(nvnQueuePresentTexture) {
     // 如果日志里完全没有这一行，说明游戏还没走到提交帧（例如卡在存档初始化），
     // 宿主 F1 菜单也就没有 present 可以叠加。
     static volatile int32_t present_logs;
+    // NVNtexture 在 nvn.h 里是不透明的 char reserved[0x80]；运行时的真实布局是 tex_t，
+    // 宽高在 tex_t.d.width / d.height（与 nvnTextureGetWidth/GetHeight 相同的读法）。
+    // 打印日志前先做一次 tex_t* 转换，不能直接写 o->tex[idx]->d。
+    const tex_t *t = (const tex_t *)o->tex[idx];
     if (plat_xadd32(&present_logs, 1) < 5)
         rt_log("[HLE_INFO] nvnQueuePresentTexture: window=%p index=%d presents=%llu tex=%p %ux%u",
                (void *)o, idx, (unsigned long long)o->presents, (void *)o->tex[idx],
-               o->tex[idx] ? o->tex[idx]->d.width : 0, o->tex[idx] ? o->tex[idx]->d.height : 0);
+               t->d.width, t->d.height);
     o->presents++;
     nvn_ui_frame();
-    const tex_t *t = (const tex_t *)o->tex[idx];
     uint64_t period = present_period(o), now = kern_now_ns();
     uint64_t slot = now + pace(&o->pace, now, period);
     uint64_t done = gfx_backend()->present(t, o->crop, slot);
