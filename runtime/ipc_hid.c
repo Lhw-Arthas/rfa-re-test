@@ -42,6 +42,7 @@
 #include <string.h>
 
 #include "host.h"
+#include "input.h"    // input_poll：把宿主键盘/手柄合并成 Switch npad 按键与摇杆
 #include "ipc.h"
 #include "ov.h"       // ov_handheld()：把当前运行模式（docked/handheld）映射成 Npad 样式
 #include "platform/platform.h"
@@ -67,6 +68,11 @@
 #define HID_NPAD_JOY_RIGHT_LIFO 0xD68u
 #define HID_NPAD_DEVICE_TYPE 0x4188u
 #define HID_NPAD_SYSTEM_PROPERTIES 0x4190u
+// Lifo<NPadGenericState,17>：头 0x20（timestamp/total/tail/count），随后 17 个
+// AtomicStorage<NPadGenericState>，每个 8 字节 sampling + 0x28 字节状态 = 0x30。
+// 共享内存布局取自 pineapple-src hid/ring_lifo.h 与 npad_types.h。
+#define HID_LIFO_ENTRIES 17u
+#define HID_LIFO_ENTRY_SIZE 0x30u
 
 // sdk 模块 f_70031380e0 从 0x7003DE4000 + 0x468 读取导入函数指针，唯一的调用者是
 // sdk+0x357290（f_7002f57290，即 nn::hid::GetNpadStyleSet 的低层包装）。
@@ -169,6 +175,91 @@ static void hid_fill_active_pad(uint8_t *p) {
 // 当前活动条目在整块共享内存中的 style_tag 偏移；用于判断 SDK 是否把共享内存清零。
 static uint32_t hid_active_style_offset(void) { return HID_NPAD_BASE + hid_active_entry_index() * HID_NPAD_ENTRY; }
 
+// ---------------------------------------------------------------------------
+// 《健身环大冒险》适配：Npad Lifo 的实时输入采样
+//
+// 背景：游戏有一部分输入路径不走 nn::hid::GetNpadStates（ov_input.c 的 HLE 覆盖），
+// 而是像 Switch 上的应用一样直接读 HID 共享内存里的 Npad Lifo。我们之前只在初始化时
+// 写了 1 个“已连接、无按键”的样本，之后 sampling_number/buffer_tail 永远不变；对于
+// 标题/健康提示/“按 A”这类等待输入的界面，游戏的工作线程会认为手柄一直没有新样本，
+// 因而不再提交下一帧（本次 frame 22 后主线程等待 job 完成事件的现象与此吻合）。
+//
+// 这里用独立的宿主线程以约 125 Hz 调 input_poll()（它已经处理菜单打开时的输入屏蔽），
+// 把键盘/手柄的按键和摇杆写进当前活动 Npad（docked=Player1 JoyDual，handheld=Handheld）
+// 的 Lifo。写法严格遵循 ring_lifo.h 的 WriteNextEntry：先填 next 条目，最后才发布
+// buffer_tail，保证 guest 读到的 entry 的 sampling_number 单调递增。
+static void hid_lifo_write_sample(uint8_t *lifo, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry,
+                                  uint32_t connection_bits) {
+    uint64_t tail = hid_peek64(lifo, 0x10) % HID_LIFO_ENTRIES;
+    uint64_t count = hid_peek64(lifo, 0x18);
+    uint8_t *cur = lifo + 0x20 + tail * HID_LIFO_ENTRY_SIZE;
+    int64_t sampling = (int64_t)hid_peek64(cur, 0x00) + 1;   // 单调递增，SDK 用它判断“有新样本”
+    uint64_t next = (tail + 1) % HID_LIFO_ENTRIES;
+    uint8_t *ent = lifo + 0x20 + next * HID_LIFO_ENTRY_SIZE;
+    hid_poke64(ent, 0x00, (uint64_t)sampling);   // AtomicStorage.sampling_number
+    uint8_t *st = ent + 0x08;                    // NPadGenericState
+    hid_poke64(st, 0x00, (uint64_t)sampling);    // state.sampling_number
+    hid_poke64(st, 0x08, buttons);               // npad_buttons（libnx HidNpadButton 位序）
+    hid_poke32(st, 0x10, (uint32_t)lx);          // l_stick.x
+    hid_poke32(st, 0x14, (uint32_t)ly);          // l_stick.y
+    hid_poke32(st, 0x18, (uint32_t)rx);          // r_stick.x
+    hid_poke32(st, 0x1c, (uint32_t)ry);          // r_stick.y
+    hid_poke32(st, 0x20, connection_bits);       // NpadAttribute
+    hid_poke32(st, 0x24, 0);                     // reserved
+    if (count < HID_LIFO_ENTRIES - 1) count++;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    hid_poke64(lifo, 0x00, (uint64_t)kern_now_ns());   // timestamp
+    hid_poke64(lifo, 0x18, count);                     // buffer_count
+    hid_poke64(lifo, 0x10, next);                      // 最后发布 buffer_tail
+}
+
+static void hid_push_input_sample(void) {
+    uint64_t buttons = 0;
+    int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+    input_poll(&buttons, &lx, &ly, &rx, &ry);   // 菜单打开时返回全 0，不会把菜单操作传给游戏
+    plat_mutex_lock(&g_lock);
+    uint8_t *p = g_hid.shared;
+    if (!p || !g_hid.shared_mapped) {
+        plat_mutex_unlock(&g_lock);
+        return;
+    }
+    int handheld = ov_handheld();
+    uint8_t *e = p + HID_NPAD_BASE + (handheld ? HID_NPAD_ID_HANDHELD : 0u) * HID_NPAD_ENTRY;
+    uint32_t conn = handheld ? 0x01u : 0x15u;   // Connected / 左右 Joy-Con 都连接
+    hid_lifo_write_sample(e + (handheld ? HID_NPAD_HANDHELD_LIFO : HID_NPAD_JOY_DUAL_LIFO), buttons, lx, ly, rx, ry,
+                          conn);
+    plat_mutex_unlock(&g_lock);
+    // 第一条样本单独打印，确认 125 Hz 采样线程真的在写 guest 可见的 Lifo。
+    static volatile int32_t first;
+    if (!plat_xchg32(&first, 1))
+        rt_log("[HLE_INFO] hid: live Npad Lifo sampling started (%s, buttons=%#llx)",
+               handheld ? "Handheld" : "Player1 JoyDual", (unsigned long long)buttons);
+    // 前几次按键样本打印出来，确认键盘/手柄真的进入了 guest 共享内存（不打印每帧的空样本）。
+    static volatile int32_t logs;
+    if (buttons && plat_xadd32(&logs, 1) < 16)
+        rt_log("[HLE_INFO] hid: guest Npad sample buttons=%#llx stick L=(%d,%d) R=(%d,%d) (%s)",
+               (unsigned long long)buttons, lx, ly, rx, ry, handheld ? "Handheld" : "Player1 JoyDual");
+}
+
+static void hid_input_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        plat_wait_ns(8000000ull);   // 8 ms ≈ 125 Hz；高于游戏 60 fps 的采样需求，延迟也足够低
+        hid_push_input_sample();
+    }
+}
+
+static void hid_start_input_thread(void) {
+    static int started;
+    if (started) return;
+    started = 1;
+    if (!plat_thread_spawn(hid_input_main, NULL, "hid input", 0)) {
+        rt_log("[HLE_WARN] hid: cannot start the guest Npad input sampler; shared-memory input stays static");
+        return;
+    }
+    rt_log("[HLE_INFO] hid: guest Npad input sampler started (125 Hz; writes the active JoyDual/Handheld Lifo)");
+}
+
 // 分配（只分配一次）并返回 HID 共享内存。mem_kernel_alloc 返回 guest 可见、已清零的页面；
 // hid_fill_active_pad 随后写入合法的 Npad 连接状态。注意：客户端 svcMapSharedMemory 之后，
 // g_hid.shared 会被 hid_on_mapped 切到客户端副本（见 ipc.h 中 IpcTransferMemory 的说明）。
@@ -204,6 +295,8 @@ static void hid_on_mapped(void *ctx, uint64_t addr) {
     plat_mutex_unlock(&g_lock);
     rt_log("[HLE_INFO] hid: client mapped HID shared memory at %#llx; service now reads/writes that copy",
            (unsigned long long)addr);
+    // 映射完成后才能安全写入 guest 真正读取的那份副本；从这一刻开始周期性刷新 Npad Lifo。
+    hid_start_input_thread();
 }
 
 // SDK 的 nn::hid::Initialize / CreateAppletResource 客户端路径会在映射后把整块 HID 共享内存

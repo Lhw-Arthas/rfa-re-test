@@ -1351,6 +1351,16 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
         rt_log("[HLE_INFO] main-idle: wait handles first=%#x count=%u (kind: thread/event/session/tmem)",
                (uint32_t)wobj, (uint32_t)(wobj >> 32));
     }
+    if (wk == W_ADDRESS && waddr && plat_mem_readable(waddr, 4)) {
+        // LightEvent/地址仲裁等待：把被等待的 32 位状态字打出来。
+        // nn::os::LightEvent 的约定：0=空闲，1=有等待者，2=已 signal。
+        //   - 值 1 且主线程仍阻塞：signal 根本没有发生；
+        //   - 值 2 且主线程仍阻塞：signal 发生过但唤醒/消费链路丢了（宿主内核 bug）。
+        // 这一条能直接把“游戏没信号”和“宿主漏唤醒”区分开。
+        uint32_t word = __atomic_load_n((const uint32_t *)(uintptr_t)waddr, __ATOMIC_RELAXED);
+        rt_log("[HLE_INFO] main-idle: WaitForAddress word @%#llx = %#x (%s)", (unsigned long long)waddr, word,
+               word == 1 ? "waiters, not signalled" : word == 2 ? "SIGNALLED but still blocked" : "other state");
+    }
     // 第一次停帧时再给一份全部 guest 线程的快照（hang: 行）。这样即使真正卡住的是
     // 游戏自建线程（例如日志里的 0x100c）而不是进程主线程，也能一眼看到它的等待对象、
     // PC/LR 和 Guest 调用链。
@@ -2173,6 +2183,18 @@ int kern_svc(Cpu *c, uint32_t imm) {
             }
         }
         unlock();
+        // 《健身环大冒险》适配：一个线程如果反复用无效句柄调用 WaitSynchronization，SDK 的
+        // InterProcessEventImplByHorizon::Wait 会以无限超时重试，表现为高优先级线程空转并把
+        // 其他工作线程挤掉（frame 22 的线程 0x1012 就有这个嫌疑）。这里打印前 16 次错误，
+        // 给出句柄和 Result，便于确认是不是我们某个 HLE 服务返回了错误的 event/copy handle。
+        if (r == R_BAD_HANDLE || r == R_BAD_STATE) {
+            static volatile int32_t bad_logs;
+            if (plat_xadd32(&bad_logs, 1) < 16) {
+                char at[160];
+                rt_log("[HLE_WARN] kernel: WaitSynchronization(%d handle(s), first=%#x) on thread %#x -> %#x at %s",
+                       n, n ? hs[0] : 0, t->handle, r, ldr_describe(c->pc, at, sizeof at));
+            }
+        }
         x[0] = r;
         x[1] = idx >= 0 ? (uint64_t)idx : 0;
         return 1;
