@@ -167,7 +167,14 @@ static int pool_gpu_visible(const pool_t *o) { return !(o->flags & NVN_MEMORY_PO
 
 // ---------- Device
 static const int devinfo[] = {   // Tegra X1 values (nnheaders nvn_DeviceConstantsNX.h, measured on SMO)
-    [0x00] = 55, [0x01] = 15,    // ABI: XC3 main requires major 55, minor >= 15
+    // 《健身环大冒险》适配：NVN ABI 版本来自游戏静态链接的 NVN 库，不是 Tegra 硬件值。
+    // 白盒追踪 generated/main/main_0088.c 的 f_7000f0cb60（main+0xf0cb60）：
+    //   1. nvnDeviceGetInteger(device, 0, &major) 与 (device, 1, &minor)；
+    //   2. 检查 major == 0x35 (53) 且 minor >= 0x138 (312)，否则跳转到函数尾声；
+    //   3. 只有检查通过后才把 NVN 队列/设备对象写入 [0x7002283fe8]+0；
+    //   4. 跳过该赋值会让 f_7000f0fa20 读到 0，并传给 f_7000f388f0 解引用 [x0+0x20]。
+    // 原 XC3 值 55.15 不满足 Ring Fit 的检查，因此这里改为 Ring Fit 1.2.0 期望的 53.312。
+    [0x00] = 0x35, [0x01] = 0x138,   // ABI: Ring Fit 1.2.0 requires major 53, minor >= 312
     [0x02] = 14, [0x03] = 65536, [0x04] = 256, [0x05] = 8, [0x06] = 16, [0x07] = 4, [0x08] = 16, [0x09] = 32,
     [0x0A] = 16, [0x0B] = 4, [0x0C] = 4, [0x0D] = 4, [0x0E] = 16, [0x0F] = 32, [0x10] = 32, [0x11] = 256, [0x12] = 256,
     [0x13] = 4, [0x14] = 8, [0x15] = 512, [0x16] = 256, [0x17] = 2, [0x18] = 256, [0x19] = 4096, [0x1A] = 131072,
@@ -200,10 +207,15 @@ NVN_API(nvnDeviceInitialize) {
 NVN_API(nvnDeviceFinalize) { ((dev_t_ *)arg_p(c, 0))->magic = 0; }
 // void nvnDeviceGetInteger(const NVNdevice *d, NVNdeviceInfo what, int *out)
 NVN_API(nvnDeviceGetInteger) {
+    static int logged_abi;
     unsigned w = (unsigned)arg_x(c, 1);
     int *out = arg_p(c, 2);
     if (w >= sizeof devinfo / sizeof *devinfo) rt_fatal("nvn: unsupported NVN device property %#x", w);
     *out = devinfo[w];
+    // 《健身环大冒险》适配：ABI 版本是判断图形初始化是否继续的关键，日志只打印第一次。
+    if ((w == 0 || w == 1) && !__atomic_exchange_n(&logged_abi, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_INFO] nvn: NVN ABI %d.%d reported (Ring Fit expects major 0x35, minor >= 0x138)",
+               devinfo[0], devinfo[1]);
     NVN_LOG("DeviceGetInteger %#x -> %d", w, *out);
 }
 // NVNboolean nvnDeviceRegisterFastClearColor{,i,ui}(NVNdevice *d, const T *color, NVNformat format), ...Depth(d, float):

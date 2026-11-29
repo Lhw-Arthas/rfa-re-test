@@ -92,7 +92,8 @@ static void probe_device_and_pools(void) {
     int abi[2] = {0, 0};
     CALL(nvnDeviceGetInteger, U(&dev), 0, U(&abi[0]));
     CALL(nvnDeviceGetInteger, U(&dev), 1, U(&abi[1]));
-    CHECK(abi[0] == 55 && abi[1] >= 15, "device ABI %d.%d", abi[0], abi[1]);
+    // 《健身环大冒险》适配：main+0xf0cb60 要求 ABI major == 0x35 (53)、minor >= 0x138 (312)。
+    CHECK(abi[0] == 0x35 && abi[1] >= 0x138, "device ABI %d.%d", abi[0], abi[1]);
 
     pmem = mem_kernel_alloc(PROBE_POOL_SIZE, 0x1000);
     gmem = mem_kernel_alloc(PROBE_GPOOL_SIZE, 0x1000);
