@@ -164,6 +164,11 @@ void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
 
 static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
     __atomic_fetch_add(&g_svcs, 1, __ATOMIC_RELAXED);
+    // 《健身环大冒险》适配：每条 SVC 采样“最后 SVC + Guest PC”。当已提交画面数 3 秒没有变化时，
+    // kernel.c 的 kern_main_idle_note 会打印主线程的等待对象、PC/LR 和 Guest 调用链，
+    // 用来判断 frame 13 之后主线程到底停在哪个函数（例如等待输入/音频/hidbus 事件）。
+    // 该调用在主线程阻塞时也能由音频线程触发采样，不依赖主线程继续执行。
+    kern_main_idle_note(c, imm, pc);
     // 《健身环大冒险》适配：XC3_TRACE=hle 时也追踪与 IPC/共享内存相关的 SVC（0x13/0x14 映射共享内存、
     // 0x15 创建传输内存、0x1F 连接命名端口、0x21/0x22 发送同步请求、0x51/0x52 映射传输内存）。
     // 日志里的 at main+... 就是发起 sm:/服务请求的 guest 地址，与 ipc.c 的服务名/命令号行配合，

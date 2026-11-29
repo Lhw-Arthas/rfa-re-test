@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "gfx.h"     // gfx_stats(): 已提交画面数，主线程停帧诊断用它判断“没有新画面”
 #include "host.h"
 #include "kernel.h"
 #include "platform/platform.h"
@@ -111,6 +112,10 @@ struct RtThread {
     uint32_t dg_svc;           // the thread's latest SVC (XC3_CORE_DIAG: what an owner in a host call is in)
     struct DgRel { uint64_t kick, host_end, pc, lr; int host, pre, prio; uint32_t h; } dg_rel;   // as a waiter: the
                                                                                                  // owner that released
+    // 《健身环大冒险》适配：停帧诊断用的“最后一条 SVC”。写者是线程自己，读者是停药看门狗，
+    // 因此用原子读写（不需要 G 锁），这样主线程完全阻塞时其他线程仍能给出一致采样。
+    uint32_t last_svc;         // 最新的 SVC 号（见 svc.c 的 svc_body）
+    uint64_t last_svc_pc;      // 该 SVC 的 Guest PC（main+offset，可直接查 gen 代码）
 };
 
 static PlatMutex G = PLAT_MUTEX_INIT;
@@ -1245,6 +1250,115 @@ void kern_hang_dump(void) {
     unlock();
 }
 
+// ---- 《健身环大冒险》适配：默认的主线程停帧诊断（不依赖 XC3_HANG_DUMP）
+//
+// 背景：游戏提交第 13 帧（启动 Logo/UI 全屏四边形）后可能停住；日志里主线程 0x100c 不再
+// 调用 nvnQueuePresentTexture，音频线程 0x1019 仍定时抢占。此时只看“没有新 present”无法
+// 区分主线程是在反复轮询、阻塞在一个无限等待，还是在游戏代码里自旋。
+//
+// 这里在每个 SVC 入口采样（svc.c 调用）：
+//   - 记录当前线程最后一条 SVC 和 Guest PC（原子写，不拿全局锁）；
+//   - 每 32 条 SVC 检查一次 gfx_stats().frames（已提交画面数）；
+//   - 画面数超过 3 秒没有变化时，打印主线程的 kernel 等待类型/对象、最后 SVC、当前 PC 和 LR；
+//   - 若主线程自己反复调用 SleepThread / WaitSynchronization 达到 8 次，也立即打印；
+//   - 最多打印 6 次、间隔至少 5 秒，避免加载慢时刷屏。
+//
+// 采样刻意不拿内核全局锁 G：主线程可能正持有 G（或已阻塞），拿锁会让诊断本身卡住。
+// 这些字段只用于日志，允许轻微竞争；标量都用原子读。
+static uint64_t g_idle_start_ms;        // 第一次 SVC 采样的时间（进程启动 3 秒内不诊断）
+static uint64_t g_idle_frames;          // 最近一次观察到的 gfx_stats().frames
+static uint64_t g_idle_since_ms;        // 画面数上次变化的时间（ms）
+static uint64_t g_idle_last_dump_ms;    // 上次打印诊断的时间（ms）
+static uint64_t g_idle_main_calls;      // 停帧期间主线程 SleepThread/WaitSynchronization 次数
+static int g_idle_dumps;                // 已打印次数
+static _Thread_local uint32_t g_idle_tick;   // 每线程 SVC 采样节流
+
+void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
+    // c == NULL：宿主看门狗线程（boot.c 的 idle_watch，每 1 秒调用一次，不在任何 guest SVC 内）。
+    // 它保证“主线程完全阻塞、其他 guest 线程也不再进 SVC”时仍能采样；此时不做 32 次节流。
+    int force = c == NULL;
+    RtThread *t = tcur;
+    if (t) {
+        __atomic_store_n(&t->last_svc, imm, __ATOMIC_RELAXED);
+        __atomic_store_n(&t->last_svc_pc, pc, __ATOMIC_RELAXED);
+    }
+    // 每 32 条 SVC 才读一次时钟和画面计数：音频线程每秒有大量 SVC，不能在这里增加明显开销。
+    if (!force && (++g_idle_tick & 31u) != 0) return;
+    uint64_t now = plat_now_ms();
+    uint64_t start = __atomic_load_n(&g_idle_start_ms, __ATOMIC_RELAXED);
+    if (!start) {
+        __atomic_store_n(&g_idle_start_ms, now, __ATOMIC_RELAXED);
+        start = now;
+    }
+    uint64_t frames = gfx_stats().frames;
+    uint64_t seen = __atomic_load_n(&g_idle_frames, __ATOMIC_RELAXED);
+    if (frames != seen) {   // 有新画面：重置停帧计时与本次停帧的诊断次数
+        __atomic_store_n(&g_idle_frames, frames, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_idle_since_ms, now, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_idle_main_calls, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_idle_dumps, 0, __ATOMIC_RELAXED);
+        return;
+    }
+    // 还没提交过任何画面（仍在早期加载）时不诊断；进程启动 3 秒内也不诊断。本次问题是 frame 13 之后。
+    if (!frames || now - start < 3000) return;
+    uint64_t since = __atomic_load_n(&g_idle_since_ms, __ATOMIC_RELAXED);
+    if (!since || now - since < 3000) return;
+    int is_main = t && __atomic_load_n(&t->is_main, __ATOMIC_RELAXED);
+    if (is_main && (imm == 0x0B || imm == 0x18))
+        __atomic_add_fetch(&g_idle_main_calls, 1, __ATOMIC_RELAXED);
+    uint64_t calls = __atomic_load_n(&g_idle_main_calls, __ATOMIC_RELAXED);
+    // 主线程自己反复轮询时至少 8 次才报；主线程一直阻塞时由音频线程等 SVC 在 3 秒后触发。
+    if (is_main && calls < 8) return;
+    uint64_t last = __atomic_load_n(&g_idle_last_dump_ms, __ATOMIC_RELAXED);
+    if (last && now - last < 5000) return;
+    if (!__atomic_compare_exchange_n(&g_idle_last_dump_ms, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    int dump_no = __atomic_add_fetch(&g_idle_dumps, 1, __ATOMIC_RELAXED);
+    if (dump_no > 6) return;
+
+    // 采样主线程状态（不拿 G 锁；见上面的说明）。
+    RtThread *m = __atomic_load_n(&g_main, __ATOMIC_RELAXED);
+    uint32_t mhandle = m ? __atomic_load_n(&m->handle, __ATOMIC_RELAXED) : 0;
+    int mprio = m ? __atomic_load_n(&m->prio, __ATOMIC_RELAXED) : 0;
+    int mstate = m ? __atomic_load_n(&m->st, __ATOMIC_RELAXED) : S_OFF;
+    int mcore = m ? __atomic_load_n(&m->cur_core, __ATOMIC_RELAXED) : -1;
+    uint32_t wk = m ? __atomic_load_n(&m->wkind, __ATOMIC_RELAXED) : W_NONE;
+    uint64_t wobj = m ? __atomic_load_n(&m->wobj, __ATOMIC_RELAXED) : 0;
+    uint64_t waddr = m ? __atomic_load_n(&m->waddr, __ATOMIC_RELAXED) : 0;
+    uint64_t wkey = m ? __atomic_load_n(&m->wkey, __ATOMIC_RELAXED) : 0;
+    // 只读线程自己的 Cpu（m->cpu）：它随 RtThread 一起分配，生命周期稳定。
+    // 不读 m->cur：fiber 切换后 cur 指向的 Cpu 可能被释放，无锁读取会有悬空风险；
+    // 真正“最后执行到哪”的精确位置由下面原子读出的 last_svc_pc 提供。
+    Cpu *mc = m ? __atomic_load_n(&m->cpu, __ATOMIC_RELAXED) : NULL;
+    uint64_t mpc = mc ? __atomic_load_n(&mc->pc, __ATOMIC_RELAXED) : 0;
+    uint64_t mlr = mc ? __atomic_load_n(&mc->x[30], __ATOMIC_RELAXED) : 0;
+    uint32_t msvc = m ? __atomic_load_n(&m->last_svc, __ATOMIC_RELAXED) : 0;
+    uint64_t msvc_pc = m ? __atomic_load_n(&m->last_svc_pc, __ATOMIC_RELAXED) : 0;
+
+    static const char *const wk_name[] = {"none", "lock", "condvar", "address", "sync"};
+    char svc_s[160], mpc_s[160], mlr_s[160], trig_s[160];
+    const char *trigger = !t ? "host watchdog (idle_watch)" : is_main ? "main" : "background";
+    uint32_t t_handle = t ? __atomic_load_n(&t->handle, __ATOMIC_RELAXED) : 0;
+    rt_log("[HLE_INFO] main-idle: frames=%llu unchanged for %llu ms; main %#x p%d state=%s core=%d wait=%s obj=%#llx "
+           "addr=%#llx key=%#llx; last SVC=%#x at %s; pc=%s lr=%s; trigger=%s thread=%#x SVC %#x at %s",
+           (unsigned long long)frames, (unsigned long long)(now - since), mhandle, mprio,
+           (unsigned)mstate < S_N ? s_name[mstate] : "?", mcore, (unsigned)wk < 5 ? wk_name[wk] : "?",
+           (unsigned long long)wobj, (unsigned long long)waddr, (unsigned long long)wkey,
+           msvc, ldr_describe(msvc_pc, svc_s, sizeof svc_s), ldr_describe(mpc, mpc_s, sizeof mpc_s),
+           ldr_describe(mlr, mlr_s, sizeof mlr_s), trigger, t_handle, imm,
+           ldr_describe(pc, trig_s, sizeof trig_s));
+    if (wk == W_SYNC && wobj) {
+        // WaitSynchronization 的 wobj 编码：低 32 位第一个句柄、高 32 位句柄数。
+        rt_log("[HLE_INFO] main-idle: wait handles first=%#x count=%u (kind: thread/event/session/tmem)",
+               (uint32_t)wobj, (uint32_t)(wobj >> 32));
+    }
+    // 第一次停帧时再给一份全部 guest 线程的快照（hang: 行）。这样即使真正卡住的是
+    // 游戏自建线程（例如日志里的 0x100c）而不是进程主线程，也能一眼看到它的等待对象、
+    // PC/LR 和 Guest 调用链。
+    if (dump_no == 1) kern_hang_dump();
+    // 前两次附带主线程的 Guest 调用链；后续只打采样行，避免刷屏。
+    if (dump_no <= 2 && mc) kern_backtrace(mc);
+}
+
 void kern_sched_report(uint64_t frame) {
     static uint64_t last;
     typedef struct {
@@ -1526,7 +1640,8 @@ uint32_t kern_main_thread(Cpu **cpu) {
         *cpu = tcur->cpu;
         return tcur->handle;
     }
-    if (g_main) rt_fatal("kern_main_thread: the main thread already runs on another host thread");
+    if (__atomic_load_n(&g_main, __ATOMIC_ACQUIRE))
+        rt_fatal("kern_main_thread: the main thread already runs on another host thread");
     const RtGuestLayout *L = mem_layout();
     uint64_t stack = L->stack.base + L->stack.size - MAIN_STACK;
     if (!plat_mem_commit(stack, MAIN_STACK))
@@ -1542,7 +1657,7 @@ uint32_t kern_main_thread(Cpu **cpu) {
     lock();
     t->hthr = self;
     thr_link(t);
-    g_main = t;
+    __atomic_store_n(&g_main, t, __ATOMIC_RELEASE);
     g_main_stack = stack;
     core_take(t);
     unlock();
@@ -2001,6 +2116,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
         // object leaves it pending. A cancel that wakes this wait (CancelSynchronization wakes it with R_CANCELLED; a
         // signal wakes it with -1 to look again) ends it cancelled, signalled objects or not.
         uint32_t woke = 0;
+        int main_block_logged = 0;   // 每次 WaitSynchronization 只在第一次真正阻塞时打一条主线程日志
         for (;;) {
             if (woke == R_CANCELLED) {
                 t->cancel = 0;
@@ -2038,6 +2154,18 @@ int kern_svc(Cpu *c, uint32_t imm) {
             }
             t->wobj = n ? hs[0] | (uint64_t)n << 32 : 0;
             g_sync_blocks++;
+            // 《健身环大冒险》适配：主线程一进入真正的阻塞等待就记录它等的句柄和超时。
+            // 这条日志先于 3 秒停帧看门狗出现，能立刻回答“frame 13 之后是不是卡在
+            // WaitSynchronization（例如等待输入/音频/hidbus 事件）”；每次等待只打一次，最多 16 条。
+            // 只记录“疑似长时间等待”的主线程等待：无限等待（ns < 0）或超时 >= 100 ms。
+            // 普通每帧的小超时轮询不打印，避免 16 条预算在启动阶段被用光。
+            if (t->is_main && !main_block_logged && (ns < 0 || ns >= 100000000)) {
+                main_block_logged = 1;
+                static volatile int32_t main_sync_logs;
+                if (plat_xadd32(&main_sync_logs, 1) < 16)
+                    rt_log("[HLE_INFO] kernel: main thread %#x WaitSynchronization blocks on %d handle(s), first=%#x, "
+                           "timeout=%lld ns", t->handle, n, n ? hs[0] : 0, (long long)ns);
+            }
             woke = block(t, W_SYNC, left);
             if (woke == R_TIMEOUT) {
                 r = R_TIMEOUT;

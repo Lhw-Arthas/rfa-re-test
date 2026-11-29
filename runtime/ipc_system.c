@@ -217,6 +217,10 @@ static PlatMutex g_fsp_lock = PLAT_MUTEX_INIT;
 static char g_fsp_root[FSP_PATH_MAX];
 static volatile int32_t g_fsp_logs = 48;
 static volatile int32_t g_fsp_warns = 24;
+// 《健身环大冒险》适配：存档空间与路径存在性检查是启动卡死的重点，单独给足日志预算，
+// 保证这两类回复一定能从日志里看到（最多各打印 8/24 次，避免游戏轮询刷屏）。
+static volatile int32_t g_fsp_space_logs = 8;
+static volatile int32_t g_fsp_entry_logs = 64;
 
 static void fsp_log(const IpcSession *s, const IpcRequest *rq, const char *what, const char *path) {
     if (plat_xadd32(&g_fsp_logs, -1) > 0)
@@ -433,7 +437,13 @@ static void fsp_ifilesystem_handler(IpcSession *s, const IpcRequest *rq, IpcResp
         int err = 0;
         PlatFile *f = plat_fs_create(host, &err);
         if (!f) f = plat_fs_open(host, 1, &err);
-        if (!f) { rs->result = FS_R_TARGET_NOT_FOUND; return; }
+        if (!f) {
+            rs->result = FS_R_TARGET_NOT_FOUND;
+            if (plat_xadd32(&g_fsp_entry_logs, -1) > 0)
+                rt_log("[HLE_INFO] %s: CreateFile path=%s -> %#x (TARGET_NOT_FOUND, host err=%d)", s->name,
+                       path ? path : "(null)", FS_R_TARGET_NOT_FOUND, err);
+            return;
+        }
         int64_t size = 0;
         if (rq->data_size >= 16) memcpy(&size, rq->data + 8, 8);
         if (size > 0) plat_file_set_size(f, (uint64_t)size);
@@ -481,12 +491,24 @@ static void fsp_ifilesystem_handler(IpcSession *s, const IpcRequest *rq, IpcResp
         return;
     }
     case 7: {   // GetEntryType(path) -> Out<u32>
+        // 《健身环大冒险》适配：命令号以 pineapple fs_i_filesystem.cpp 为准：
+        //   7 GetEntryType / 11 GetFreeSpaceSize / 12 GetTotalSpaceSize / 15 QueryEntry。
+        // 文件/目录不存在时必须返回 FS_R_PATH_NOT_FOUND (0x202)，不能返回 0 和 type=0；
+        // 否则存档代码会以为“文件存在且是目录/空文件”，随后读空数据并进入逻辑死循环。
         if (fsp_resolve(path, host, sizeof host)) { rs->result = FS_R_INVALID_PATH; return; }
         int kind = plat_fs_kind(host);
-        if (kind == PLAT_FS_MISSING) { rs->result = FS_R_PATH_NOT_FOUND; return; }
+        if (kind == PLAT_FS_MISSING) {
+            rs->result = FS_R_PATH_NOT_FOUND;
+            if (plat_xadd32(&g_fsp_entry_logs, -1) > 0)
+                rt_log("[HLE_INFO] %s: GetEntryType path=%s -> %#x (PATH_NOT_FOUND)", s->name,
+                       path ? path : "(null)", FS_R_PATH_NOT_FOUND);
+            return;
+        }
         uint32_t type = kind == PLAT_FS_FILE ? 1u : 0u;   // DirectoryEntryType
         IPC_OUT(rs, type);
-        fsp_log(s, rq, "GetEntryType", host);
+        if (plat_xadd32(&g_fsp_entry_logs, -1) > 0)
+            rt_log("[HLE_INFO] %s: GetEntryType path=%s -> %u (%s)", s->name, path ? path : "(null)",
+                   type, type == 1 ? "file" : "directory");
         return;
     }
     case 8: {   // OpenFile(path, u32 mode) -> OutInterface<IFile>
@@ -506,7 +528,13 @@ static void fsp_ifilesystem_handler(IpcSession *s, const IpcRequest *rq, IpcResp
                 f = plat_fs_open(host, 1, &err);
             }
         }
-        if (!f) { rs->result = FS_R_PATH_NOT_FOUND; return; }
+        if (!f) {
+            rs->result = FS_R_PATH_NOT_FOUND;
+            if (plat_xadd32(&g_fsp_entry_logs, -1) > 0)
+                rt_log("[HLE_INFO] %s: OpenFile path=%s mode=%#x -> %#x (PATH_NOT_FOUND, host err=%d)", s->name,
+                       path ? path : "(null)", mode, FS_R_PATH_NOT_FOUND, err);
+            return;
+        }
         FspFile *ff = calloc(1, sizeof *ff);
         if (!ff) { plat_file_close(f); rs->result = FS_R_INVALID_ARGUMENT; return; }
         ff->f = f;
@@ -519,7 +547,13 @@ static void fsp_ifilesystem_handler(IpcSession *s, const IpcRequest *rq, IpcResp
     }
     case 9: {   // OpenDirectory(path, mode) -> OutInterface<IDirectory>
         if (fsp_resolve(path, host, sizeof host)) { rs->result = FS_R_INVALID_PATH; return; }
-        if (plat_fs_kind(host) == PLAT_FS_MISSING) { rs->result = FS_R_PATH_NOT_FOUND; return; }
+        if (plat_fs_kind(host) == PLAT_FS_MISSING) {
+            rs->result = FS_R_PATH_NOT_FOUND;
+            if (plat_xadd32(&g_fsp_entry_logs, -1) > 0)
+                rt_log("[HLE_INFO] %s: OpenDirectory path=%s -> %#x (PATH_NOT_FOUND)", s->name,
+                       path ? path : "(null)", FS_R_PATH_NOT_FOUND);
+            return;
+        }
         uint32_t h = ipc_session_new("IDirectory", fsp_idir_handler, NULL, NULL);
         rs->move[rs->nmove++] = h;
         fsp_log(s, rq, "OpenDirectory", host);
@@ -529,20 +563,53 @@ static void fsp_ifilesystem_handler(IpcSession *s, const IpcRequest *rq, IpcResp
         fs_save_flush();
         fsp_log(s, rq, "Commit", NULL);
         return;
-    case 11:   // GetFreeSpaceSize -> Out<s64>
-    case 12: {   // GetTotalSpaceSize -> Out<s64>
-        int64_t bytes = 4ll << 30;   // 4 GiB: lets save code choose a slot without touching the host disk
+    case 11:   // GetFreeSpaceSize(path) -> Out<s64>
+    case 12: {   // GetTotalSpaceSize(path) -> Out<s64>
+        // 《健身环大冒险》适配：OpenSaveDataFileSystem 之后，游戏常先查剩余空间（至少几十 MB），
+        // 再查总空间。这里给出固定且明确足够的值：
+        //   GetFreeSpaceSize  = 4 GiB  (0x100000000)
+        //   GetTotalSpaceSize = 32 GiB (0x800000000)
+        // 之前两者都是 4 GiB；如果 SDK 用 total-free 推算“存档占用”，两者相等可能让某些版本
+        // 误判存档需要迁移/空间不足。两个数显式分开并打印日志，便于确认游戏真的收到了。
+        int64_t bytes = rq->cmd == 11 ? (int64_t)0x100000000ull : (int64_t)0x800000000ull;
         IPC_OUT(rs, bytes);
-        fsp_log(s, rq, rq->cmd == 11 ? "GetFreeSpaceSize" : "GetTotalSpaceSize", NULL);
+        if (plat_xadd32(&g_fsp_space_logs, -1) > 0)
+            rt_log("[HLE_INFO] %s: %s path=%s -> %lld bytes (%lld GiB)",
+                   s->name, rq->cmd == 11 ? "GetFreeSpaceSize" : "GetTotalSpaceSize",
+                   path ? path : "(null)", (long long)bytes, (long long)(bytes >> 30));
         return;
     }
-    case 14: {   // GetFileTimeStampRaw -> Out<0x20 bytes>
+    case 14: {   // GetFileTimeStampRaw(path) -> Out<0x20 bytes>
+        // 不存在时同样返回 0x202，而不是“时间戳全 0 的成功”。
+        if (path) {
+            if (fsp_resolve(path, host, sizeof host)) { rs->result = FS_R_INVALID_PATH; return; }
+            if (plat_fs_kind(host) == PLAT_FS_MISSING) {
+                rs->result = FS_R_PATH_NOT_FOUND;
+                if (plat_xadd32(&g_fsp_entry_logs, -1) > 0)
+                    rt_log("[HLE_INFO] %s: GetFileTimeStampRaw path=%s -> %#x (PATH_NOT_FOUND)", s->name, path,
+                           FS_R_PATH_NOT_FOUND);
+                return;
+            }
+        }
         uint8_t ts[0x20] = {0};
         ipc_out(rs, ts, sizeof ts);
         fsp_log(s, rq, "GetFileTimeStampRaw", NULL);
         return;
     }
-    case 15: {   // QueryEntry -> Out<0x40 bytes>，返回“不存在”
+    case 15: {   // QueryEntry(path) -> Out<0x40 bytes>
+        // QueryEntry 在 pineapple 中未实现，输出布局也没有可靠参考。这里至少保证：
+        //   - 路径存在：返回成功 + 清零的 0x40 字节（类型/大小字段为“未知但合法”）；
+        //   - 路径不存在：返回 0x202，避免游戏把“不存在的文件”当成已存在。
+        if (path) {
+            if (fsp_resolve(path, host, sizeof host)) { rs->result = FS_R_INVALID_PATH; return; }
+            if (plat_fs_kind(host) == PLAT_FS_MISSING) {
+                rs->result = FS_R_PATH_NOT_FOUND;
+                if (plat_xadd32(&g_fsp_entry_logs, -1) > 0)
+                    rt_log("[HLE_INFO] %s: QueryEntry path=%s -> %#x (PATH_NOT_FOUND)", s->name, path,
+                           FS_R_PATH_NOT_FOUND);
+                return;
+            }
+        }
         uint8_t info[0x40] = {0};
         ipc_out(rs, info, sizeof info);
         fsp_log(s, rq, "QueryEntry", NULL);
@@ -576,6 +643,17 @@ void fsp_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
         fsp_log(s, rq, rq->cmd == 51 ? "OpenSaveDataFileSystem" :
                        rq->cmd == 52 ? "OpenSaveDataFileSystemBySystemSaveDataId" :
                                        "OpenReadOnlySaveDataFileSystem", fsp_root());
+        return;
+    }
+    case 612: {   // GetFreeSpaceSizeForSaveData -> Out<s64>
+        // 《健身环大冒险》适配：部分 SDK 版本在 OpenSaveDataFileSystem 后直接问 fsp-srv
+        // “存档空间还剩多少”（而不是 IFileSystem::GetFreeSpaceSize）。之前这里走 default
+        // 分支，响应数据区全零 -> 游戏可能认为 0 字节可用而停在黑屏/空间不足分支。
+        int64_t bytes = (int64_t)0x100000000ull;   // 4 GiB
+        IPC_OUT(rs, bytes);
+        if (plat_xadd32(&g_fsp_space_logs, -1) > 0)
+            rt_log("[HLE_INFO] %s: cmd=612 GetFreeSpaceSizeForSaveData -> %lld bytes (%lld GiB)",
+                   s->name, (long long)bytes, (long long)(bytes >> 30));
         return;
     }
     default:

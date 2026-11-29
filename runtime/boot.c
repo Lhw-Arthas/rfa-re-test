@@ -16,6 +16,7 @@
 #include "fs.h"
 #include "gfx.h"
 #include "ipc.h"
+#include "kernel.h"   // kern_main_idle_note：默认主线程停帧看门狗
 #include "nvn_api.h"
 #include "vk.h"
 #include "platform/platform.h"
@@ -344,6 +345,19 @@ static void state_watch(void *arg) {
     }
 }
 
+// 《健身环大冒险》适配：默认启用的主线程停帧看门狗（不需要设置 XC3_HANG_DUMP）。
+// 第一帧提交后启动，每秒调用一次 kernel.c 的 kern_main_idle_note(NULL,...)：
+//   - 已提交画面数 3 秒没有变化时，打印主线程的等待对象、最后 SVC、Guest PC/LR 与调用链；
+//   - 即使主线程完全阻塞、其他 guest 线程也不进 SVC，也能由这个宿主线程触发采样；
+//   - 打印上限与间隔由 kernel.c 控制（每次停帧最多 6 条、间隔 5 秒）。
+static void idle_watch(void *arg) {
+    (void)arg;
+    for (;;) {
+        plat_sleep_ms(1000);
+        kern_main_idle_note(NULL, 0, 0);
+    }
+}
+
 static void hang_watch(void *arg) {
     int64_t limit = (int64_t)(uintptr_t)arg * 1000, dumped = 0;
     for (;;) {
@@ -360,6 +374,8 @@ static void hang_note_present(void) {
     static volatile int32_t started;
     plat_xchg64(&g_last_present_ms, (int64_t)plat_now_ms());
     if (started || plat_xchg32(&started, 1)) return;
+    // 默认看门狗：停在 frame 13 这类“不再 submit、但宿主仍活着”的情况无需额外配置就能看到诊断。
+    plat_thread_detach(plat_thread_new(idle_watch, NULL, "idle_watch"));
     const char *e = cfg_get("XC3_HANG_DUMP");
     long s = e ? strtol(e, NULL, 10) : 0;
     if (s > 0) plat_thread_detach(plat_thread_new(hang_watch, (void *)(uintptr_t)s, "hang_watch"));

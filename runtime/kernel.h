@@ -28,6 +28,12 @@ uint64_t kern_threads_created(void);
 // The guest frame-pointer chain from c->x[29] to stderr.
 void kern_backtrace(const Cpu *c);
 
+// 《健身环大冒险》适配：主线程停帧诊断。svc.c 在每个 SVC 入口调用；kernel.c 用已提交画面数
+// （gfx_stats().frames）判断“超过 3 秒没有新画面”，然后打印主线程当前的等待对象、最后 SVC 和
+// Guest PC/LR，便于直接到 E:\rft-install\gen 对应模块偏移查看它在等什么。
+// 由音频线程等周期性 SVC 触发时，读的是主线程的采样状态（主线程完全阻塞时也能看到）。
+void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc);
+
 // ---- probe support
 enum { KERN_WAIT_NONE, KERN_WAIT_LOCK, KERN_WAIT_CONDVAR, KERN_WAIT_ADDRESS, KERN_WAIT_SYNC };
 #define KERN_THREAD_EXITED 100
