@@ -1,0 +1,3 @@
+/* The icon of XC3-Setup.exe: runtime/xc3.ico, the icon of xc3.exe. tools/make_release.py compiles this file with
+   llvm-windres -I runtime and links it with launcher.c. */
+1 ICON "xc3.ico"

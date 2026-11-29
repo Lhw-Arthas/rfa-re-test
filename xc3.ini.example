@@ -1,0 +1,270 @@
+# xc3.ini: settings for xc3.exe. Copy this file to xc3.ini next to xc3.exe and remove the '#' of a line to change it.
+# Each line shows the default; on a Steam Deck the device profile ([display]) changes a few of them. A XC3_*
+# environment variable of the same name (XC3_FPS_LIMIT for fps_limit) overrides the file. Keys are case-insensitive;
+# '#' and ';' start a comment; [sections] only group lines.
+
+[frame rate]
+# Frame rate limit: 30, 40, 45, 60, 90, 120, 144, 165, 240, 360, any whole rate from 30 to 360, or display (the
+# refresh rate of the window's monitor). Changes while the game runs take effect at once.
+# fps_limit = 60
+# Older key, read only while fps_limit is unset: fps60 = 0 means a limit of 30.
+# fps60 = 1
+# Frame queue: the game starts a frame while the previous one waits for its display time, so a frame that runs long
+# still makes its turn. Fewer dropped frames at the limit for up to one frame more input delay. Takes effect at once.
+# frame_queue = 0
+# Real-time frame step: game speed follows the clock instead of the frame count. With 0 the game steps whole 60 Hz
+# vsyncs, so it runs at 60 for a limit of 60 or more and at 30 below it. Read at start.
+# realtime = 1
+# Cutscenes and the title menus at 30 fps, as on the console (their animation counts frames). 0 keeps fps_limit.
+# cutscene_30 = 1
+# Menus and the HUD animate at the console's speed at any frame rate (0: one 30 fps step per frame, faster above 30).
+# Read at start.
+# menu_time = 1
+
+[performance]
+# The keys of this section and of [diagnostics] are for testing and troubleshooting, and take effect at the next start.
+# The Advanced tab of the settings menu (F1) shows all of them except zstd_native and zstd_check.
+
+# Scheduling.
+# A thread waiting for a virtual core interrupts the owner when it runs game code: 1 = on, 2 = priority inheritance
+# without the interrupt, 0 = off (the old scheduling).
+# async_preempt = 1
+# Replay NVN submissions on their own thread, at most one frame behind the game (1 = on). Adds up to a frame of latency.
+# replay_async = 1
+# 1 lifts the virtual core gate: guest threads run without the console's limit of one thread per core.
+# free_cores = 0
+# Windows timer resolution of 1 ms for steadier frame pacing (0 = the Windows default).
+# timer_1ms = 1
+
+# Shaders and pipelines.
+# Draws whose pipeline is still building: default waits on a reserved worker; draw is the previous scheduling.
+# pipe_wait = default
+# Which draws are dropped instead of waiting for their pipeline: strict (only draws into per-frame passes), any (also
+# draws into passes whose target the previous frame rendered) or fullscreen (those and full-screen draws).
+# pipe_skip = fullscreen
+# Build shader stage libraries in the background ahead of time, and the threads for it (1 to 16; default: a quarter of
+# the CPU threads).
+# lib_prebuild = 1
+# lib_prebuild_threads = 4
+# Build known pipelines ahead of time.
+# pipe_prebuild = 1
+# Threads that translate known shaders at start (1 to 64; default: half the CPU threads, at most 16).
+# prewarm_xlate = 8
+# Vulkan graphics pipeline library, 0 or 1. Default: on, except on AMD's driver for RDNA 1 and 2 (RX 5000 and 6000).
+# gpl = 1
+
+# Textures and memory.
+# ASTC texture decoding: native (the GPU's own ASTC support), gpu (a compute shader), cpu, or auto (native when the GPU
+# has it, gpu otherwise).
+# astc = auto
+# Game memory shared with the GPU: auto (mirror on a discrete GPU, import on an integrated one), import (host memory
+# imported into Vulkan), mirror (pools used as buffers get a copy in video memory) or verify (mirror plus a check of
+# every copy; slow).
+# memory = auto
+# A new texture created over a live texture's memory starts with that content instead of empty.
+# tex_alias = 1
+# Host zstd decoder in place of the game's (0 = the game's), and a check that decodes every call both ways and logs
+# the differences (1 = on; slow).
+# zstd_native = 1
+# zstd_check = 0
+
+# Render fixes.
+# Wait for the game to finish rewriting level-of-detail data before the GPU reads it: stops objects flashing in the
+# wrong place and a flat far field for a frame.
+# lod_guard = 1
+# Fill the driver-reserved constant bank c0 (storage sizes, dispatch size, point size, base instance) instead of zeros.
+# fix_c0 = 1
+# New GPU memory pools start zero-filled, as Switch memory does.
+# fix_zero = 1
+# Optimisations, 0 turns each off: skip bindings that did not change, remember shader lookups, reuse the previous
+# draw's pipeline when its state repeats, remember texture descriptors between draws, update descriptors in bulk,
+# skip push constants that did not change.
+# bind_skip = 1
+# shader_memo = 1
+# pipe_memo = 1
+# tex_memo = 1
+# desc_template = 1
+# push_skip = 1
+# Submit GPU work in parts every N draws between passes so the GPU starts earlier (0 to 1000; 0 = off), each part at
+# least split_us microseconds long (0 to 20000).
+# split_draws = 64
+# split_us = 1000
+
+# Vulkan.
+# Vulkan validation layer: checks every call and slows the game down a lot. Needs the layer installed (Vulkan SDK).
+# vk_validation = 0
+# A thread of its own makes the Vulkan calls of each frame, 0 or 1. Default: on, except on AMD GPUs.
+# vk_recorder = 1
+# Dynamic vertex input, 0 or 1. Default: on, except on Intel's older integrated GPU drivers (Vulkan 1.3.215 and older).
+# vk_dyn_vertex = 1
+# Dynamic alpha to coverage, 0 or 1. Default: on, except on AMD's driver for RDNA 2 and older (RX 400 to RX 6000),
+# which applies alpha to coverage while the dynamic state says off.
+# vk_dyn_a2c = 1
+# Pin the shader subgroup size to 32 when the GPU allows it.
+# vk_subgroup_pin = 1
+
+[display]
+# Device profile: auto (the Steam Deck when this is one), desktop or deck. On a Steam Deck the keys this file does not
+# set default to fullscreen = 1, window_size = 1280x800, output_res = 1280x720, render_scale = game, vk_present = fifo
+# and fps_limit = 30 (starting points, not measured yet). Read at start.
+# device_profile = auto
+# Presentation mode: mailbox (default when the driver offers it, vsync otherwise), fifo (vsync) or immediate.
+# vk_present = mailbox
+# Window client area in pixels (640x360 to 7680x4320), and borderless fullscreen. F11 switches fullscreen and saves it
+# here. Changes while the game runs take effect at once.
+# window_size = 1920x1080
+# fullscreen = 0
+# Variable refresh rate (G-SYNC, FreeSync, HDMI VRR): 1 presents each frame as it is ready, with vsync above the
+# monitor's range (immediate under DLSS Frame Generation, which brings its own pacing), in place of the presentation
+# setting, and holds the frame rate a little under the refresh rate (116 at 120 Hz), so frames stay inside the range.
+# Needs a VRR monitor with VRR on in the driver; fullscreen is the surest. Changes take effect at once.
+# vrr = 0
+# Performance overlay in the top right corner: off, fps, or full (frame rate, mean and longest frame time). F10
+# cycles the modes in game, as do both stick clicks (L3 + R3) on a controller.
+# perf_overlay = off
+# Which GPU to use: its index in the log, or part of its name. Default: the first discrete GPU with Vulkan 1.3.
+# gpu_index = 0
+# gpu_name = NVIDIA
+# Game resolution: the size the game draws its picture and interface in (1280x720 to 7680x4320). Above 1920x1080 the
+# game's texture heap and memory pool grow with it. Read at start. For an ultrawide monitor give it the monitor's shape
+# (and window_size the same), for example 2560x1080 or 3440x1440 (21:9) or 5120x1440 (32:9): the 3D view widens and
+# keeps its height, so the sides show more of the world. The settings menu (F1) lists the wide sizes on a wide monitor.
+# output_res = 1920x1080
+# 3D render scale: the scene's size relative to the game resolution: game (the game's own: half the game resolution,
+# rebuilt to the full size by its 2x2 temporal reconstruction or by a temporal upscaler) or a fixed percentage from
+# 25 to 99; 100 or more is the same as game. With a temporal upscaler the DLSS modes are 67 (quality), 58 (balanced),
+# 50 (performance) and 33 (ultra performance); the menu names them. The interface stays at the game resolution. For supersampling, set output_res above window_size. Read at
+# start.
+# render_scale = game
+# Dynamic resolution, the game's own: the 3D scene draws smaller (down to 70 % per side) while the GPU cannot keep up
+# with the frame rate limit, and whole again when it can. Best with a temporal upscaler. Changes take effect at once.
+# dynamic_res = 0
+# Upscaler. fsr (AMD FSR 1) or bilinear scale the picture to the window when the window is larger than the game
+# resolution. The temporal upscalers rebuild the 3D scene in place of the game's own 2x2 reconstruction, from the
+# game's depth, motion vectors and camera jitter, from the scene at half the game resolution (render_scale = game)
+# or at render_scale. fsr3 is AMD FSR 3.1 and needs AMD's amd_fidelityfx_vk.dll next to xc3.exe. dlss is NVIDIA DLSS super
+# resolution; dlaa draws the scene at the full game resolution (render_scale is then left out) and has DLSS only
+# smooth it. Both need an NVIDIA RTX card and NVIDIA's Streamline DLLs next to xc3.exe, and a switch to them takes a
+# restart; without them they fall back to fsr3. python tools/fetch_upscalers.py <folder of xc3.exe> puts all the DLLs
+# there. With a temporal upscaler the window scales bilinearly. sharpness (0 = off, 100 = most) sets FSR 1's RCAS and
+# FSR 3's sharpening. Other changes while the game runs take effect at once.
+# upscaler = fsr
+# sharpness = 80
+# The DLSS model: default (NVIDIA's per mode: K for dlaa, quality and balanced, M for performance, L for ultra
+# performance), or k, j, l or m for that model in every mode (j: slightly less ghosting behind moving characters,
+# a little more flicker than k). Changes take effect at once.
+# dlss_preset = default
+# NVIDIA Reflex low latency with upscaler = dlss or dlaa: 0 off, 1 on, 2 on with boost (the GPU clocks kept up). The
+# game starts each frame only as early as the GPU can take it, so the picture is closer to the input. DLSS Frame
+# Generation keeps it at least on; with FSR 3 frame generation it is off. Changes take effect at once.
+# reflex = 1
+# HDR10 output (Windows' HDR must be on; a restart): the game's SDR picture is expanded, the scene's highlights towards
+# hdr_peak_nits by hdr_highlights (0..100; 0 keeps the SDR picture) from its white at hdr_game_nits; the game's
+# interface and the menu stay at hdr_ui_nits. hdr_saturation (0..200, 100 unchanged) sets the scene's colour strength,
+# hdr_gamma how the game's colours are decoded (2.2, 2.4 or srgb). The levels change at once.
+# hdr = 0
+# hdr_peak_nits = 1000
+# hdr_game_nits = 203
+# hdr_ui_nits = 203
+# hdr_highlights = 50
+# hdr_saturation = 100
+# hdr_gamma = 2.2
+# Picture shape when the window's differs from the game resolution's (a 16:9 game on a 16:10 screen): keep (its
+# proportions, with black bars) or stretch (over the whole window). Changes take effect at once.
+# picture_fit = keep
+# Interface on a game resolution wider than 16:9 (output_res above): 1 keeps the interface's proportions, with the HUD
+# that sits on a side (the minimap, the area name, the button prompts) at the screen's edges, menus in the middle and
+# talk bubbles and markers on what they mark; 0 stretches the interface over the whole width, as the game draws it.
+# Nothing changes at 16:9. Read at start.
+# ui_fit = 1
+# Frame generation: off, dlss (NVIDIA DLSS Frame Generation; an RTX 40 or newer card, hardware-accelerated GPU
+# scheduling on) or fsr (AMD FSR 3 frame generation; any GPU). It adds one generated frame between two drawn ones
+# and needs a temporal upscaler (upscaler = fsr3, dlss or dlaa): the game's depth and motion come from there. The
+# frame rate limit then counts the shown frames, so 120 draws 60 and shows 120. Takes a restart.
+# frame_gen = off
+# With frame_gen = dlss: frames shown per drawn frame, 2 to 6. 3 and above are NVIDIA's Multi Frame Generation and need
+# an RTX 50 card, up to what it supports; others stay at 2. At 4, fps_limit = 240 draws 60. Changes take effect at once.
+# frame_gen_multi = 2
+
+[language]
+# Language: a Windows locale such as de-DE, or a Switch code (en-US, ja, zh-Hant, ...). Default: the Windows locale.
+# A language XC3 does not ship (pt-BR) needs a language pack in languages\<code>\ next to xc3.exe (docs/mods.md):
+# the game then runs in the language whose text the pack replaces. Without one, pt-BR plays in Spanish.
+# locale = en-US
+# lang = en-US
+# System mode reported to the game: docked or handheld.
+# operation_mode = docked
+# Language of the settings menu and the overlay: en, ru or pt-BR. Default: the Windows display language (Portuguese
+# of any country gives pt-BR), English if it is none of them.
+# menu_lang = en
+
+[audio]
+# none mixes without opening an audio device.
+# audio = default
+# Audio the output queues before it starts, in ms (0 to 500).
+# audio_prefill_ms = 20
+# Volume in percent (0 to 100), on top of the game's own. Changes while the game runs take effect at once.
+# volume = 100
+
+[input]
+# Gamepad motion controls (0 = off) and vibration (0 = off).
+# motion = 1
+# rumble = 1
+# Rumble strength in percent (0 to 300; 0 = off) and the exponent on the amplitude (0.2 to 1.5; lower = weak pulses
+# stronger, 1 = linear). rumble_triggers = 1 also drives the impulse triggers of an Xbox pad.
+# rumble_strength = 130
+# rumble_curve = 0.6
+# rumble_triggers = 0
+# Which gamepad button is Switch A: nintendo (by position: east A, south B, west Y, north X), xbox (south A, east B,
+# west X, north Y, as an Xbox pad labels them; cross A on a PlayStation pad) or auto (nintendo for every pad: XC3 lays
+# out its art palette by button position). With xbox the battle palette is redrawn to match (talent art at the bottom,
+# B right, X left, Y top). The bind_ lines below apply on top. Changes while the game runs take effect at once; the
+# palette moves at the next start.
+# pad_layout = auto
+# Button prompts the game draws: switch (the game's own letters), xbox (Xbox letters), playstation (cross, circle,
+# square, triangle) or auto (by the controller's labels: PlayStation glyphs for a pad with a cross button, Xbox letters
+# for one with A at the bottom, Switch letters otherwise). Each prompt shows the button that does the action under
+# pad_layout. Takes effect at the next start.
+# prompts = auto
+# Mouse camera sensitivity (0 to 10; 0 = no mouse camera and no cursor capture).
+# mouse_sens = 1
+# Write the input of this run to a file that replays as a script (docs/controls.md, "Scripted input"). Default: off.
+# input_record = input.txt
+# Remap buttons: the Controls tab of the settings menu (F1) writes these lines. One line per Switch button or stick
+# direction: bind_<A B X Y L R ZL ZR PLUS MINUS LEFT UP RIGHT DOWN LCLICK RCLICK> or bind_<LSTICK RSTICK>_<LEFT UP RIGHT
+# DOWN> = comma separated pad:<name> and key:<name> entries, key:default / pad:default for that part's defaults, or none.
+# A line replaces that button's defaults (pad and keyboard); buttons without a line keep them. Stick directions take keys
+# only. Invalid entries are logged and skipped. Changes while the game runs take effect at once.
+#   pad names: south east west north l r zl zr start back lstick rstick dpad_left dpad_up dpad_right dpad_down
+#   key names: a-z 0-9 f2-f7 f9 f12 num0-num9 space tab enter backspace lshift rshift lctrl rctrl lalt capslock insert
+#   delete home end pageup pagedown up down left right num_add num_sub num_mul num_div num_decimal minus equals
+#   lbracket rbracket semicolon apostrophe comma period slash backslash grave mouse_l mouse_r mouse_m mouse_x1 mouse_x2
+# Defaults (pad_layout = nintendo): A = pad:east, key:E. B = pad:south, key:lshift. X = pad:north, key:space.
+# Y = pad:west, key:mouse_l. A pad that reports A/B and X/Y swapped (some GuliKit models): set pad_layout = xbox, or
+# swap them back here (keyboard keys stay):
+# bind_A = pad:south, key:E
+# bind_B = pad:east, key:lshift
+# bind_X = pad:west, key:space
+# bind_Y = pad:north, key:mouse_l
+
+[files]
+# Mods made for emulators: unpack each into this folder, as for Ryujinx or yuzu (mods\<name>\romfs\... or
+# mods\contents\<title id>\<name>\romfs\...). Their romfs files replace or add game files; when two mods change the same
+# file, the first by folder name wins. exefs and cheat mods do not apply. Default: mods next to xc3.exe; 0 turns mods off.
+# mods = mods
+# Mod files that replace files inside the game's archives (bf3.arh and the add-ons' bf3_dlc0N.arh), which emulator
+# mods load through the Skyline plugin xc3-file-loader: 1 = the game reads the mod's file in place of the archived one,
+# a bigger one included; 0 = mods replace only the plain RomFS files (movies and sound banks). docs/mods.md explains.
+# Default: 1.
+# mod_archive = 1
+# Folder of replacement files listed in a manifest.tsv with their SHA-256 (romfs.c, overlay_load). Default: none.
+# romfs_mods =
+
+[diagnostics]
+# Extra lines in the log, comma separated: svc, host, ipc, fs, gfx, perf, sched, audio, present or all. The menu's
+# Performance log sets perf (frame timings). Default: none.
+# trace = perf
+# Flight recorder: keeps the last frames and saves them to a flight folder next to the folder of xc3.exe when a frame
+# takes longer than flight_spike_ms (0 to 60000).
+# flight = 0
+# flight_spike_ms = 100
