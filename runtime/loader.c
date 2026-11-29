@@ -415,6 +415,12 @@ static Res resolve(Mod *m, uint32_t si, int jump) {
         // 走下面的 guest 分支，由 sdk 自己的实现初始化内部对象。
         r = (Res){hostfn_register(name, f), RES_OVERRIDE};
         rt_log("[HLE_INFO] loader: %s bound by vi/nv alias", name);
+    } else if ((f = ov_system_alias(name))) {
+        // 《健身环大冒险》适配：Ring Fit 的 nn::nifm 顶层查询接口离线化。ov_system_alias 只匹配
+        // `_ZN2nn4nifm<长度><名字>E<参数...>`；detail/ 内部类和 E 后为空的数据符号返回 NULL，
+        // 仍然交给 guest（sdk）自己处理，避免误接管内部对象。
+        r = (Res){hostfn_register(name, f), RES_OVERRIDE};
+        rt_log("[HLE_INFO] loader: %s bound by nifm offline alias", name);
     } else if (guest) {
         r = (Res){guest, RES_GUEST};
     } else if ((m->syms[si].info >> 4) == STB_WEAK) {

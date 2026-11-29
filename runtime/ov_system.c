@@ -952,14 +952,206 @@ static void ov_pseudo_device_id(Cpu *c) {
 static void ov_nifm_unavailable(Cpu *c) { ret_x(c, NIFM_R_NO_NETWORK); }
 
 // Result nn::nifm::Initialize()
-// 《健身环大冒险》适配：原实现直接返回 0（成功），但本机根本没有 nifm:u 服务，SDK 内部的 nifm
-// 静态对象仍是空指针。游戏若相信“初始化成功”并继续调用未覆盖的 nifm 接口，就会解引用 [0+0x20]。
-// 这里改为返回 NIFM_R_NO_NETWORK，让游戏的网络初始化走离线分支；同时打印结果，便于确认游戏是否
-// 检查了这个返回值。若日志显示游戏忽略错误继续调用 nifm，再按下一个崩溃接口补精确存根。
+// 《健身环大冒险》适配：Switch SDK 的 nifm::Initialize 只负责建立客户端库的内部对象，即使主机离线/
+// 飞行模式也必须返回 0（成功）。真正表示“没有网络”的是 IsNetworkAvailable()/GetInternetConnectionStatus()。
+// 上一版这里返回 NIFM_R_NO_NETWORK，导致游戏在 main+0x125d764 跳过某个子系统对象的创建，随后在
+// main+0xf388f0 解引用空指针的 +0x20 偏移。因此恢复 ResultSuccess=0，并打印日志确认客户端库已初始化。
 static void ov_nifm_initialize(Cpu *c) {
-    rt_log("[HLE_WARN] nn::nifm::Initialize -> %#x (offline host: no nifm:u service; reporting no network)",
-           NIFM_R_NO_NETWORK);
+    rt_log("[HLE_INFO] nn::nifm::Initialize -> 0 (client initialized; offline mode)");
+    ret_x(c, 0);
+}
+
+// void nn::nifm::Finalize(): 本机没有真实的 nifm:u 会话需要关闭，只打印一次日志。
+static void ov_nifm_finalize(Cpu *c) {
+    (void)c;
+    rt_log("[HLE_INFO] nn::nifm::Finalize (offline client)");
+}
+
+// bool nn::nifm::IsNetworkAvailable(): 本机始终离线，返回 false。
+// 游戏可能每帧轮询，因此只打印第一次，避免日志被刷屏。
+static void ov_nifm_is_available(Cpu *c) {
+    static int logged;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_INFO] nn::nifm::IsNetworkAvailable -> false (offline host)");
+    ret_x(c, 0);
+}
+
+// bool nn::nifm::IsNetworkRequestOnHold(): 没有提交任何网络请求，返回 false。
+static void ov_nifm_request_on_hold(Cpu *c) {
+    static int logged;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_INFO] nn::nifm::IsNetworkRequestOnHold -> false (offline host)");
+    ret_x(c, 0);
+}
+
+// 其他 bool 查询（IsAnyInternetRequestAccepted / IsWirelessCommunicationEnabled / 未来 SDK 新增的
+// Is* 接口）统一返回 false；绑定日志里会打印真实函数名，这里只写一次通用说明。
+static void ov_nifm_bool_false(Cpu *c) {
+    static int logged;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_INFO] nn::nifm bool query -> false (offline host)");
+    ret_x(c, 0);
+}
+
+// Result nn::nifm::SubmitNetworkRequest() 及 *AndWait* 变体：离线主机不发起请求，立即返回
+// NIFM_R_NO_NETWORK，避免游戏线程等待一个永远不会完成的网络请求而卡死。
+static void ov_nifm_submit_request(Cpu *c) {
+    static int logged;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_WARN] nn::nifm::SubmitNetworkRequest -> %#x (offline: no request is sent)",
+               NIFM_R_NO_NETWORK);
     ret_x(c, NIFM_R_NO_NETWORK);
+}
+
+// Result nn::nifm::CancelNetworkRequest(): 没有请求可取消，返回成功即可。
+static void ov_nifm_cancel_request(Cpu *c) {
+    static int logged;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_INFO] nn::nifm::CancelNetworkRequest -> 0 (nothing to cancel; offline)");
+    ret_x(c, 0);
+}
+
+// GetInternetConnectionStatus 在 SDK 中可能有两种 ABI 形态：
+//   1) 无参数，3 字节状态结构体直接放在 x0 返回；
+//   2) Result GetInternetConnectionStatus(InternetConnectionStatus *out)，通过 out 指针写出。
+// 参考 pineapple-src nifm.cpp：输出是 {u8 type; u8 wifi_strength; u8 state}，state=4 才是 Connected。
+// 离线统一写成 type=0 (Invalid)、wifi_strength=0、state=0（非 Connected），并返回 0，让游戏读到
+// 明确的“未连接”状态而不是未初始化栈数据。
+static void ov_nifm_connection_status_log(void) {
+    static int logged;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_INFO] nn::nifm::GetInternetConnectionStatus -> offline status "
+               "(type=0 Invalid, strength=0, state=0)");
+}
+static void ov_nifm_connection_status_value(Cpu *c) {
+    ov_nifm_connection_status_log();
+    ret_x(c, 0);   // x0=0 同时是 ResultSuccess 和三字节全零状态
+}
+static void ov_nifm_connection_status_out(Cpu *c) {
+    uint8_t *out = arg_p(c, 0);
+    // 参数编码已确认第一个参数是 out 指针；再检查 guest 内存可读，避免异常指针把宿主一起带崩。
+    // 3 字节布局与 pineapple-src nifm.cpp 的 {u8 type; u8 wifi_strength; u8 state} 一致。
+    if (out && plat_mem_readable((uint64_t)(uintptr_t)out, 3)) memset(out, 0, 3);
+    else if (out) rt_log("[HLE_WARN] nn::nifm::GetInternetConnectionStatus: out pointer %p is not readable", out);
+    ov_nifm_connection_status_log();
+    ret_x(c, 0);
+}
+
+// 《健身环大冒险》适配：只匹配顶层自由函数 `_ZN2nn4nifm<长度><名字>E<参数...>`，
+// 例如 `_ZN2nn4nifm18IsNetworkAvailableEv`。
+// Ring Fit 1.2.0 使用的 SDK 版本与 XC3 不同，部分 nifm 公开接口的 mangled 名/参数列表可能变化；
+// 按“函数名”匹配可以避免为每个签名写死 HOST_OVERRIDE，同时不会误拦截内部命名空间。
+// 返回 0 的情况：
+//   - `_ZN2nn4nifm6detail...` 等嵌套命名空间/类方法（E 前还有下一段）；
+//   - E 后直接结束的数据符号（不是函数）。
+// 这些都由 guest 自己实现，避免像 nn::vi 那样误接管内部对象初始化。
+static int nifm_top_level_function(const char *mangled, const char **fn, size_t *fn_len, const char **params) {
+    static const char prefix[] = "_ZN2nn4nifm";
+    size_t plen = sizeof prefix - 1;
+    if (strncmp(mangled, prefix, plen)) return 0;
+    const char *p = mangled + plen;
+    if (*p < '1' || *p > '9') return 0;
+    size_t n = 0;
+    while (*p >= '0' && *p <= '9') {
+        n = n * 10 + (size_t)(*p - '0');
+        if (n > 1024) return 0;
+        p++;
+    }
+    // 至少要有“名字 + E + 一个参数编码字符”；E 后为空说明是数据符号。
+    if (!n || strlen(p) < n + 2) return 0;
+    const char *name = p;
+    p += n;
+    if (*p != 'E') return 0;   // 后面还有嵌套段：detail/类方法，不是顶层自由函数
+    p++;
+    if (!*p) return 0;
+    *fn = name;
+    *fn_len = n;
+    *params = p;
+    return 1;
+}
+
+// loader resolve() 的精确 HOST_OVERRIDE / nn::vi 别名都未命中时调用。
+// 这里为 Ring Fit 的顶层 nn::nifm 查询接口提供统一的离线实现；未列出的顶层接口返回
+// NIFM_R_NO_NETWORK 兜底，避免它去访问并不存在的 nifm:u 会话（空服务对象会在 +0x20 崩溃）。
+GuestFn ov_system_alias(const char *name) {
+    const char *fn, *params;
+    size_t len;
+    if (!nifm_top_level_function(name, &fn, &len, &params)) return NULL;
+
+    // 按函数名匹配已知的 nn::nifm 公开接口。每个符号只在加载重定位时绑定一次，日志量很小。
+    static const struct { const char *name; GuestFn fn; } offline[] = {
+        {"Initialize", ov_nifm_initialize},
+        {"Finalize", ov_nifm_finalize},
+        {"IsNetworkAvailable", ov_nifm_is_available},
+        {"IsNetworkRequestOnHold", ov_nifm_request_on_hold},
+        // 以下 bool 查询在离线主机上都返回 false。
+        {"IsAnyInternetRequestAccepted", ov_nifm_bool_false},
+        {"IsAnyForegroundRequestAccepted", ov_nifm_bool_false},
+        {"IsWirelessCommunicationEnabled", ov_nifm_bool_false},
+        {"IsEthernetCommunicationEnabled", ov_nifm_bool_false},
+        {"SubmitNetworkRequest", ov_nifm_submit_request},
+        {"SubmitNetworkRequestAndWait", ov_nifm_submit_request},
+        {"SubmitNetworkRequestAndWaitForHighPriority", ov_nifm_submit_request},
+        {"CancelNetworkRequest", ov_nifm_cancel_request},
+        // 所有带 out 参数的查询都返回 NIFM_R_NO_NETWORK，游戏应据此跳过联网分支，而不是读取
+        // 未写入的输出缓冲区。真正的 GetInternetConnectionStatus 在下面单独按 ABI 处理。
+        {"HandleNetworkRequestErrorResult", ov_nifm_unavailable},
+        {"GetCurrentProxySetting", ov_nifm_unavailable},
+        {"GetCurrentPrimaryIpAddress", ov_nifm_unavailable},
+        {"GetCurrentIpAddress", ov_nifm_unavailable},
+        {"GetCurrentSubnetMask", ov_nifm_unavailable},
+        {"GetCurrentDefaultGateway", ov_nifm_unavailable},
+        {"GetCurrentDnsSetting", ov_nifm_unavailable},
+        {"GetCurrentIpConfigInfo", ov_nifm_unavailable},
+        {"GetCurrentNetworkProfile", ov_nifm_unavailable},
+        {"GetNetworkProfile", ov_nifm_unavailable},
+        {"GetNetworkStatus", ov_nifm_unavailable},
+        {"GetSignalStrength", ov_nifm_unavailable},
+        {"GetMacAddress", ov_nifm_unavailable},
+        {"CreateRequest", ov_nifm_unavailable},
+        {"CreateScanRequest", ov_nifm_unavailable},
+        {"CreateTemporaryNetworkProfile", ov_nifm_unavailable},
+        {"SetNetworkProfile", ov_nifm_unavailable},
+        {"RemoveNetworkProfile", ov_nifm_unavailable},
+        {"EnumerateNetworkInterfaces", ov_nifm_unavailable},
+        {"EnumerateNetworkProfiles", ov_nifm_unavailable},
+        {"GetScanData", ov_nifm_unavailable},
+        {"GetScanDataOld", ov_nifm_unavailable},
+    };
+    for (unsigned i = 0; i < sizeof offline / sizeof *offline; i++)
+        if (len == strlen(offline[i].name) && !memcmp(fn, offline[i].name, len)) {
+            rt_log("[HLE_INFO] loader: nn::nifm::%.*s bound by offline alias", (int)len, fn);
+            return offline[i].fn;
+        }
+
+    // GetInternetConnectionStatus 需要按参数形态选择“x0 返回值”或“写 out 指针”的存根。
+    // params[0]=='v' 表示无参数（返回结构体/枚举），'P'/'R' 表示第一个参数是 out 指针/引用。
+    static const char status_name[] = "GetInternetConnectionStatus";
+    if (len == sizeof status_name - 1 && !memcmp(fn, status_name, len)) {
+        if (*params == 'v') {
+            rt_log("[HLE_INFO] loader: nn::nifm::GetInternetConnectionStatus() -> offline value stub");
+            return ov_nifm_connection_status_value;
+        }
+        if (*params == 'P' || *params == 'R') {
+            rt_log("[HLE_INFO] loader: nn::nifm::GetInternetConnectionStatus(out) -> offline out stub");
+            return ov_nifm_connection_status_out;
+        }
+        rt_log("[HLE_WARN] loader: nn::nifm::GetInternetConnectionStatus has unexpected params '%s'; "
+               "binding the error stub", params);
+        return ov_nifm_unavailable;
+    }
+
+    // 其他 Is* 查询（未来 SDK 新增的布尔查询）统一返回 false，避免错误码被当成 true 而误判“有网络”。
+    if (len >= 2 && fn[0] == 'I' && fn[1] == 's') {
+        rt_log("[HLE_INFO] loader: nn::nifm::%.*s -> false (offline Is* fallback)", (int)len, fn);
+        return ov_nifm_bool_false;
+    }
+
+    // 未列出的顶层 nifm API：Ring Fit 若调用到，返回 NIFM_R_NO_NETWORK 而不是继续访问空服务对象。
+    // 日志包含完整 mangled 名和参数编码，下一轮可按真实签名补精确行为。
+    rt_log("[HLE_WARN] loader: nn::nifm::%.*s has no offline stub (params %s); "
+           "binding NIFM_R_NO_NETWORK fallback", (int)len, fn, params);
+    return ov_nifm_unavailable;
 }
 
 // ---- XC3: int clock_gettime(clockid_t, struct timespec *), musl in sdk. Its CLOCK_REALTIME path reads a time service
@@ -1111,9 +1303,9 @@ HOST_OVERRIDE("_ZN2nn2oe37IsUserInactivityDetectionTimeExtendedEv", ov_ret_zero)
 HOST_OVERRIDE("_ZN2nn2oe17GetPseudoDeviceIdEPNS_4util4UuidE", ov_pseudo_device_id);
 
 HOST_OVERRIDE("_ZN2nn4nifm10InitializeEv", ov_nifm_initialize);
-HOST_OVERRIDE("_ZN2nn4nifm18IsNetworkAvailableEv", ov_ret_zero);
-HOST_OVERRIDE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", ov_ret_zero);
-HOST_OVERRIDE("_ZN2nn4nifm20SubmitNetworkRequestEv", ov_nop);
+HOST_OVERRIDE("_ZN2nn4nifm18IsNetworkAvailableEv", ov_nifm_is_available);
+HOST_OVERRIDE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", ov_nifm_request_on_hold);
+HOST_OVERRIDE("_ZN2nn4nifm20SubmitNetworkRequestEv", ov_nifm_submit_request);
 HOST_OVERRIDE("_ZN2nn4nifm31HandleNetworkRequestErrorResultEv", ov_nifm_unavailable);
 HOST_OVERRIDE("_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE", ov_nifm_unavailable);
 HOST_OVERRIDE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", ov_nifm_unavailable);

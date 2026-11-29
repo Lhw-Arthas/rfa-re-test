@@ -184,6 +184,11 @@ uint64_t ldr_symbol(const char *name);                     // exported definitio
 // 《健身环大冒险》适配：loader 在精确 HOST_OVERRIDE 未命中时调用本函数，按 mangled 名子串匹配
 // nn::vi/nv 的旧版 SDK 变体（例如 GetNativeWindow 的参数类型不同）。返回 NULL 表示没有别名。
 GuestFn ov_gfx_alias(const char *name);
+// 《健身环大冒险》适配：精确 HOST_OVERRIDE 和 ov_gfx_alias 都未命中时调用本函数。
+// 只匹配顶层自由函数 `_ZN2nn4nifm<长度><名字>E<参数...>`，为 nn::nifm 的离线上网查询提供
+// 统一存根（IsNetworkAvailable=false、GetInternetConnectionStatus=未连接、其余查询返回
+// NIFM_R_NO_NETWORK），避免访问不存在的 nifm:u 服务。返回 NULL 表示不是顶层 nifm 函数。
+GuestFn ov_system_alias(const char *name);
 // 《健身环大冒险》适配：按子串扫描所有模块的已定义动态符号，用于 nn::init::Start 的 mangled 名变体。
 // name/name_size 返回实际命中的符号名；module 可传 NULL。
 uint64_t ldr_symbol_contains(const char *needle, char *name, size_t name_size, int *module);
