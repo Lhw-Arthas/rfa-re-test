@@ -24,8 +24,11 @@ void rt_vlogf(const char *fmt, va_list ap);
 void rt_log_raw(const char *p, size_t n);
 const char *rt_log_path(void);                  // the log file, NULL when this run writes none
 enum { RT_TRACE_SVC = 1, RT_TRACE_HOSTCALL = 2, RT_TRACE_IPC = 4, RT_TRACE_FS = 8, RT_TRACE_GFX = 16, RT_TRACE_PERF = 32,
-       RT_TRACE_SCHED = 64, RT_TRACE_AUDIO = 128, RT_TRACE_PRESENT = 256 };
-extern unsigned rt_trace;                       // from XC3_TRACE=svc,host,ipc,fs,gfx,perf,sched,audio,present (or all)
+       RT_TRACE_SCHED = 64, RT_TRACE_AUDIO = 128, RT_TRACE_PRESENT = 256, RT_TRACE_HLE = 512 };
+// 来自 XC3_TRACE=svc,host,hle,ipc,fs,gfx,perf,sched,audio,present（或 all）。
+// host: 每个 host 函数只记录首次调用；hle: 每次 host 覆盖/proc 调用都记录 ENTER/RETURN 与 x0..x7，
+// 用于定位图形初始化中哪个存根返回了 0/NULL（日志量较大，仅诊断时打开）。
+extern unsigned rt_trace;
 // prof_win.c: XC3_PROFILE=<path> sampling profiler; XC3_TRACE=perf frame timing (waits of the render thread)
 // PERF_TEX: texture uploads on the render thread (deswizzle, decode, staging), PERF_ASTC included
 enum { PERF_PACE, PERF_FENCE, PERF_DRAIN, PERF_PIPE, PERF_XLATE, PERF_TEX, PERF_ASTC, PERF_N };

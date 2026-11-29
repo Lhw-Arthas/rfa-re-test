@@ -580,7 +580,13 @@ NVN_API(nvnWindowBuilderSetDefaults) {
     b->interval = 1;
 }
 NVN_API(nvnWindowBuilderSetDevice) { WB(c)->dev = arg_p(c, 1); }
-NVN_API(nvnWindowBuilderSetNativeWindow) { WB(c)->native = arg_p(c, 1); }
+NVN_API(nvnWindowBuilderSetNativeWindow) {
+    void *native = arg_p(c, 1);
+    if (!native)
+        rt_log("[HLE_WARN] nvnWindowBuilderSetNativeWindow: NULL native window "
+               "(did nn::vi::GetNativeWindow fail?)");
+    WB(c)->native = native;
+}
 // void nvnWindowBuilderSetTextures(NVNwindowBuilder *b, int n, NVNtexture *const *textures)
 NVN_API(nvnWindowBuilderSetTextures) {
     win_builder_t *b = WB(c);
@@ -618,6 +624,8 @@ NVN_API(nvnWindowInitialize) {
     memset(o, 0, sizeof *o);
     o->magic = NVN_WIN_MAGIC;
     o->native = s->native;
+    if (!o->native)
+        rt_log("[HLE_WARN] nvnWindowInitialize: native window is NULL; a later read of [NULL+0x20] is expected");
     o->ntex = s->ntex;
     o->interval = s->interval;
     o->active = s->active ? s->active : s->ntex;

@@ -151,6 +151,24 @@ static void hostfn_entry(Cpu *c) {
         char lr[96];
         rt_log("host call %s from %s", s->name, ldr_describe(c->x[30] - 4, lr, sizeof lr));
     }
+    // 《健身环大冒险》适配：XC3_TRACE=hle 时逐次记录 host 覆盖/proc 的 ENTER/RETURN、参数和返回值。
+    // 图形初始化崩溃时，日志末尾最后一个 RETURN ... x0=0 就是返回 NULL 的存根；若只有 ENTER 没有
+    // RETURN，说明函数内部 fatal/崩溃。日志量较大，只建议在定位问题时打开一次。
+    if (__builtin_expect((rt_trace & RT_TRACE_HLE) != 0, 0)) {
+        char lr[96];
+        rt_log("[HLE_TRACE] ENTER %s from %s x0=%#llx x1=%#llx x2=%#llx x3=%#llx x4=%#llx x5=%#llx x6=%#llx x7=%#llx",
+               s->name, ldr_describe(c->x[30] - 4, lr, sizeof lr),
+               (unsigned long long)c->x[0], (unsigned long long)c->x[1],
+               (unsigned long long)c->x[2], (unsigned long long)c->x[3],
+               (unsigned long long)c->x[4], (unsigned long long)c->x[5],
+               (unsigned long long)c->x[6], (unsigned long long)c->x[7]);
+        if (s->blocking) hostfn_blocking(c, s->fn);
+        else if (kern_host_track && c->thread) hostfn_tracked(c, s->fn);
+        else s->fn(c);
+        rt_log("[HLE_TRACE] RETURN %s x0=%#llx x1=%#llx", s->name,
+               (unsigned long long)c->x[0], (unsigned long long)c->x[1]);
+        return;
+    }
     if (s->blocking) {
         hostfn_blocking(c, s->fn);
         return;

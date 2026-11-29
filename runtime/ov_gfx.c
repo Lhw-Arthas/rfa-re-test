@@ -59,6 +59,10 @@ static void ov_vi_initialize(Cpu *c) {
     }
     vi_ready = 1;
     plat_mutex_unlock(&lock);
+    // 《健身环大冒险》适配：打印一次占位对象地址，确认 SDK 确实调用了 Initialize。
+    static int logged;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_INFO] nn::vi::Initialize: display=%p layer=%p window=%p", display, layer, window);
 }
 
 static int vi_up(void) {
@@ -68,34 +72,81 @@ static int vi_up(void) {
     return r;
 }
 
+// 《健身环大冒险》适配：如果 SDK 没有调用 nn::vi::Initialize（或调用的符号名与我们的 override 不同），
+// 原来的 OpenDefaultDisplay/CreateLayer/GetNativeWindow 会返回 VI_R_INVALID 且不写 out，游戏随后拿到
+// 0 并在 [0+0x20] 崩溃。这里在第一次使用 vi 时惰性创建占位对象，保证输出指针非空。
+static void vi_ensure(void) {
+    if (vi_up()) return;
+    rt_log("[HLE_WARN] nn::vi used before Initialize; creating placeholder display/layer/window");
+    ov_vi_initialize(NULL);
+}
+
 // Result nn::vi::OpenDefaultDisplay(Display **out)
 static void ov_open_display(Cpu *c) {
     void **out = arg_p(c, 0);
-    if (!out || !vi_up()) { ret_x(c, VI_R_INVALID); return; }
+    if (!out) {
+        rt_log("[HLE_WARN] nn::vi::OpenDefaultDisplay: NULL out pointer");
+        ret_x(c, VI_R_INVALID);
+        return;
+    }
+    vi_ensure();
     *out = display;
+    static int logged;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_INFO] nn::vi::OpenDefaultDisplay -> display %p", display);
     ret_x(c, 0);
 }
 
 // Result nn::vi::CreateLayer(Layer **out, Display *display)
 static void ov_create_layer(Cpu *c) {
     void **out = arg_p(c, 0);
-    if (!out || !vi_up() || arg_p(c, 1) != display) { ret_x(c, VI_R_INVALID); return; }
+    if (!out) {
+        rt_log("[HLE_WARN] nn::vi::CreateLayer: NULL out pointer");
+        ret_x(c, VI_R_INVALID);
+        return;
+    }
+    vi_ensure();
+    if (arg_p(c, 1) != display)
+        rt_log("[HLE_WARN] nn::vi::CreateLayer: display %p is not the host display %p; returning the placeholder layer",
+               arg_p(c, 1), display);
     *out = layer;
+    static int logged;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_INFO] nn::vi::CreateLayer -> layer %p", layer);
     ret_x(c, 0);
 }
 
 // Result nn::vi::GetNativeWindow(void **out, Layer *layer): a placeholder the NVN layer recognises
 static void ov_native_window(Cpu *c) {
     void **out = arg_p(c, 0);
-    if (!out || !vi_up() || arg_p(c, 1) != layer) { ret_x(c, VI_R_INVALID); return; }
+    if (!out) {
+        rt_log("[HLE_WARN] nn::vi::GetNativeWindow: NULL out pointer");
+        ret_x(c, VI_R_INVALID);
+        return;
+    }
+    vi_ensure();
+    if (arg_p(c, 1) != layer)
+        rt_log("[HLE_WARN] nn::vi::GetNativeWindow: layer %p is not the host layer %p; returning the placeholder window",
+               arg_p(c, 1), layer);
     *out = window;
+    static int logged;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_INFO] nn::vi::GetNativeWindow -> native window %p", window);
     ret_x(c, 0);
 }
 
 // Result nn::vi::GetDisplayVsyncEvent(os::SystemEventType *event, Display *display): auto-clear system event
 static void ov_vsync_event(Cpu *c) {
     uint64_t ev = arg_x(c, 0);
-    if (!ev || !vi_up() || arg_p(c, 1) != display) { ret_x(c, VI_R_INVALID); return; }
+    if (!ev) {
+        rt_log("[HLE_WARN] nn::vi::GetDisplayVsyncEvent: NULL event pointer");
+        ret_x(c, VI_R_INVALID);
+        return;
+    }
+    vi_ensure();
+    if (arg_p(c, 1) != display)
+        rt_log("[HLE_WARN] nn::vi::GetDisplayVsyncEvent: display %p is not the host display %p; binding anyway",
+               arg_p(c, 1), display);
     kern_bind_system_event(c, ev, 1);
     gfx_vsync_bind(ev);
     ret_x(c, 0);
