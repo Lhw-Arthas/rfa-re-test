@@ -114,8 +114,13 @@ TOOLS_DIRS = ['vendor/macnativegames', 'data']   # data/: expected hashes
 RUNTIME_LAYOUT = ROOT / 'tools' / 'runtime-layout'   # build_game.py --gen of libxc3rt.a
 RUNTIME_SUFFIXES = {'.h', '.inc', '.ico', '.rc', '.manifest'}   # .ico: the installer window icon; xc3.rc builds per install
 
-VERSION_TAG = 'upd'   # installer/layout.py version_tag: the generated/ and build/extracted/ name of 2.2.1
-EXPECTED = 'expected-xc3-2.2.1.json'
+# 《健身环大冒险》适配：安装器与 build_game.py 的版本标签仍是 'upd'（generated/ 与 build/extracted/ 的目录名），
+# 但运行时库的哈希基准必须用 Ring Fit 1.2.0，不能再指向 XC3 的 expected-xc3-2.2.1.json。
+VERSION_TAG = 'upd'
+EXPECTED = 'expected-xc3-1.2.0.json'
+# 必须随发布包分发的 4 份哈希基准；build_sources() 会检查它们是否真的进了 out/tools/data。
+RINGFIT_DATA = ('expected-xc3-1.0.0.json', 'expected-xc3-1.2.0.json',
+                'expected-v1.0.0.json', 'expected-v1.2.0.json')
 PROBES = ['--probe-kernel', '--probe-vkexec', '--probe-nvn-tex', '--probe-shader']
 
 
@@ -407,6 +412,12 @@ RUNTIME_LIBS = {'v3': 'libxc3rt.a', 'v2': 'libxc3rt-v2.a'}
 def runtime_lib(out, llvm):
     """Build libxc3rt.a and libxc3rt-v2.a with the folder's llvm/ and copy them, the headers and the install-side
     sources into runtime/."""
+    # 《健身环大冒险》适配：必须先确认 Ring Fit 的 1.2.0 基准存在；旧代码默认 expected-xc3-2.2.1.json，
+    # 在只同步 Ring Fit 基准、清理 XC3 数据的仓库里会直接 FileNotFoundError。
+    expected = ROOT / 'tools' / 'data' / EXPECTED
+    if not expected.is_file():
+        sys.exit(f'[HLE_WARN] {expected} is missing; cannot build libxc3rt.a (Ring Fit 1.2.0 baseline)')
+    print(f'release: runtime library hash baseline: tools/data/{EXPECTED}', flush=True)
     rt = out / 'runtime'
     for level, name in RUNTIME_LIBS.items():
         build = MAIN_ROOT / 'build' / 'release-check' / ('rtlib' if level == 'v3' else f'rtlib-{level}')
@@ -430,6 +441,11 @@ def build_sources(out):
         shutil.copy2(ROOT / 'tools' / f, out / 'tools' / f)
     for d in TOOLS_DIRS:
         copy_tree(ROOT / 'tools' / d, out / 'tools' / d, lambda r: '__pycache__' in r or r.endswith('.md'))
+    # 《健身环大冒险》适配：确认 4 份哈希基准都真的进了发布目录。缺一份就打印 [HLE_WARN]，
+    # 便于在 Actions 日志里直接定位；安装器的 check 随后会明确报 check.release_incomplete。
+    for name in RINGFIT_DATA:
+        if not (out / 'tools' / 'data' / name).is_file():
+            print(f'[HLE_WARN] tools/data/{name} was not copied into the release folder', flush=True)
     copy_tree(ROOT / 'installer', out / 'installer', lambda r: '__pycache__' in r or r.startswith('launcher/'))
     shutil.copy2(ROOT / 'xc3.ini.example', out / 'xc3.ini.example')
     shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES.md', out / 'THIRD_PARTY_NOTICES.md')
@@ -512,10 +528,9 @@ def check_bundle(out):
     errors = [e['id'] for e in events if e['type'] == 'error']
     started = any(e['type'] == 'start' and e.get('release') == (out / 'VERSION').read_text().strip() for e in events)
     steps = [e['phase'] for e in events if e['type'] == 'progress']
-    # 《健身环大冒险》适配：expected-xc3-1.2.0.json 需要先用发布包里的工具、从玩家自己的 NSP 提取
-    # 才能生成，所以首次打包时它必然不存在。这里只放行“缺失项恰好只有这一份文件”的
-    # check.release_incomplete；其他缺失项仍按原逻辑阻断打包。安装器自己的 missing() 不放松，
-    # 真实安装仍会要求该文件存在（提醒：安装器目前还不能校验 1.2.0 的哈希）。
+    # 《健身环大冒险》适配：如果 1.2.0 基准仍然缺失（例如生成它的过渡构建），只放行
+    # “缺失项恰好只有 expected-xc3-1.2.0.json”的 check.release_incomplete；其他缺失项仍阻断。
+    # 正常情况下 4 份基准齐全，会走下面的 else 分支，要求安装器停在 check.inputs_needed。
     pending_120 = []
     for e in events:
         if e['type'] == 'error' and e.get('id') == 'check.release_incomplete':
@@ -525,16 +540,18 @@ def check_bundle(out):
                 pending_120 = paths
     if pending_120:
         if errors != ['check.release_incomplete'] or not started:
-            sys.exit(f'bundle check: exit {r.returncode}, errors {errors}, release read {started}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
+            sys.exit(f'[HLE_WARN] bundle check: exit {r.returncode}, errors {errors}, steps {steps}, '
+                     f'release read {started}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
         print(f'[HLE_WARN] {pending_120[0]} is missing; packaging continues so the release can generate it. '
               f'The installer will not validate the 1.2.0 update until this file exists.')
     else:
         if errors != ['check.inputs_needed'] or not started or 'inputs' not in steps:
-            sys.exit(f'bundle check: exit {r.returncode}, errors {errors}, release read {started}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
+            sys.exit(f'[HLE_WARN] bundle check: exit {r.returncode}, errors {errors}, steps {steps}, '
+                     f'release read {started}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
         print(f'bundle check: the installer ran the host check from the folder and stopped at the game files (exit {r.returncode})')
     r = subprocess.run([py, '-m', 'installer.gui', '--selftest'], cwd=out, env=env, capture_output=True, text=True, timeout=300)
     if r.returncode:
-        sys.exit(f'bundle check: window selftest exit {r.returncode}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
+        sys.exit(f'[HLE_WARN] bundle check: window selftest exit {r.returncode}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
     print('bundle check: the window built every screen in both languages and closed')
 
 
