@@ -43,7 +43,6 @@
 
 #include "host.h"
 #include "ipc.h"
-#include "layout.h"   // MOD_SDK_BASE / MOD_SDK_SIZE：用于精确修补 sdk 模块的 GOT 槽
 #include "ov.h"       // ov_handheld()：把当前运行模式（docked/handheld）映射成 Npad 样式
 #include "platform/platform.h"
 
@@ -71,10 +70,16 @@
 
 // sdk 模块 f_70031380e0 从 0x7003DE4000 + 0x468 读取导入函数指针，唯一的调用者是
 // sdk+0x357290（f_7002f57290，即 nn::hid::GetNpadStyleSet 的低层包装）。
-// 换算成模块内偏移：0x7003DE4000 - MOD_SDK_BASE(0x7002C00000) = 0x11E4000；再加 0x468。
+// 换算成模块内偏移：0x7003DE4000 - sdk 模块基址(0x7002C00000) = 0x11E4000；再加 0x468。
 // 该低层 getter 返回 ResultNpadNotConnected(0x58cca)——SDK 把客户端映射的 HID 共享内存
 // 清空后，从里面读到的 Player1 style_tag 是 0。直接替换这个 GOT 槽即可绕过它。
-#define HID_SDK_GET_STYLE_GOT (MOD_SDK_BASE + 0x11e4468ull)
+//
+// 注意：这里只保存“sdk 模块内偏移”，不能写 MOD_SDK_BASE / MOD_SDK_SIZE。原因是发布用的
+// libxc3rt.a 由 tools/build_game.py --make-runtime-lib 编译，它的 include 路径指向
+// tools/runtime-layout/layout.h；该头文件按设计只暴露 MOD_MAIN_BASE 和 MOD_COUNT，
+// 其余 MOD_* 宏在发布构建里根本不存在（会报 use of undeclared identifier）。
+// 真正的 sdk 基址/大小在 ldr_load 之后用 ldr_module() 按模块名动态查询。
+#define HID_SDK_GET_STYLE_GOT_OFF 0x11e4468ull
 
 typedef struct {
     uint8_t *shared;               // guest 可见的 0x40000 字节 HID 共享内存（映射后切到客户端地址）
@@ -265,10 +270,29 @@ static void ov_sdk_hid_style_get(Cpu *c) {
 // 只替换 sdk 模块里 GetNpadStyleSet 的导入槽（f_70031380e0 专用），不碰其它 HID API；
 // 这样既保留 SDK 的共享内存访问器，又绕过它把“未连接”当成 0x58cca 的断言。
 void hid_patch_sdk_style_get(void) {
-    uint64_t slot = HID_SDK_GET_STYLE_GOT;
-    if (slot < MOD_SDK_BASE || slot + sizeof(uint64_t) > MOD_SDK_BASE + MOD_SDK_SIZE) {
-        rt_log("[HLE_WARN] hid: SDK GetNpadStyleSet GOT slot %#llx is outside the sdk module; not patched",
-               (unsigned long long)slot);
+    // 《健身环大冒险》适配：不能使用 MOD_SDK_BASE / MOD_SDK_SIZE。
+    // 发布版 libxc3rt.a 编译时用的是 tools/runtime-layout/layout.h，那里只有
+    // MOD_MAIN_BASE 和 MOD_COUNT（见该文件顶部注释）；sdk 的具体基址/大小只有在
+    // 安装时由 recomp 生成的 gen/layout.h 才有。这里与 runtime/boot.c 的做法一致：
+    // 在 ldr_load 之后遍历 ldr_module()，按模块名找到 "sdk"，再计算 GOT 绝对地址。
+    const RtLoaded *sdk = NULL;
+    for (int i = 0; i < ldr_count(); i++) {
+        const RtLoaded *m = ldr_module(i);
+        if (m && m->name && !strcmp(m->name, "sdk")) {
+            sdk = m;
+            break;
+        }
+    }
+    if (!sdk) {
+        rt_log("[HLE_WARN] hid: sdk module is not loaded; GetNpadStyleSet GOT not patched");
+        return;
+    }
+
+    uint64_t slot = sdk->base + HID_SDK_GET_STYLE_GOT_OFF;
+    if (slot + sizeof(uint64_t) > sdk->base + sdk->size) {
+        rt_log("[HLE_WARN] hid: SDK GetNpadStyleSet GOT slot %#llx is outside the sdk module "
+               "(%#llx+%#llx); not patched",
+               (unsigned long long)slot, (unsigned long long)sdk->base, (unsigned long long)sdk->size);
         return;
     }
     if (!plat_mem_readable(slot, sizeof(uint64_t))) {

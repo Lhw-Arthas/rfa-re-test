@@ -395,7 +395,8 @@ int ipc_svc(Cpu *c, uint32_t imm) {
         }
         IpcTransferMemory *t = malloc(sizeof *t);
         if (!t) rt_fatal("ipc: transfer memory allocation");
-        *t = (IpcTransferMemory){x[1], x[2], (uint32_t)x[3]};
+        // 指定字段初始化：IpcTransferMemory 现在还有 on_map/map_ctx 两个字段，未列出的自动为 NULL。
+        *t = (IpcTransferMemory){.addr = x[1], .size = x[2], .perm = (uint32_t)x[3]};
         x[0] = 0;
         x[1] = kern_handle_new(KERN_TMEM, t);
         return 1;
