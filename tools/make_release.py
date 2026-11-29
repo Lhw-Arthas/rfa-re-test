@@ -512,9 +512,26 @@ def check_bundle(out):
     errors = [e['id'] for e in events if e['type'] == 'error']
     started = any(e['type'] == 'start' and e.get('release') == (out / 'VERSION').read_text().strip() for e in events)
     steps = [e['phase'] for e in events if e['type'] == 'progress']
-    if errors != ['check.inputs_needed'] or not started or 'inputs' not in steps:
-        sys.exit(f'bundle check: exit {r.returncode}, errors {errors}, release read {started}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
-    print(f'bundle check: the installer ran the host check from the folder and stopped at the game files (exit {r.returncode})')
+    # 《健身环大冒险》适配：expected-xc3-1.2.0.json 需要先用发布包里的工具、从玩家自己的 NSP 提取
+    # 才能生成，所以首次打包时它必然不存在。这里只放行“缺失项恰好只有这一份文件”的
+    # check.release_incomplete；其他缺失项仍按原逻辑阻断打包。安装器自己的 missing() 不放松，
+    # 真实安装仍会要求该文件存在（提醒：安装器目前还不能校验 1.2.0 的哈希）。
+    pending_120 = []
+    for e in events:
+        if e['type'] == 'error' and e.get('id') == 'check.release_incomplete':
+            params = e.get('params') or {}
+            paths = params.get('paths') or []
+            if isinstance(paths, list) and paths and all(Path(p).name == 'expected-xc3-1.2.0.json' for p in paths):
+                pending_120 = paths
+    if pending_120:
+        if errors != ['check.release_incomplete'] or not started:
+            sys.exit(f'bundle check: exit {r.returncode}, errors {errors}, release read {started}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
+        print(f'[HLE_WARN] {pending_120[0]} is missing; packaging continues so the release can generate it. '
+              f'The installer will not validate the 1.2.0 update until this file exists.')
+    else:
+        if errors != ['check.inputs_needed'] or not started or 'inputs' not in steps:
+            sys.exit(f'bundle check: exit {r.returncode}, errors {errors}, release read {started}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
+        print(f'bundle check: the installer ran the host check from the folder and stopped at the game files (exit {r.returncode})')
     r = subprocess.run([py, '-m', 'installer.gui', '--selftest'], cwd=out, env=env, capture_output=True, text=True, timeout=300)
     if r.returncode:
         sys.exit(f'bundle check: window selftest exit {r.returncode}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
