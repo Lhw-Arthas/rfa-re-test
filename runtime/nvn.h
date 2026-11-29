@@ -1172,7 +1172,9 @@ typedef void (*PFNNVNQUEUESUBMITCOMMANDSPROC)(NVNqueue*, int, const NVNcommandHa
 typedef void (*PFNNVNQUEUEFLUSHPROC)(NVNqueue*);
 typedef void (*PFNNVNQUEUEFINISHPROC)(NVNqueue*);
 typedef void (*PFNNVNQUEUEPRESENTTEXTUREPROC)(NVNqueue*, NVNwindow*, int);
-typedef NVNqueueAcquireTextureResult (*PFNNVNQUEUEACQUIRETEXTUREPROC)(NVNqueue*, NVNwindow*, int*);
+// 《健身环大冒险》适配：早期 NVN 的 nvnQueueAcquireTexture 带 textureAvailableSync 参数，
+// 与现代 nvnWindowAcquireTexture(window, sync, index) 等价（nvn_api_obj.c 里做桥接）。
+typedef NVNqueueAcquireTextureResult (*PFNNVNQUEUEACQUIRETEXTUREPROC)(NVNqueue*, NVNwindow*, NVNsync*, int*);
 typedef void (*PFNNVNWINDOWBUILDERSETDEVICEPROC)(NVNwindowBuilder*, NVNdevice*);
 typedef void (*PFNNVNWINDOWBUILDERSETDEFAULTSPROC)(NVNwindowBuilder*);
 typedef void (*PFNNVNWINDOWBUILDERSETNATIVEWINDOWPROC)(NVNwindowBuilder*, NVNnativeWindow);

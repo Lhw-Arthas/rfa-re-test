@@ -727,6 +727,34 @@ NVN_API(nvnWindowAcquireTexture) {
     ret_x(c, NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS);
 }
 
+// NVNqueueAcquireTextureResult nvnQueueAcquireTexture(NVNqueue *queue, NVNwindow *window,
+//                                                    NVNsync *textureAvailableSync, int *textureIndex)
+// 《健身环大冒险》适配：早期 NVN 的旧接口，等价于 nvnWindowAcquireTexture(window, sync, index)。
+// 第一个 queue 参数不参与实现，只做非空检查；把旧签名的 x1/x2/x3 前移到 window 实现的 x0/x1/x2。
+NVN_API(nvnQueueAcquireTexture) {
+    uint64_t queue = c->x[0], window = c->x[1], sync = c->x[2], index = c->x[3];
+    static int logged;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_INFO] nvnQueueAcquireTexture -> bridged to nvnWindowAcquireTexture "
+               "(queue=%#llx window=%#llx sync=%#llx index=%#llx)",
+               (unsigned long long)queue, (unsigned long long)window, (unsigned long long)sync,
+               (unsigned long long)index);
+    if (!queue)
+        rt_log("[HLE_WARN] nvnQueueAcquireTexture: NULL queue; continuing through the window bridge");
+    if (!window || !index) {
+        rt_log("[HLE_WARN] nvnQueueAcquireTexture: %s is NULL; returning NATIVE_ERROR",
+               !window ? "window" : "textureIndex");
+        ret_x(c, NVN_QUEUE_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR);
+        return;
+    }
+    c->x[0] = window;
+    c->x[1] = sync;
+    c->x[2] = index;
+    nvnp_nvnWindowAcquireTexture(c);
+    // NVN_QUEUE_ACQUIRE_TEXTURE_RESULT_SUCCESS 与 NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS 都是 0，
+    // 因此 window 实现放在 x0 的返回值可以直接作为 queue 结果返回。
+}
+
 // void nvnQueuePresentTexture(NVNqueue *q, NVNwindow *w, int index): queues the copy and returns at once. The display
 // time comes from the pacer: the back end's present thread holds the host present until then (back-edge pacing, as the
 // Switch's display flips at vblank), so the present cadence does not follow the replay time; one period later (at that

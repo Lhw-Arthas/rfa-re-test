@@ -253,6 +253,17 @@ NVN_API(nvnDeviceSetDepthMode) {
 // void nvnDeviceFinalizeCommandHandle(NVNdevice *d, NVNcommandHandle h)
 NVN_API(nvnDeviceFinalizeCommandHandle) { (void)c; }
 
+// void nvnDeviceApplyDeferredFinalizes(NVNdevice *d, int flag)
+// 《健身环大冒险》适配：Ring Fit 1.2.0 会通过 nvnDeviceGetProcAddress 查询这个 proc。
+// 现代 Vulkan 后端在纹理/内存视图 Finalize 时已经即时完成，不需要延迟 finalize 队列，
+// 因此做成安全 no-op；只打印一次日志，避免每帧刷屏。
+NVN_API(nvnDeviceApplyDeferredFinalizes) {
+    static int logged;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_INFO] nvnDeviceApplyDeferredFinalizes called (no-op stub)");
+    ret_x(c, 0);   // 接口本身返回 void；若调用方读取 x0，给 0（成功/未做额外工作）
+}
+
 // ---------- Memory pools
 // void nvnMemoryPoolBuilderSetDefaults(NVNmemoryPoolBuilder *b)
 NVN_API(nvnMemoryPoolBuilderSetDefaults) { memset(arg_p(c, 0), 0, sizeof(pool_builder_t)); }
