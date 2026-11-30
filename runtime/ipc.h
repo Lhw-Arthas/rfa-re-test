@@ -47,9 +47,11 @@ typedef void (*IpcHandler)(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
 // 《健身环大冒险》适配：hid 服务后端（ipc_hid.c）。sm: 服务表的 "hid" 项指向它；
 // 它再通过 CreateAppletResource 返回 IAppletResource 子会话。
 void hid_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
-// 在 ldr_load 之后、hostfn_seal 之前调用：把 sdk 模块里 GetNpadStyleSet 的导入 GOT 槽
-// （sdk+0x11E4468，唯一调用者是 sdk+0x357290）换成按 NpadIdType 返回 JoyDual 的 host 函数。
-// 原因见 ipc_hid.c 顶部注释：SDK 会清零客户端映射的 HID 共享内存，低层 getter 因此返回 0x58cca。
+// 在 ldr_load 之后、hostfn_seal 之前调用：把 sdk 模块里三个 HID 低层 getter 的 GOT 槽
+// （GetNpadStyleSet sdk+0x11E4468、GetNpadControllerColor sdk+0x11E4348、左右双色变体
+// sdk+0x11E4350）换成宿主实现。原因见 ipc_hid.c 顶部注释：SDK 会清零客户端映射的
+// HID 共享内存，或把颜色属性重置成 NoController，低层 getter 因此返回 0x58cca
+// (ResultNpadNotConnected)，包装层随即 NN_ABORT（本次崩溃点在 sdk+0x355f1c）。
 void hid_patch_sdk_style_get(void);
 // 诊断：把当前 HID 共享内存里的 Player1 style_tag / JoyDual 连接位打印到日志。
 // ov_diag.c 在 NN_ABORT 时调用，用来确认异常发生时共享内存是否已被 SDK 清零。

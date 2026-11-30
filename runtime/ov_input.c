@@ -90,6 +90,35 @@ static void ov_style_set(Cpu *c) {
     ret_x(c, v);
 }
 
+// 《健身环大冒险》适配：手柄确认界面（安装指南结束后）会调用
+//   _ZN2nn3hid22GetNpadControllerColorEPNS0_19NpadControllerColorERKj
+// SDK 的真实实现从 HID 共享内存读颜色；一旦 SDK 自己重新初始化过共享内存
+// （style_tag 被清零，或颜色 attribute 被重置成 NoController），低层 getter 返回
+// 0x58cca（HID 模块 ResultNpadNotConnected，描述 710），包装层在 sdk+0x355f1c 断言退出。
+// 这里用宿主实现兜底，参数与返回约定（生成代码 sdk+0x355e60 已核对）：
+//   x0 = NpadControllerColor* 输出：NpadColor body{r,g,b,a} + NpadColor button{r,g,b,a}
+//   x1 = const NpadIdType*（u32*）
+//   返回 w0 = Result（0 = ResultSuccess）
+// 颜色与 ipc_hid.c 写进共享内存的完全一致：左手 Joy-Con 蓝色机身 + 黑色按键。
+// 注意 NpadColor 在内存里是 4 个独立字节（不是小端 u32），颜色编码是 0xAARRGGBB，
+// 因此这里按字节写 1E 90 FF FF（蓝）与 00 00 00 FF（黑）。
+static void ov_controller_color(Cpu *c) {
+    uint8_t *out = arg_p(c, 0);
+    const uint32_t *idp = arg_p(c, 1);
+    uint32_t id = 0xffffffffu;
+    if (idp) memcpy(&id, idp, sizeof id);
+    if (out) {
+        static const uint8_t pair[8] = {0x1E, 0x90, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0xFF};
+        memcpy(out, pair, sizeof pair);
+    }
+    // 该调用只出现在手柄确认/系统界面切换时，打印前 8 次即可。
+    static volatile int32_t logs;
+    if (plat_xadd32(&logs, 1) < 8)
+        rt_log("[HLE_INFO] hid: GetNpadControllerColor(id=%#x) -> left Joy-Con blue body, black buttons "
+               "(ResultSuccess)", id);
+    ret_x(c, 0);
+}
+
 // int GetNpadStates(<State> *out, int count, const NpadIdType &id): the newest state only. want: the style of the
 // overload, 0 for the Joy-Con overloads (never connected).
 static void npad_states(Cpu *c, uint32_t want) {
@@ -521,6 +550,13 @@ HOST_OVERRIDE("_ZN2nn3hid14InitializeNpadEv", ov_initialize_npad);
 HOST_OVERRIDE("_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm", ov_supported_ids);
 HOST_OVERRIDE("_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", ov_supported_styles);
 HOST_OVERRIDE("_ZN2nn3hid15GetNpadStyleSetERKj", ov_style_set);
+// 《健身环大冒险》适配：手柄颜色查询。SDK 实现会读 HID 共享内存并在“未连接/颜色未就绪”时
+// 返回 0x58cca，包装层随即 NN_ABORT（本次崩溃点 sdk+0x355f1c）。宿主实现直接给出颜色并返回 0。
+HOST_OVERRIDE("_ZN2nn3hid22GetNpadControllerColorEPNS0_19NpadControllerColorERKj", ov_controller_color);
+// GetNpadJoyConColor 是同类的单色/双色查询（2 参数形式，mangled 长度 18）。如果 RFA 的 SDK
+// 实际使用的是“两个颜色输出 + NpadIdType”的新变体（mangled 名不同），这条 override 不会命中，
+// 那种路径由 ipc_hid.c 里 sdk GOT 0x11E4350 的宿主 getter 兜底。
+HOST_OVERRIDE("_ZN2nn3hid18GetNpadJoyConColorEPNS0_19NpadControllerColorERKj", ov_controller_color);
 HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj", ov_states_full_key);
 HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj", ov_states_joy_dual);
 HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj", ov_states_joycon);

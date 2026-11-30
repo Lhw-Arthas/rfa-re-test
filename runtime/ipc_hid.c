@@ -32,11 +32,23 @@
 // 修复分两层，缺一不可：
 //   1) ipc.c 在复制完成后调用 IpcTransferMemory.on_map → hid_on_mapped：把 g_hid.shared 切到
 //      客户端副本。之后我们的 Npad 状态读写与 SDK 看到的是同一份内存。
-//   2) boot.c 在 ldr_load 之后、hostfn_seal 之前调用 hid_patch_sdk_style_get()：只替换
-//      sdk 模块 0x7003DE4468 这个导入槽（唯一调用者是 sdk+0x357290），用 host 函数按
-//      NpadIdType 返回 JoyDual/Handheld/未连接，直接绕过低层 getter 的 0x58CCA。
+//   2) boot.c 在 ldr_load 之后、hostfn_seal 之前调用 hid_patch_sdk_style_get()：替换 sdk
+//      模块的 HID 低层 getter GOT 槽（0x11E4468 GetNpadStyleSet、0x11E4348 颜色、
+//      0x11E4350 左右双色），用 host 函数按 NpadIdType 返回 JoyDual/Handheld/有效颜色，
+//      直接绕过低层 getter 的 0x58CCA。
 // 另外 hid_repair_npad_state() 会在发现 SDK 把 style_tag 清零后恢复 Player1/Handheld 状态，
-// 并在 NN_ABORT 诊断时打印当前共享内存视图，便于后续排查。
+// 并补齐颜色字段；NN_ABORT 诊断时打印当前共享内存视图（含颜色属性），便于后续排查。
+//
+// ==== 颜色接口（安装指南结束后的手柄确认界面） ====
+// nn::hid::GetNpadControllerColor 的包装层在 sdk+0x355e60，低层 getter 经 sdk GOT 0x348
+// 读取共享内存 NpadInternalState 的 fullkey_color / joycon_color。SDK 把客户端映射重新
+// 初始化后，style_tag 与颜色 attribute 都可能被清成 0/NoController，getter 返回 0x58CCA，
+// 包装层在 sdk+0x355f1c 触发 NN_ABORT（本次崩溃）。修复：
+//   - hid_fill_active_pad() 为 Player1(下标 0) 与 Handheld(下标 9) 两个条目写满颜色：
+//     fullkey = 左蓝/黑，joycon.left = 蓝/黑，joycon.right = 红/黑，attribute = Ok(0)；
+//   - 替换 sdk GOT 0x348（单色）与 0x350（左右双色）为宿主 getter；
+//   - ov_input.c 另加 GetNpadControllerColor / GetNpadJoyConColor 的 HOST_OVERRIDE 兜底。
+// 颜色编码是 0xAARRGGBB，但 NpadColor 在内存里是 {r,g,b,a} 四个字节，必须按字节写。
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,6 +86,35 @@
 #define HID_LIFO_ENTRIES 17u
 #define HID_LIFO_ENTRY_SIZE 0x30u
 
+// 《健身环大冒险》适配：NpadInternalState 里的颜色字段（安装指南结束后的手柄确认界面
+// 会调用 nn::hid::GetNpadControllerColor，读的就是这些字段）。
+// 布局取自 pineapple-src/src/hid_core/resources/shared_memory_format.h 的 NpadInternalState：
+//   0x00 NpadStyleTag          0x04 NpadJoyAssignmentMode
+//   0x08 NpadFullKeyColorState { attribute; NpadControllerColor fullkey; }   -> 0x08..0x13
+//   0x14 NpadJoyColorState     { attribute; left; right; }                   -> 0x14..0x27
+//   0x28 fullkey_lifo（与上面的 HID_NPAD_FULLKEY_LIFO 完全吻合，可用来校验偏移）
+// 注意 ColorAttribute 的取值来自 pineapple hid_types.h：
+//   Ok = 0、ReadError = 1、NoController = 2 —— 因此“有效颜色”必须写 0，写 1 反而会被
+//   SDK 当成读取失败。
+#define HID_NPAD_COLOR_FULLKEY_ATTR 0x08u
+#define HID_NPAD_COLOR_FULLKEY_BODY 0x0Cu
+#define HID_NPAD_COLOR_FULLKEY_BUTTON 0x10u
+#define HID_NPAD_COLOR_JOYCON_ATTR 0x14u
+#define HID_NPAD_COLOR_JOYCON_LEFT_BODY 0x18u
+#define HID_NPAD_COLOR_JOYCON_LEFT_BUTTON 0x1Cu
+#define HID_NPAD_COLOR_JOYCON_RIGHT_BODY 0x20u
+#define HID_NPAD_COLOR_JOYCON_RIGHT_BUTTON 0x24u
+#define HID_COLOR_ATTR_OK 0u
+
+// 颜色值用 nn::hid 的 0xAARRGGBB 形式（与 pineapple settings_input.h 的
+// JOYCON_BODY_NEON_BLUE / JOYCON_BODY_NEON_RED 同一编码）。NpadColor 在共享内存里
+// 是 { r, g, b, a } 四个独立字节（GetNpadColor：r = (v>>16)&0xFF, g = (v>>8)&0xFF,
+// b = v&0xFF, a = 0xFF），所以必须按字节拆开写；直接把 u32 小端写进去会让 R/B 颠倒，
+// 蓝色会变成橙红色。
+#define HID_JOYCON_LEFT_BODY 0xFF1E90FFu    // 左手 Joy-Con：蓝色机身
+#define HID_JOYCON_RIGHT_BODY 0xFFFF3C28u   // 右手 Joy-Con：红色机身
+#define HID_JOYCON_BUTTON 0xFF000000u       // 两侧按键：黑色（alpha = 0xFF）
+
 // sdk 模块 f_70031380e0 从 0x7003DE4000 + 0x468 读取导入函数指针，唯一的调用者是
 // sdk+0x357290（f_7002f57290，即 nn::hid::GetNpadStyleSet 的低层包装）。
 // 换算成模块内偏移：0x7003DE4000 - sdk 模块基址(0x7002C00000) = 0x11E4000；再加 0x468。
@@ -86,6 +127,16 @@
 // 其余 MOD_* 宏在发布构建里根本不存在（会报 use of undeclared identifier）。
 // 真正的 sdk 基址/大小在 ldr_load 之后用 ldr_module() 按模块名动态查询。
 #define HID_SDK_GET_STYLE_GOT_OFF 0x11e4468ull
+
+// 《健身环大冒险》适配：手柄颜色 getter 的两个 GOT 槽（安装指南结束后的手柄确认界面崩溃点）。
+// 生成代码里每个槽对应一个“从 GOT 取函数指针再尾调用”的桩（gen/sdk/sdk_0034.c）：
+//   f_7003137ea0 -> GOT+0x348，调用者是 sdk+0x355e60（nn::hid::GetNpadControllerColor 包装层，
+//                   ABI：x0 = NpadControllerColor*, x1 = const NpadIdType*）；
+//   f_7003137eb0 -> GOT+0x350，调用者是 sdk+0x355f20（左右双色变体，NpadIdType 在第 3 个参数，
+//                   ABI：x0/x1 = 左右两个 NpadControllerColor*, x2 = const NpadIdType*）。
+// GOT 区的模块内基址 = 0x7003DE4000 - sdk 基址 0x7002C00000 = 0x11E4000。
+#define HID_SDK_COLOR_GOT_OFF 0x11e4348ull
+#define HID_SDK_COLOR_PAIR_GOT_OFF 0x11e4350ull
 
 typedef struct {
     uint8_t *shared;               // guest 可见的 0x40000 字节 HID 共享内存（映射后切到客户端地址）
@@ -112,6 +163,50 @@ static uint64_t hid_peek64(const uint8_t *p, uint32_t off) {
     uint64_t v;
     memcpy(&v, p + off, sizeof v);
     return v;
+}
+
+// 把 0xAARRGGBB 颜色写成共享内存里的 NpadColor{ r, g, b, a }（4 个独立字节）。
+// 不能直接 hid_poke32：那样写的是小端字节序（b,g,r,a），红色/蓝色会互换。
+static void hid_poke_color(uint8_t *p, uint32_t off, uint32_t argb) {
+    uint8_t c[4] = {(uint8_t)(argb >> 16), (uint8_t)(argb >> 8), (uint8_t)argb, (uint8_t)(argb >> 24)};
+    memcpy(p + off, c, sizeof c);
+}
+
+// 读回一个 NpadColor 并还原成 0xAARRGGBB（仅用于诊断日志；hid_poke_color 的逆运算）。
+static uint32_t hid_peek_color(const uint8_t *p, uint32_t off) {
+    const uint8_t *c = p + off;
+    return (uint32_t)c[3] << 24 | (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
+}
+
+// 《健身环大冒险》适配：写满一个 NpadSharedMemoryEntry 的颜色状态。
+//   fullkey_color：attribute = Ok，fullkey = 左手蓝色机身 + 黑色按键；
+//   joycon_color ：attribute = Ok，left = 蓝/黑、right = 红/黑。
+// 说明：
+//   - attribute 必须是 0（ColorAttribute::Ok）。SDK 初始化函数会把没有手柄的条目写成
+//     NoController(2)，低层颜色 getter 读到非 Ok 时会返回 0x58cca(ResultNpadNotConnected)，
+//     包装层在 sdk+0x355f1c 断言退出（本次崩溃点）。
+//   - fullkey 用左手颜色是 pineapple npad.cpp 对 JoyconDual 的同一做法
+//     （shared_memory->fullkey_color.fullkey = body_colors.left），单色接口
+//     GetNpadControllerColor 就会返回这一组。
+//   - joycon.left/right 分别给左右颜色，双色接口（GetNpadJoyConColor 一类的变体）
+//     可以从这里读到两边。
+static void hid_fill_pad_colors(uint8_t *e) {
+    hid_poke32(e, HID_NPAD_COLOR_FULLKEY_ATTR, HID_COLOR_ATTR_OK);
+    hid_poke_color(e, HID_NPAD_COLOR_FULLKEY_BODY, HID_JOYCON_LEFT_BODY);
+    hid_poke_color(e, HID_NPAD_COLOR_FULLKEY_BUTTON, HID_JOYCON_BUTTON);
+    hid_poke32(e, HID_NPAD_COLOR_JOYCON_ATTR, HID_COLOR_ATTR_OK);
+    hid_poke_color(e, HID_NPAD_COLOR_JOYCON_LEFT_BODY, HID_JOYCON_LEFT_BODY);
+    hid_poke_color(e, HID_NPAD_COLOR_JOYCON_LEFT_BUTTON, HID_JOYCON_BUTTON);
+    hid_poke_color(e, HID_NPAD_COLOR_JOYCON_RIGHT_BODY, HID_JOYCON_RIGHT_BODY);
+    hid_poke_color(e, HID_NPAD_COLOR_JOYCON_RIGHT_BUTTON, HID_JOYCON_BUTTON);
+}
+
+// Player1（下标 0）和 Handheld（下标 9）两个条目的颜色都写满：
+// 手柄确认界面会同时探测 Player1 与 Handheld，缺一个都可能再触发 0x58cca 断言。
+// 只写颜色字段，不动 style_tag / LIFO，因此不会把未连接的模式误标成已连接。
+static void hid_fill_both_pad_colors(uint8_t *p) {
+    hid_fill_pad_colors(p + HID_NPAD_BASE + 0u * HID_NPAD_ENTRY);
+    hid_fill_pad_colors(p + HID_NPAD_BASE + HID_NPAD_ID_HANDHELD * HID_NPAD_ENTRY);
 }
 
 // 一个 Npad Lifo：头部 timestamp/total/buffer_tail/buffer_count 全部写成合法值，
@@ -146,6 +241,11 @@ static uint8_t *hid_active_entry(uint8_t *p) { return p + HID_NPAD_BASE + hid_ac
 // f_7002f48b80 使用的同一套偏移（npad 0x9A00，handheld 0x378，joy_dual 0x6C8，...），
 // 已与 gen/sdk/sdk_0020.c 第 54927 行起的初始化代码逐项核对。
 static void hid_fill_active_pad(uint8_t *p) {
+    // 《健身环大冒险》适配：先把 Player1 / Handheld 两个条目的颜色写满（详见
+    // hid_fill_pad_colors 的说明）。颜色与运行模式无关，两个条目都写才不会被
+    // 手柄确认界面里对另一 NpadIdType 的探测再次触发 0x58cca。
+    hid_fill_both_pad_colors(p);
+
     if (ov_handheld()) {
         // 掌机模式：游戏查询 NpadIdType::Handheld(0x20)，对应共享内存下标 9。
         // 该条目的 style_tag 写 Handheld(2)，handheld LIFO 写“已连接”。
@@ -159,8 +259,6 @@ static void hid_fill_active_pad(uint8_t *p) {
     uint8_t *e = hid_active_entry(p);                // docked：Player1 的 NpadSharedMemoryEntry
     hid_poke32(e, 0x00, HID_STYLE_JOY_DUAL);        // style_tag = JoyDual(0x04)
     hid_poke32(e, 0x04, 0);                         // NpadJoyAssignmentMode::Dual
-    hid_poke32(e, 0x08, 0);                         // FullKeyColor.attribute = Ok
-    hid_poke32(e, 0x14, 0);                         // JoyColor.attribute = Ok
     // JoyDual 当前样本：连接 + 左右 Joy-Con 都连接（0x15）。
     hid_init_lifo(e + HID_NPAD_JOY_DUAL_LIFO, 0x15);
     // 同时填左/右单手柄 LIFO，部分 SDK 会回退查询这两种样式。
@@ -315,6 +413,10 @@ static void hid_repair_npad_state(const char *why) {
     uint32_t want_style = ov_handheld() ? 2u : HID_STYLE_JOY_DUAL;
     uint32_t before = hid_peek32(p, style_off);
     if (before == want_style) {
+        // 《健身环大冒险》适配：style 没被清掉，但 SDK 的初始化也可能只把颜色属性重置成
+        // NoController(2)（yuzu npad.cpp 的 InitNewlyAddedController 就是这样），
+        // 颜色 getter 会因此返回 0x58cca。颜色每次查询前都补齐（36 字节写入，代价可忽略）。
+        hid_fill_both_pad_colors(p);
         plat_mutex_unlock(&g_lock);
         return;
     }
@@ -359,9 +461,62 @@ static void ov_sdk_hid_style_get(Cpu *c) {
     ret_x(c, 0);
 }
 
+// 《健身环大冒险》适配：颜色 getter 的宿主实现，挂在 sdk 模块 GOT 0x11E4348 上。
+// 崩溃链（已用生成代码核对）：
+//   sdk+0x355e60  nn::hid::GetNpadControllerColor(out, id) 校验 NpadId 后，通过
+//   f_7003137ea0 -> GOT+0x348 调用低层 getter；低层 getter 读 HID 共享内存，若对应
+//   Npad 未连接（或 SDK 刚刚把客户端映射清零/颜色属性重置成 NoController），返回
+//   0x58cca（HID 模块 ResultNpadNotConnected，描述 710）。包装层只接受 0、0x4b8ca、
+//   0x4b6ca，于是 sdk+0x355f1c 触发 NN_ABORT。
+// 宿主实现直接写出颜色并返回 ResultSuccess：
+//   x0 = NpadControllerColor* 输出（NpadColor body{r,g,b,a} + NpadColor button{r,g,b,a}）
+//   x1 = const NpadIdType*（u32*）
+//   返回 w0 = Result（0 = 成功）
+static void ov_sdk_hid_color_get(Cpu *c) {
+    uint8_t *out = (uint8_t *)arg_p(c, 0);
+    const uint32_t *idp = (const uint32_t *)arg_p(c, 1);
+    uint32_t id = 0xffffffffu;
+    if (idp) memcpy(&id, idp, sizeof id);
+
+    // 先修复共享内存（style_tag + 颜色）：即使还有别的 SDK 代码走真实 getter，
+    // 它们看到的也是“已连接、颜色有效”的状态，不会再返回 0x58cca。
+    hid_repair_npad_state("SDK GetNpadControllerColor");
+
+    if (out) {
+        // body = 左手 Joy-Con 蓝色 (R=1E,G=90,B=FF,A=FF)，button = 黑色 (0,0,0,FF)。
+        // 必须按 NpadColor{r,g,b,a} 的字节顺序写，不能把小端 u32 直接拷进去。
+        static const uint8_t pair[8] = {0x1E, 0x90, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0xFF};
+        memcpy(out, pair, sizeof pair);
+    }
+    static volatile int32_t calls;
+    if (plat_xadd32(&calls, 1) < 8)
+        rt_log("[HLE_INFO] hid: SDK detail GetNpadControllerColor(id=%#x) -> left Joy-Con blue body, black buttons "
+               "(ResultSuccess)", id);
+    ret_x(c, 0);
+}
+
+// 《健身环大冒险》适配：左右双色变体的宿主实现，挂在 sdk 模块 GOT 0x11E4350 上
+// （调用者 sdk+0x355f20；NpadIdType 在第 3 个参数）。左手蓝/黑，右手红/黑。
+static void ov_sdk_hid_color_get2(Cpu *c) {
+    uint8_t *left = (uint8_t *)arg_p(c, 0), *right = (uint8_t *)arg_p(c, 1);
+    const uint32_t *idp = (const uint32_t *)arg_p(c, 2);
+    uint32_t id = 0xffffffffu;
+    if (idp) memcpy(&id, idp, sizeof id);
+    hid_repair_npad_state("SDK Npad color pair");
+    static const uint8_t l[8] = {0x1E, 0x90, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0xFF};   // 左：蓝色机身 + 黑色按键
+    static const uint8_t r[8] = {0xFF, 0x3C, 0x28, 0xFF, 0x00, 0x00, 0x00, 0xFF};   // 右：红色机身 + 黑色按键
+    if (left) memcpy(left, l, sizeof l);
+    if (right) memcpy(right, r, sizeof r);
+    static volatile int32_t calls;
+    if (plat_xadd32(&calls, 1) < 8)
+        rt_log("[HLE_INFO] hid: SDK detail Npad color pair(id=%#x) -> left blue / right red, black buttons "
+               "(ResultSuccess)", id);
+    ret_x(c, 0);
+}
+
 // 《健身环大冒险》适配：在 ldr_load 之后、hostfn_seal 之前调用。
-// 只替换 sdk 模块里 GetNpadStyleSet 的导入槽（f_70031380e0 专用），不碰其它 HID API；
-// 这样既保留 SDK 的共享内存访问器，又绕过它把“未连接”当成 0x58cca 的断言。
+// 替换 sdk 模块里三个 HID 低层 getter 的 GOT 槽（style 与颜色），不碰其它 HID API：
+// 这样既保留 SDK 的共享内存访问器，又绕过它把“未连接/颜色未就绪”当成 0x58cca 的断言。
 void hid_patch_sdk_style_get(void) {
     // 《健身环大冒险》适配：不能使用 MOD_SDK_BASE / MOD_SDK_SIZE。
     // 发布版 libxc3rt.a 编译时用的是 tools/runtime-layout/layout.h，那里只有
@@ -377,48 +532,65 @@ void hid_patch_sdk_style_get(void) {
         }
     }
     if (!sdk) {
-        rt_log("[HLE_WARN] hid: sdk module is not loaded; GetNpadStyleSet GOT not patched");
+        rt_log("[HLE_WARN] hid: sdk module is not loaded; HID getter GOT slots not patched");
         return;
     }
 
-    uint64_t slot = sdk->base + HID_SDK_GET_STYLE_GOT_OFF;
-    if (slot + sizeof(uint64_t) > sdk->base + sdk->size) {
-        rt_log("[HLE_WARN] hid: SDK GetNpadStyleSet GOT slot %#llx is outside the sdk module "
-               "(%#llx+%#llx); not patched",
-               (unsigned long long)slot, (unsigned long long)sdk->base, (unsigned long long)sdk->size);
-        return;
-    }
-    if (!plat_mem_readable(slot, sizeof(uint64_t))) {
-        rt_log("[HLE_WARN] hid: SDK GetNpadStyleSet GOT slot %#llx is not readable; not patched",
-               (unsigned long long)slot);
-        return;
-    }
+    // 《健身环大冒险》适配：需要替换的 sdk GOT 槽表。
+    //   what      —— 日志里使用的接口名；
+    //   host_name —— hostfn_register 登记的名字（崩溃报告/调用统计里能看到）。
+    static const struct {
+        uint64_t off;
+        GuestFn fn;
+        const char *what;
+        const char *host_name;
+    } patches[] = {
+        {HID_SDK_GET_STYLE_GOT_OFF, ov_sdk_hid_style_get, "GetNpadStyleSet", "<hid SDK detail GetNpadStyleSet>"},
+        {HID_SDK_COLOR_GOT_OFF, ov_sdk_hid_color_get, "GetNpadControllerColor",
+         "<hid SDK detail GetNpadControllerColor>"},
+        {HID_SDK_COLOR_PAIR_GOT_OFF, ov_sdk_hid_color_get2, "Npad color pair",
+         "<hid SDK detail Npad color pair>"},
+    };
+    for (int i = 0; i < (int)(sizeof patches / sizeof patches[0]); i++) {
+        uint64_t slot = sdk->base + patches[i].off;
+        if (slot + sizeof(uint64_t) > sdk->base + sdk->size) {
+            rt_log("[HLE_WARN] hid: SDK %s GOT slot %#llx is outside the sdk module (%#llx+%#llx); not patched",
+                   patches[i].what, (unsigned long long)slot, (unsigned long long)sdk->base,
+                   (unsigned long long)sdk->size);
+            continue;
+        }
+        if (!plat_mem_readable(slot, sizeof(uint64_t))) {
+            rt_log("[HLE_WARN] hid: SDK %s GOT slot %#llx is not readable; not patched", patches[i].what,
+                   (unsigned long long)slot);
+            continue;
+        }
 
-    uint64_t fn = hostfn_register("<hid SDK detail GetNpadStyleSet>", ov_sdk_hid_style_get);
-    uint64_t old = 0;
-    memcpy(&old, (const void *)(uintptr_t)slot, sizeof old);
+        uint64_t fn = hostfn_register(patches[i].host_name, patches[i].fn);
+        uint64_t old = 0;
+        memcpy(&old, (const void *)(uintptr_t)slot, sizeof old);
 
-    // loader 在 ldr_load 末尾把 text+rodata 设成只读；绝大多数情况下 GOT 在可写 data 段，
-    // 但不同版本 NSO 的段布局可能把 GOT 页放进只读区。写之前做一次保护状态检查：
-    // 只读页临时改成 RW，写完立刻恢复，避免在只读页上 memcpy 触发访问异常。
-    uint64_t page = slot & ~0xfffull, end = 0;
-    int st = plat_mem_state(page, page + 0x1000, &end);
-    if (st != PLAT_PROT_RW && st != PLAT_PROT_READ) {
-        rt_log("[HLE_WARN] hid: SDK GOT page %#llx is not committed (state %d); not patched",
-               (unsigned long long)page, st);
-        return;
-    }
-    if (st == PLAT_PROT_READ && !plat_mem_protect(page, 0x1000, PLAT_PROT_RW)) {
-        rt_log("[HLE_WARN] hid: cannot make SDK GOT page %#llx writable; not patched",
-               (unsigned long long)page);
-        return;
-    }
-    memcpy((void *)(uintptr_t)slot, &fn, sizeof fn);
-    if (st == PLAT_PROT_READ) plat_mem_protect(page, 0x1000, PLAT_PROT_READ);
+        // loader 在 ldr_load 末尾把 text+rodata 设成只读；绝大多数情况下 GOT 在可写 data 段，
+        // 但不同版本 NSO 的段布局可能把 GOT 页放进只读区。写之前做一次保护状态检查：
+        // 只读页临时改成 RW，写完立刻恢复，避免在只读页上 memcpy 触发访问异常。
+        uint64_t page = slot & ~0xfffull, end = 0;
+        int st = plat_mem_state(page, page + 0x1000, &end);
+        if (st != PLAT_PROT_RW && st != PLAT_PROT_READ) {
+            rt_log("[HLE_WARN] hid: SDK GOT page %#llx is not committed (state %d); %s not patched",
+                   (unsigned long long)page, st, patches[i].what);
+            continue;
+        }
+        if (st == PLAT_PROT_READ && !plat_mem_protect(page, 0x1000, PLAT_PROT_RW)) {
+            rt_log("[HLE_WARN] hid: cannot make SDK GOT page %#llx writable; %s not patched",
+                   (unsigned long long)page, patches[i].what);
+            continue;
+        }
+        memcpy((void *)(uintptr_t)slot, &fn, sizeof fn);
+        if (st == PLAT_PROT_READ) plat_mem_protect(page, 0x1000, PLAT_PROT_READ);
 
-    char desc[160];
-    rt_log("[HLE_INFO] hid: patched SDK GetNpadStyleSet import at %#llx (was %s) -> host getter",
-           (unsigned long long)slot, ldr_describe(old, desc, (int)sizeof desc));
+        char desc[160];
+        rt_log("[HLE_INFO] hid: patched SDK %s getter at %#llx (was %s) -> host getter", patches[i].what,
+               (unsigned long long)slot, ldr_describe(old, desc, (int)sizeof desc));
+    }
 }
 
 // 诊断用：异常发生时打印当前视图里的 Npad 状态，判断 SDK 是否把共享内存清零。
@@ -441,10 +613,17 @@ void hid_debug_dump_state(const char *why) {
     // JoyDual Lifo 的当前样本：Lifo 头 0x20 + AtomicStorage 0x8 + NPadGenericState.connection_status 0x20。
     uint32_t conn = hid_peek32(p, HID_NPAD_BASE + HID_NPAD_JOY_DUAL_LIFO + 0x48);
     uint64_t sampling = hid_peek64(p, HID_NPAD_BASE + HID_NPAD_JOY_DUAL_LIFO + 0x28);
+    // 《健身环大冒险》适配：颜色属性也打印出来。颜色 getter 在属性 != Ok(0) 时同样会
+    // 返回 0x58cca；崩溃日志里能直接看出是“共享内存被 SDK 重置”还是别的原因。
+    uint32_t fk_attr = hid_peek32(p, HID_NPAD_BASE + HID_NPAD_COLOR_FULLKEY_ATTR);
+    uint32_t jc_attr = hid_peek32(p, HID_NPAD_BASE + HID_NPAD_COLOR_JOYCON_ATTR);
+    uint32_t left_body = hid_peek_color(p, HID_NPAD_BASE + HID_NPAD_COLOR_JOYCON_LEFT_BODY);
+    uint32_t right_body = hid_peek_color(p, HID_NPAD_BASE + HID_NPAD_COLOR_JOYCON_RIGHT_BODY);
     rt_log("[HLE_INFO] hid state (%s): view=%s Player1.style_tag=%#x Handheld.style_tag=%#x "
-           "Player1.joy_dual.connection=%#x sampling=%llu",
+           "Player1.joy_dual.connection=%#x sampling=%llu fullkey_color.attribute=%#x joycon_color.attribute=%#x "
+           "left.body=%#08x right.body=%#08x",
            why, mapped ? "client mapping" : "kernel buffer", p1_style, hh_style, conn,
-           (unsigned long long)sampling);
+           (unsigned long long)sampling, fk_attr, jc_attr, left_body, right_body);
 }
 
 // 一次性日志：某些激活命令会被反复调用，只打印第一次。
