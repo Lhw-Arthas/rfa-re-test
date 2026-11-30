@@ -1075,6 +1075,110 @@ HOST_OBSERVER("_ZN2nn6hidbus12GetBusHandleEPNS0_9BusHandleERKjNS0_7BusTypeE", ob
 HOST_OBSERVER("_ZN2nn6hidbus10InitializeERKNS0_9BusHandleE", obs_hidbus_initialize);
 HOST_OBSERVER("_ZN2nn6hidbus8FinalizeERKNS0_9BusHandleE", obs_hidbus_finalize);
 
+// ---- 《健身环大冒险》适配：f_700010d1c0（控制器状态分发）入口观察 ----
+//
+// 为什么这里不能用 HOST_OBSERVER：HOST_OBSERVER 由装载器按**导入符号名**绑定
+// JUMP_SLOT（loader.c 的 resolve()），而 f_700010d1c0 是主模块内部函数，没有动态
+// 符号也没有导入槽。这里使用 dispatch.c 新增的 rt_dispatch_hook：在 hostfn_seal()
+// 之后把扁平派发表中该函数起点的 32 位宿主偏移替换成观察者。观察者读取三个字段后
+// 原样调用被替换掉的原函数，游戏行为不变。
+//
+// 观察范围（重要）：只覆盖经 rt_dispatch 的**间接**入口（虚表/函数指针/BLR）。
+// 生成代码里同族的直接尾调用（例如 f_700010bbf0 结尾的
+//   musttail return f_700010d1c0(c);
+// ）在编译期已直接链接宿主函数，不经过派发表，运行期无法拦截——这是静态重编译的
+// 固有限制。因此额外把三个已知“改完标志后直接尾调 d1c0”的同族入口一起挂上，
+// 它们若是控制器管理器的虚方法，就会先经过这里；x0 仍是同一个 this，日志里的
+// 三个字段与 d1c0 入口一致（0x180 的前置位修改不影响我们要看的字段）：
+//   f_700010bbf0  清 this+0x180 bit3 后进 d1c0
+//   f_700010bd40  纯尾调 d1c0
+//   f_700010c490  纯尾调 d1c0
+// 若运行日志里一条都没有，说明状态机是用直接 BL 进入这些函数的；下一步只能通过
+// 修改重编译产物（gen）里的调用点继续定位，runtime 探针到此为止。
+#define RT_MAIN_CONTROLLER_DISPATCH 0x700010d1c0ull
+#define RT_MAIN_CONTROLLER_THUNK_BBF0 0x700010bbf0ull
+#define RT_MAIN_CONTROLLER_THUNK_BD40 0x700010bd40ull
+#define RT_MAIN_CONTROLLER_THUNK_C490 0x700010c490ull
+
+static GuestFn g_controller_hook_orig[4];   // 与 g_controller_hook_addr 一一对应
+static uint64_t g_controller_hook_addr[4];
+static int g_controller_hook_count;
+static volatile int32_t g_controller_dispatch_logs;
+
+// 读取 d1c0 关心的控制器对象（与 f_700010d1c0 开头的取链完全一致）：
+//   g      = *(u64*)(0x700227c000 + 0xdc8)
+//   owner  = *(u64*)g
+//   C      = *(u64*)(owner + 0x38)
+//   handle = *(i32*)(C + 0xa34)   // hidbus 订阅槽：-1 = 尚未注册（d1c0 用 f_700129c9c0 分配）
+// 任意一级指针不可读都返回 -1，避免探针在坏状态下二次崩溃。
+static int32_t hid_controller_dispatch_handle(void) {
+    uint64_t g = 0, owner = 0, ctl = 0;
+    const uint64_t slot = 0x700227c000ull + 0xdc8ull;
+    if (!plat_mem_readable(slot, 8)) return -1;
+    memcpy(&g, (const void *)(uintptr_t)slot, 8);
+    if (!g || !plat_mem_readable(g, 8)) return -1;
+    memcpy(&owner, (const void *)(uintptr_t)g, 8);
+    if (!owner || !plat_mem_readable(owner + 0x38, 8)) return -1;
+    memcpy(&ctl, (const void *)(uintptr_t)(owner + 0x38), 8);
+    if (!ctl || !plat_mem_readable(ctl + 0xa34, 4)) return -1;
+    int32_t handle = -1;
+    memcpy(&handle, (const void *)(uintptr_t)(ctl + 0xa34), 4);
+    return handle;
+}
+
+// 四个入口共用的观察者。rt_dispatch 进入时 c->pc 就是本次的客机函数起点，
+// 用它找回对应的原函数；参数仍在 c->x[0..7]，直接转调原实现。
+// 只在前 8 次打印，避免控制器状态机频繁重入时刷屏。
+static void obs_main_controller_dispatch(Cpu *c) {
+    GuestFn orig = NULL;
+    for (int i = 0; i < g_controller_hook_count; i++)
+        if (g_controller_hook_addr[i] == c->pc) {
+            orig = g_controller_hook_orig[i];
+            break;
+        }
+    if (!orig) {
+        char d[160];
+        rt_fatal("hid: controller observer entered at unexpected pc %s", rt_guest_name(c->pc, d, sizeof d));
+    }
+    if (plat_xadd32(&g_controller_dispatch_logs, 1) < 8) {
+        uint64_t thisp = arg_x(c, 0);
+        uint32_t phase = 0, mode = 0;
+        if (thisp && plat_mem_readable(thisp + 0x10, 4))
+            memcpy(&phase, (const void *)(uintptr_t)(thisp + 0x10), 4);
+        if (thisp && plat_mem_readable(thisp + 0x184, 4))
+            memcpy(&mode, (const void *)(uintptr_t)(thisp + 0x184), 4);
+        rt_log("[HLE_INFO] hid: controller state dispatch (f_700010d1c0): this+0x10=%u this+0x184=%u C+0xa34=%d",
+               phase, mode, (int)hid_controller_dispatch_handle());
+    }
+    orig(c);
+}
+
+// 在 hostfn_seal()（rt_dispatch_init 完成）之后、guest 线程启动之前调用一次（boot.c）。
+void hid_observe_controller_dispatch(void) {
+    static const struct { uint64_t addr; const char *name; } targets[] = {
+        {RT_MAIN_CONTROLLER_DISPATCH, "f_700010d1c0"},
+        {RT_MAIN_CONTROLLER_THUNK_BBF0, "f_700010bbf0"},
+        {RT_MAIN_CONTROLLER_THUNK_BD40, "f_700010bd40"},
+        {RT_MAIN_CONTROLLER_THUNK_C490, "f_700010c490"},
+    };
+    for (int i = 0; i < (int)(sizeof targets / sizeof targets[0]); i++) {
+        GuestFn old = rt_dispatch_hook(targets[i].addr, obs_main_controller_dispatch);
+        if (!old) {
+            rt_log("[HLE_WARN] hid: cannot hook %s: no dispatch slot at %#llx; observer skipped", targets[i].name,
+                   (unsigned long long)targets[i].addr);
+            continue;
+        }
+        g_controller_hook_addr[g_controller_hook_count] = targets[i].addr;
+        g_controller_hook_orig[g_controller_hook_count] = old;
+        g_controller_hook_count++;
+        rt_log("[HLE_INFO] hid: controller dispatch observer installed at %s (%#llx)", targets[i].name,
+               (unsigned long long)targets[i].addr);
+    }
+    rt_log("[HLE_INFO] hid: controller state observer ready: %d entry(s), first 8 indirect entries logged "
+           "(direct tail-calls inside main do not pass through rt_dispatch)",
+           g_controller_hook_count);
+}
+
 // 《健身环大冒险》适配：颜色 getter 的宿主实现，挂在 sdk 模块 GOT 0x11E4348 上。
 // 崩溃链（已用生成代码核对）：
 //   sdk+0x355e60  nn::hid::GetNpadControllerColor(out, id) 校验 NpadId 后，通过

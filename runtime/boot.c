@@ -527,6 +527,10 @@ void rt_boot(void) {
     cb_addr[1] = hostfn_register("<rtld module_inits>", cb_module_inits);
     cb_addr[2] = hostfn_register("<rtld module_finis>", cb_module_finis);
     hostfn_seal();
+    // 《健身环大冒险》适配：扁平派发表已经建立、guest 线程还没启动，此时安装
+    // f_700010d1c0（控制器状态分发）入口观察者最安全（见 ipc.h / ipc_hid.c）。
+    // 只读 this+0x10 / this+0x184 / C+0xa34，前 8 次间接进入打印，不改变行为。
+    hid_observe_controller_dispatch();
     uint64_t held = plat_now_ms();
     if (warm) plat_thread_join(warm);
     else vk_pipeline_prewarm();

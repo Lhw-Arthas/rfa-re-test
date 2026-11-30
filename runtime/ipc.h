@@ -66,6 +66,15 @@ void hid_debug_dump_state(const char *why);
 // （主模块导入被 override 后不会再进入 sdk 包装层），所以由那里调用。
 void hid_probe_controller_query(Cpu *c);
 
+// 《健身环大冒险》适配：控制器状态分发 main+0x10d1c0（f_700010d1c0）入口观察。
+// 在 hostfn_seal()（分派表已建立）之后、guest 线程启动之前调用一次。把分派表里
+// f_700010d1c0 以及三个“直接尾调 d1c0”的同族入口（f_700010bbf0 / f_700010bd40 /
+// f_700010c490）替换成观察者：前 8 次进入打印
+//   this+0x10（状态机阶段）、this+0x184（上级模式）、C+0xa34（hidbus 订阅槽，-1=未注册），
+// 然后原样执行原函数，不改变游戏行为。
+// 只覆盖经 rt_dispatch 的间接入口；直接 BL 在生成代码里已静态链接，观察不到。
+void hid_observe_controller_dispatch(void);
+
 // 《健身环大冒险》适配：Npad 分配模式 / 样式查询（ipc_hid.c，供 ov_input.c 使用）。
 //   hid_npad_split_active()：1 = 游戏已调用 SetNpadJoyAssignmentModeSingle，
 //       左右 Joy-Con 拆成 Player1 JoyLeft(0x8) + Player2 JoyRight(0x10)；

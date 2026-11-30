@@ -171,6 +171,53 @@ GuestFn rt_dispatch_lookup(uint64_t pc) {
     return g_ready ? host_lookup(pc) : NULL;
 }
 
+// 《健身环大冒险》适配：运行期把某个客机函数起点的分派目标换成宿主函数（探针用）。
+//
+// 为什么需要它：HOST_OBSERVER 由装载器按导入符号名绑定 JUMP_SLOT（loader.c 的
+// resolve()），只覆盖模块导入；主模块内部函数（例如 f_700010d1c0）既没有动态符号
+// 也没有导入槽，静态重编译下唯一可拦截的路径就是这里——把扁平表槽里的 32 位宿主
+// 偏移改掉。返回原宿主函数，调用方（ipc_hid.c 的观察者）负责转调它。
+//
+// 注意：
+//   1) 表在 rt_dispatch_init 末尾由 table_seal() 设成只读；这里只把目标槽所在
+//      4 KiB 页临时改成 RW，写完立即恢复 READ。调用方保证在 guest 线程启动前安装，
+//      因此不存在并发读写。
+//   2) 只影响经 rt_dispatch 的间接调用。生成代码里的直接 BL（musttail 直接调用
+//      另一个 f_xxx）在编译期就链接到原函数，不经过分派表——这是静态重编译的
+//      固有限制，不是本函数的遗漏。
+GuestFn rt_dispatch_hook(uint64_t guest_addr, GuestFn fn) {
+    if (!g_ready || !fn) return NULL;
+    uint64_t off = guest_addr - D.lo;
+    if ((off & 3) || (off >> 2) >= D.slots) return NULL;   // 不在客机代码范围内
+    uint64_t i = off >> 2;
+    uint32_t *table = (uint32_t *)(uintptr_t)D.slot;
+    if (!table[i]) return NULL;                            // 该地址不是函数起点
+    GuestFn old = (GuestFn)(D.anchor + table[i]);
+
+    // 1) 先把观察者登记进 host 函数哈希表。rt_dispatch 在扁平表未命中的路径
+    //    （dispatch_slow -> host_lookup）会查它。这样不要求观察者的链接地址与
+    //    anchor 的相对偏移落在 32 位槽内——观察者是 runtime 里的普通 C 函数，
+    //    链接位置很可能在 lifted 代码（anchor）之前。
+    uint64_t h = host_hash(guest_addr);
+    while (g_host[h].addr && g_host[h].addr != guest_addr) h = (h + 1) & (HOST_CAP - 1);
+    if (g_host[h].addr || g_nhost >= HOST_CAP / 2) return NULL;   // 已挂钩 / 表满
+    g_host[h].addr = guest_addr;
+    g_host[h].fn = fn;
+    g_nhost++;
+
+    // 2) 再把扁平分派表对应槽清零：rt_dispatch 看到 0 就转 dispatch_slow 查哈希表。
+    //    表在 rt_dispatch_init 末尾被设为只读，这里只把目标槽所在 4 KiB 页临时改成
+    //    RW，写完立即恢复；调用方保证在 guest 线程启动前安装，没有并发读。
+    uint64_t page = (uint64_t)(uintptr_t)&table[i] & ~0xfffull;
+    uint64_t end = 0;
+    int st = plat_mem_state(page, page + 0x1000, &end);
+    if (st != PLAT_PROT_READ && st != PLAT_PROT_RW) return NULL;
+    if (st == PLAT_PROT_READ && !plat_mem_protect(page, 0x1000, PLAT_PROT_RW)) return NULL;
+    __atomic_store_n(&table[i], 0u, __ATOMIC_RELEASE);
+    if (st == PLAT_PROT_READ) plat_mem_protect(page, 0x1000, PLAT_PROT_READ);
+    return old;
+}
+
 // ---- 《健身环大冒险》适配：Host RIP -> Guest 函数起始地址的反向查询 ----
 // 停帧时 dump_host_stack 只能给出 exe+0x...，无法知道主线程到底停在哪个 f_7000... 函数里。
 // 这里扫描所有模块的函数表，找出“起始 Host 地址不高于 rip、且最接近”的 Guest 函数。

@@ -37,6 +37,17 @@ void rt_dispatch_init(const RtModule *mods, int count);
 // The host function for a guest address, or NULL when nothing is there. Does not run guest code.
 GuestFn rt_dispatch_lookup(uint64_t pc);
 
+// 《健身环大冒险》适配：运行期探针——把某个客机函数起点的分派目标替换成宿主函数。
+// 返回被替换掉的宿主函数指针（调用方用它转调原实现）；guest 地址不是函数起点、
+// 表未建立、或该地址已经被挂钩时返回 NULL（不 fatal）。
+// 实现：把 fn 登记进 host 函数哈希表，并把扁平分派表对应槽清零；之后 rt_dispatch
+// 在这个地址上走 dispatch_slow -> host_lookup，命中观察者。这样不要求观察者的链接
+// 地址落在 anchor 上方 4 GiB 内（普通 runtime C 函数可能位于 lifted 代码之前）。
+// 只影响经 rt_dispatch 的**间接**调用（虚表 / 函数指针 / BLR）；重编译代码里的
+// 直接 BL（生成 C 的 musttail 调用）在编译期已链接到原函数，不经过分派表。
+// 必须在 rt_dispatch_init 之后、guest 线程启动之前调用，安装过程才不需要考虑并发。
+GuestFn rt_dispatch_hook(uint64_t guest_addr, GuestFn fn);
+
 // 《健身环大冒险》适配：把 lifted 代码里的 Host RIP 反查成最接近的 Guest 函数起始地址。
 // 仅用于停帧/挂起诊断（runtime/kernel.c 的 dump_host_stack），不在热路径使用。
 uint64_t rt_host_fn_guest(uint64_t rip);

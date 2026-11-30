@@ -175,6 +175,25 @@ static void write_bytes(const IpcBuffer *b, const void *data, uint64_t n, const 
     memcpy((void *)(uintptr_t)b->addr, data, (size_t)bytes);
 }
 
+// 客户端 svcMapSharedMemory(0x13)/svcMapTransferMemory(0x51) 完成后由 ipc.c 回调。
+// 本运行时的映射不是物理页别名，而是把源缓冲区复制到客户端地址一次（见 ipc.h 的
+// IpcTransferMemory 说明）。hidbus 的状态字段（is_connected / is_enabled /
+// is_polling_mode / polling_mode）要在 Initialize、EnableExternalDevice、
+// EnableJoyPollingReceiveMode 之后继续更新，因此必须像 hid 共享内存那样把
+// g_shared 切到客户端副本；否则游戏永远读到映射瞬间的旧值（polling 位一直是 0，
+// SDK 可能因此不读 transfer memory 里的 Ring-Con 采样）。
+// 客户端（SDK）可能在映射后把副本清零，所以这里再把已 Initialize 的槽位状态重写一遍。
+static void hidbus_on_mapped(void *ctx, uint64_t addr) {
+    (void)ctx;
+    plat_mutex_lock(&g_lock);
+    g_shared = (uint8_t *)(uintptr_t)addr;
+    for (unsigned i = 0; i < HIDBUS_MAX_DEVICES; i++)
+        if (g_slots[i].handle && g_slots[i].initialized) update_entry(&g_slots[i], i);
+    plat_mutex_unlock(&g_lock);
+    rt_log("[HLE_INFO] hidbus: client mapped the status manager at %#llx; shared view switched",
+           (unsigned long long)addr);
+}
+
 static void return_shmem(IpcResponse *rs) {
     uint8_t *p = hidbus_shared();
     IpcTransferMemory *t = calloc(1, sizeof *t);
@@ -182,6 +201,8 @@ static void return_shmem(IpcResponse *rs) {
     t->addr = (uint64_t)(uintptr_t)p;
     t->size = HIDBUS_SHARED_SIZE;
     t->perm = 3;
+    // 映射完成后切到客户端副本（见 hidbus_on_mapped）。
+    t->on_map = hidbus_on_mapped;
     uint32_t h = kern_handle_new(KERN_TMEM, t);
     rs->copy[rs->ncopy++] = h;
     rt_log("[HLE_INFO] hidbus: GetSharedMemoryHandle -> copy handle=%#x (%#llx+%#x)", h,
@@ -261,34 +282,44 @@ static void make_ringcon_reply(HidbusSlot *slot) {
         reply_u32(r, 0);
         slot->reply_size = 4;
         break;
-    case RINGCON_JOY_POLLING:          // 0x00020101：握手/进入轮询，返回合法成功状态
-        reply_u32(r, 0);
-        slot->reply_size = 8;
-        break;
     default:
-        // BadCRC：与 yuzu 一样给出可解析的失败回复，而不是让游戏一直等事件。
+        // 《健身环大冒险》适配（协议对齐）：pineapple-src ringcon.cpp 的 SetCommand
+        // 成功命令表里没有 0x00020101（JoyPolling）及其它未列出的命令，yuzu 会把它们
+        // 记为 Error 并返回 GetErrorReply()（status=BadCRC=1，8 字节）。之前这里给
+        // 0x00020101 单独返回成功状态，与参考实现不符。
+        // SendCommandAsync 在生成 reply 后会 signal 命令事件，客户端不会因为等回复卡死。
         reply_u32(r, 1);
         slot->reply_size = 8;
         break;
     }
 }
 
-// JoyEnableSixAxisDataAccessor（0x190）：header 0x30 + 11 个 0x20 条目。
-// 当前条目 data 放 RingConData{status=0, force=2280(idle), pad2}，out_size=8。
+// JoyEnableSixAxisDataAccessor（0x190）：header 0x30 + 11 个 0x20 条目
+// （pineapple-src/src/core/hle/service/hid/hidbus/hidbus_base.h）：
+//   DataAccessorHeader:            result@0x00, latest_entry@0x20, total_entries@0x28
+//   JoyEnableSixAxisPollingEntry:  sampling_number@0x00, data[8]@0x08, out_size@0x10,
+//                                  polling_data.sampling_number@0x18
+// yuzu 每 15 ms 写一条新样本，并让 latest_entry 在 0..9 轮转（total_entries=10）。
+// 本实现没有真实蓝牙数据源，一次性把 0..9 号条目填成同一份 idle RingConData
+// （sampling_number 依次 1..10），latest_entry=9、total_entries=10：客户端首次读取
+// 就是一份完整合法的历史缓冲，不会因为空条目/0 长度而卡死。
+// RingConData：status=0(Valid)，force=2280(0x08E8，小端 E8 08)，尾部 2 字节 padding。
 static void fill_polling_data(uint64_t addr, uint64_t size) {
     if (!addr || size < 0x190) return;
     if (!plat_mem_readable(addr, 0x190)) return;
     uint8_t *p = (uint8_t *)(uintptr_t)addr;
     memset(p, 0, 0x190);
     poke32(p, 0x00, 0);            // DataAccessorHeader.result = Success
-    poke64(p, 0x20, 0);            // latest_entry
-    poke64(p, 0x28, 1);            // total_entries
-    uint8_t *e = p + 0x30;         // 第一个 JoyEnableSixAxisPollingEntry
-    poke64(e, 0x00, 1);            // entry.sampling_number
-    // RingConData：status=0(Valid)，force=2280(0x08E8，小端 E8 08)，尾部 2 字节 padding。
-    memcpy(e + 0x08, (const uint8_t[]){0x00, 0x00, 0x00, 0x00, 0xe8, 0x08, 0x00, 0x00}, 8);
-    e[0x10] = 8;                   // out_size = sizeof(RingConData)
-    poke64(e, 0x18, 1);            // polling_data.sampling_number
+    poke64(p, 0x20, 9);            // latest_entry：指向最后写入的条目
+    poke64(p, 0x28, 10);           // total_entries：与 yuzu 一致（条目数组共 11 个）
+    for (unsigned i = 0; i < 10; i++) {
+        uint8_t *e = p + 0x30 + i * 0x20;   // JoyEnableSixAxisPollingEntry
+        uint64_t sample = i + 1;
+        poke64(e, 0x00, sample);            // entry.sampling_number
+        memcpy(e + 0x08, (const uint8_t[]){0x00, 0x00, 0x00, 0x00, 0xe8, 0x08, 0x00, 0x00}, 8);
+        e[0x10] = 8;                        // out_size = sizeof(RingConData)
+        poke64(e, 0x18, sample);            // polling_data.sampling_number
+    }
 }
 
 // --- 命令处理 -----------------------------------------------------------------------------
@@ -333,7 +364,11 @@ void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
         }
         plat_mutex_lock(&g_lock);
         slot->initialized = 1;
-        slot->enabled = 1;
+        // 《健身环大冒险》适配（协议对齐）：与 pineapple-src Hidbus::Initialize 一致，
+        // Initialize 只创建/激活设备，共享内存里的 is_enabled 仍为 0；真正的“使能”
+        // 由随后的 EnableExternalDevice(enable=true) 完成（yuzu 的 RingController::OnUpdate
+        // 也要求 device_enabled 为真才写 polling 数据）。
+        slot->enabled = 0;
         slot->polling = 0;
         update_entry(slot, handle_slot(h));
         plat_mutex_unlock(&g_lock);
