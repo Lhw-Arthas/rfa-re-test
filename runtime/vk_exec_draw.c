@@ -919,6 +919,12 @@ static VkDescriptorBufferInfo c0_info(VkExec *ex, int st) {
 // 在没有写者时读取，因此不需要加锁。定义放在 ubo_info 之前：C 语言里 static 变量必须先声明后使用。
 static uint64_t dbg_bind_zero, dbg_bind_noslot, dbg_bind_ok, dbg_bind_fail, dbg_bind_noview, dbg_bind_memo;
 static uint64_t dbg_ubo_zero, dbg_c1_zero;
+// 《健身环大冒险》诊断：2D/UI 绘制状态（声明与判读方法见 vk_exec.h 的 VkExecDbgStats）。
+// prepare_draw 只在 replay 线程上运行，但 present 采样线程会同时读取，因此写侧统一用
+// relaxed 原子加、读侧用 relaxed 原子读；计数只用于日志，不参与任何渲染决策。
+static uint64_t dbg_draw_all, dbg_draw_quad;
+static uint64_t dbg_blend_drawn, dbg_blend_big, dbg_blend_clip;
+static uint64_t dbg_blend_shader_wait, dbg_blend_pipe_pending, dbg_blend_pipe_failed, dbg_blend_render_off;
 
 void vk_exec_dbg_stats(VkExecDbgStats *out) {
     out->zero = __atomic_load_n(&dbg_bind_zero, __ATOMIC_RELAXED);
@@ -929,6 +935,15 @@ void vk_exec_dbg_stats(VkExecDbgStats *out) {
     out->memo = __atomic_load_n(&dbg_bind_memo, __ATOMIC_RELAXED);
     out->ubo_zero = __atomic_load_n(&dbg_ubo_zero, __ATOMIC_RELAXED);
     out->c1_zero = __atomic_load_n(&dbg_c1_zero, __ATOMIC_RELAXED);
+    out->draw_all = __atomic_load_n(&dbg_draw_all, __ATOMIC_RELAXED);
+    out->draw_quad = __atomic_load_n(&dbg_draw_quad, __ATOMIC_RELAXED);
+    out->blend_drawn = __atomic_load_n(&dbg_blend_drawn, __ATOMIC_RELAXED);
+    out->blend_big = __atomic_load_n(&dbg_blend_big, __ATOMIC_RELAXED);
+    out->blend_clip = __atomic_load_n(&dbg_blend_clip, __ATOMIC_RELAXED);
+    out->blend_shader_wait = __atomic_load_n(&dbg_blend_shader_wait, __ATOMIC_RELAXED);
+    out->blend_pipe_pending = __atomic_load_n(&dbg_blend_pipe_pending, __ATOMIC_RELAXED);
+    out->blend_pipe_failed = __atomic_load_n(&dbg_blend_pipe_failed, __ATOMIC_RELAXED);
+    out->blend_render_off = __atomic_load_n(&dbg_blend_render_off, __ATOMIC_RELAXED);
 }
 
 // The buffer range limits, read once: the device's properties are a cold cache line on every binding of every draw.
@@ -2412,8 +2427,42 @@ static void scene_widen(VkExec *ex) {
     if (!said++) rt_log("vk: scaled scene: a draw of %gx%g into the %ux%u frame is stretched over it", w, h, out[0], out[1]);
 }
 
+// 《健身环大冒险》诊断：采样前 24 种不同的“混合 draw”固定功能状态（去重键：pass 尺寸、图元、
+// 深度测试开关、混合因子）。只记录真正录制进命令缓冲的 draw：如果 UI 已经提交但屏幕上看不到，
+// 这些行会直接显示它是被深度测试（ds dt=1）、空剪刀矩形、还是异常混合因子（src/dst）弄没的。
+// 日志最多 24 行，之后完全静默；不改变任何渲染状态。
+static void ui_draw_sample(const VkExec *ex, int prim, int32_t count) {
+    static struct { uint32_t pw, ph, prim, dt, ben, sf, df; } seen[24];
+    static int nseen;
+    if (nseen >= 24) return;
+    uint32_t ben = ex->pipe.color.blend_en & 0xffu, sf = 0, df = 0;
+    for (int i = 0; i < 8 && !sf; i++)
+        if (ben & (1u << i)) sf = (uint32_t)ex->pipe.blend[i].src_rgb + 1u, df = (uint32_t)ex->pipe.blend[i].dst_rgb + 1u;
+    for (int i = 0; i < nseen; i++)
+        if (seen[i].pw == ex->pass_w && seen[i].ph == ex->pass_h && seen[i].prim == (uint32_t)prim &&
+            seen[i].dt == (uint32_t)ex->pipe.ds.dt && seen[i].ben == ben && seen[i].sf == sf && seen[i].df == df)
+            return;
+    seen[nseen].pw = ex->pass_w, seen[nseen].ph = ex->pass_h, seen[nseen].prim = (uint32_t)prim;
+    seen[nseen].dt = (uint32_t)ex->pipe.ds.dt, seen[nseen].ben = ben, seen[nseen].sf = sf, seen[nseen].df = df;
+    nseen++;
+    VkRect2D sc = vk_exec_scissor(ex);
+    float vw = ex->has_vp ? ex->vp[0][2] : 0.0f, vh = ex->has_vp ? ex->vp[0][3] : 0.0f;
+    rt_log("[HLE_INFO] ui-draw sample: frame=%llu prim=%d count=%d pass=%ux%u color0=%#x depth=%#x "
+           "blend=#%x(src=%u dst=%u) ds(dt=%u dw=%u df=%u) scissor=%d,%d %ux%u vp=%.0fx%.0f",
+           (unsigned long long)(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1), prim, count,
+           ex->pass_w, ex->pass_h, (unsigned)ex->pipe.color_fmt[0], (unsigned)ex->pipe.depth_fmt,
+           ben, sf, df, (unsigned)ex->pipe.ds.dt, (unsigned)ex->pipe.ds.dw, (unsigned)ex->pipe.ds.df,
+           sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height, vw, vh);
+}
+
 static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
-    if (ex->render_disabled) return 0;
+    // 《健身环大冒险》诊断：本 draw 是否开启颜色混合（NVNcolorState.blendEnable 的按目标位掩码）。
+    // RFA 的 2D UI/文字几乎全部开混合，3D 背景大多不开——用它把 UI draw 单独计数，见 vk_exec.h。
+    const int blend = (ex->pipe.color.blend_en & 0xffu) != 0;
+    if (ex->render_disabled) {
+        if (blend) __atomic_fetch_add(&dbg_blend_render_off, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
     // 《健身环大冒险》诊断：NVN 的默认窗口原点是左下（GL，见 docs/maxwell.md §1.15），而运行时的
     // 视口/剪刀/正面绕序按 XC3 的“左上”实现（record_fixed 的负高度视口）。如果游戏从未调用
     // nvnDeviceSetWindowOriginMode(UPPER_LEFT)，画面会整体上下镜像（这本身不会全黑，但说明
@@ -2437,7 +2486,10 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     vk_exec_pass_begin(ex);
     scene_widen(ex);
     VkRect2D sc = vk_exec_scissor(ex);
-    if (!sc.extent.width || !sc.extent.height) return 0;
+    if (!sc.extent.width || !sc.extent.height) {   // 《健身环大冒险》诊断：空剪刀 = 这个 draw 被整块裁掉
+        if (blend) __atomic_fetch_add(&dbg_blend_clip, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
     if (!ex->bound[NVN_STAGE_VS]) return warn_once(W_PROGRAM, "a draw without a bound vertex program is skipped"), 0;
     int has_vs, has_fs, has_gs, vs_wait = 0, fs_wait = 0, gs_wait = 0;
     ex->gs_topology = gs_topology_of(prim);
@@ -2465,13 +2517,20 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     // session. A draw into per-frame targets is skipped until they are ready and comes back next frame.
     int oneshot = -1, skip = pipe_skip_mode();   // -1: not looked up
     if (vs_wait || fs_wait || gs_wait) {
-        if (!(oneshot = !vk_exec_targets_recent(ex, skip >= 1))) return perf_count(PERF_CNT_SHADER_SKIP), 0;   // skipped until ready
+        if (!(oneshot = !vk_exec_targets_recent(ex, skip >= 1))) {   // skipped until ready
+            if (blend) __atomic_fetch_add(&dbg_blend_shader_wait, 1, __ATOMIC_RELAXED);
+            perf_count(PERF_CNT_SHADER_SKIP);
+            return 0;
+        }
         perf_count(PERF_CNT_ONESHOT_WAIT);
         if (vs_wait) vs = shader_for(ex, NVN_STAGE_VS, &has_vs, NULL, 1);
         if (fs_wait) fs = shader_for(ex, NVN_STAGE_FS, &has_fs, NULL, 1);
         if (gs_wait) gs = shader_for(ex, NVN_STAGE_GS, &has_gs, NULL, 1);
     }
-    if (!vs || (has_fs && !fs) || (has_gs && !gs)) return 0;
+    if (!vs || (has_fs && !fs) || (has_gs && !gs)) {   // 《健身环大冒险》诊断：着色器缺失/未就绪
+        if (blend) __atomic_fetch_add(&dbg_blend_shader_wait, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
     if (fs && tup_draw(ex, fs)) return 0;
     if (fs && TU.fix.image) tup_fixup_sampled(ex, fs);
     uint32_t fbl = feedback_prepare(ex, fs);
@@ -2549,8 +2608,14 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
                (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1, waited / 1e6, why,
                pending ? ", skipped after all" : "", count, ex->pass_w, ex->pass_h, tg);
     }
-    if (pending) return 0;   // a background worker is building it: the draw is skipped until it is ready
-    if (!p || !info) return warn_once(W_PIPELINE, "a graphics pipeline could not be created: draws with it are skipped"), 0;
+    if (pending) {   // a background worker is building it: the draw is skipped until it is ready
+        if (blend) __atomic_fetch_add(&dbg_blend_pipe_pending, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (!p || !info) {
+        if (blend) __atomic_fetch_add(&dbg_blend_pipe_failed, 1, __ATOMIC_RELAXED);
+        return warn_once(W_PIPELINE, "a graphics pipeline could not be created: draws with it are skipped"), 0;
+    }
     if (ex->xfb.active && B.pipe[0] != p) vk_exec_xfb_pause(ex);   // Vulkan binds no pipeline while feedback is active
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     if (!B.st_valid || memcmp(&B.st, &s, sizeof s)) {
@@ -2567,6 +2632,14 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     if (vk_dump_armed) vk_dump_draw(ex, &s, p, info);
     vk_exec_oq_draw(ex);
     if (ex->xfb.on && !ex->xfb.active) xfb_start(ex);
+    // 《健身环大冒险》诊断：这个 draw 确实被录制进命令缓冲了（没有被渲染条件/剪刀/管线拦下）。
+    __atomic_fetch_add(&dbg_draw_all, 1, __ATOMIC_RELAXED);
+    if (prim == NVN_DRAW_PRIMITIVE_QUADS) __atomic_fetch_add(&dbg_draw_quad, 1, __ATOMIC_RELAXED);
+    if (blend) {
+        __atomic_fetch_add(&dbg_blend_drawn, 1, __ATOMIC_RELAXED);
+        if (ex->pass_w >= 1600 && ex->pass_h >= 900) __atomic_fetch_add(&dbg_blend_big, 1, __ATOMIC_RELAXED);
+        ui_draw_sample(ex, prim, count);
+    }
     return 1;
 }
 

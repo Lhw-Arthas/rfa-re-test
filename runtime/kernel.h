@@ -36,9 +36,15 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc);
 
 // 《健身环大冒险》适配：检查主线程是否卡在“worker 已空闲 (slot+0xf8==0、+0x118==0)
 // 但完成事件字仍为 1”的 Job 上，并在确认时补发一次 LightEvent signal。
-// 设计为可在宿主看门狗线程上高频调用：只做几次无锁原子/可读性检查和 Guest 字段读取，
-// 只有真正命中丢失信号时才短暂拿内核全局锁 G。boot.c 的 idle_watch 每 2 ms 调一次，
-// 把“主线程比 worker 早几微秒进入 WaitForAddress”时的最坏等待从 1 秒压到 2 毫秒。
+// 设计为可在任意线程高频调用：只做几次无锁原子/可读性检查和 Guest 字段读取，只有真正
+// 命中丢失信号时才短暂拿内核全局锁 G（因此调用点必须在 unlock() 之后）。
+// 当前调用点：
+//   - 0 µs 路径：worker 交出虚拟核心/内核锁之后（kern_checkpoint、kern_ap_yield、ap_sync、
+//     thread_finish、SleepThread 睡眠/让出、SVC 0x35 SignalToAddress 之后），以及每条
+//     Guest SVC 入口（kern_main_idle_note）——这是 worker 刚写完 slot+0xf8=0 后最早的
+//     宿主观察点，不再依赖任何定时器；
+//   - 兜底路径：boot.c 的 idle_watch 每 2 ms 调一次（宿主看门狗，主线程完全阻塞时仍有效）。
+// 这样“主线程比 worker 早几微秒进入 WaitForAddress”时不再有任何 2 ms 的定时器等待。
 void kern_job_poll(void);
 
 // ---- probe support

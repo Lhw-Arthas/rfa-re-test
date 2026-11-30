@@ -1227,6 +1227,21 @@ void kern_excl_spin_wait(Cpu *c, uint64_t addr, uint64_t val) {
     kern_core_back(&away);
 }
 
+// ---- 《健身环大冒险》适配：0 µs Job 完成信号检查 ----
+// 见 kernel.h 的 kern_job_poll() 说明。上一版只在宿主看门狗的 2 ms 定时器里检查：
+// 主线程比 worker 早几微秒睡下时，worker 随后把 slot+0xf8 写 0（并且它的 signal 恰好
+// 落在“主线程已把事件字设为 1、但还没登记进内核等待队列”的窗口里）时，主线程仍要
+// 等 0~2 ms 的定时器，Windows 唤醒抖动下每帧累计 20~30 ms，帧率被压到 23 FPS。
+//
+// 下面几个函数都是“worker 刚跑完一段 guest 代码、交出虚拟核心/内核锁”的位置。它们
+// 在 unlock() 之后立刻调用 kern_job_poll()：kern_job_poll 的快路径只做几次无锁原子读
+// （g_main 的等待类型/地址、事件字、slot+0xf8/+0x118），只有确认丢失信号时才短暂拿 G
+// 补发，所以这里不会引入可观的 CPU 开销；而 worker 完成收尾的瞬间就能把主线程唤醒，
+// 不再依赖任何定时器。
+// 注意：这些调用点必须严格位于 unlock() 之后 —— kern_job_poll 命中时需要自己拿 G，
+// 若在持锁状态下调用会与全局锁死锁。
+static void job_poll_after_unlock(void) { kern_job_poll(); }
+
 // A pending preempt request, at an SVC or an indirect call. The core goes over only if a better thread still waits
 // for it, so core_put grants it to a waiter better than t; a stale request (that waiter got another core) is dropped.
 void kern_checkpoint(void) {
@@ -1253,6 +1268,8 @@ void kern_checkpoint(void) {
         g_pre_stale++;
     }
     unlock();
+    // 刚让出过核心：worker 可能正好在此时写完 slot+0xf8 = 0，立即检查一次。
+    job_poll_after_unlock();
 }
 
 // kern_ap_stub, on the interrupted owner: where to jump back to, then the core given up as at a checkpoint.
@@ -1272,6 +1289,8 @@ void kern_ap_yield(void) {
         core_take(t);
     }
     unlock();
+    // 异步抢占让出核心后立即补查：这是 worker 收尾后最快的一个宿主侧观察点。
+    job_poll_after_unlock();
 }
 
 // SVC 0x36 SynchronizePreemptionState: a preemption deferred by disable_count happens here.
@@ -1282,6 +1301,7 @@ static void ap_sync(RtThread *t) {
         core_take(t);
     }
     unlock();
+    job_poll_after_unlock();
 }
 
 void kern_core_stats(int *held_now, int *held_max) {
@@ -2006,6 +2026,17 @@ static void job_inflight_note(uint64_t job, uint32_t f8) {
 // 《健身环大冒险》适配：worker slot 完成事件丢失的主动补救（宿主看门狗，每 2 ms 调用）。
 // kernel.h 有对外声明；boot.c 的 idle_watch 以 2 ms 周期调用，命中时才短暂拿 G，
 // 其他情况下只做几次无锁原子读和可读性检查，开销可以忽略。
+// 《健身环大冒险》适配：任务完成事件布局判定（定义在文件后部；kern_job_poll 需要
+// 先用它排除“waddr-0x48 是任务对象”的等待，避免把 waddr-0x168 的无关堆内存当成 slot）。
+static int task_event_layout(uint64_t addr, uint64_t *task_out);
+
+// 《健身环大冒险》适配：丢失信号补发是每帧都可能发生的常态竞态（worker 与主线程的
+// 微秒级调度窗口），补发本身已经被提速到 0 µs；同步写日志（尤其是 Windows 控制台/
+// 文件 I/O）反而成了每帧的主要开销。这里只保留前 5 次完整现场，之后完全静默救援，
+// 需要排查时设置 XC3_JOB_RESCUE=0 关闭补发（本函数直接返回、不改 Guest 内存），改用
+// kern_main_idle_note 的 5 秒停帧现场诊断观察。
+static volatile int32_t g_job_rescue_logs;
+
 void kern_job_poll(void) {
     RtThread *m = __atomic_load_n(&g_main, __ATOMIC_RELAXED);
     if (!m) return;
@@ -2026,14 +2057,15 @@ void kern_job_poll(void) {
         job_inflight_note(waiting_job, f8);
         return;   // 任务仍在 worker 手里，绝不能补发完成事件
     }
+    // 任务完成事件（waddr-0x48 布局）不是 slot 事件：它的 waddr-0x168 指向无关堆内存，
+    // 按 slot 逻辑写 job+0xf8 会破坏游戏数据。任务事件由 WaitForAddress 的“全员入睡”
+    // 快路径和 4 秒死锁看门狗处理。
+    if (task_event_layout(waddr, NULL)) return;
     uint64_t job = 0;
     if (!job_event_ready(waddr, &job) || !job_rescue_enabled()) return;
-    static uint64_t last_log_ms;
-    uint64_t now = plat_now_ms();
-    int logit = !last_log_ms || now - last_log_ms >= 1000;
-    if (logit) last_log_ms = now;
     if (job_signal_event(waddr)) {
-        if (logit) {
+        // 只打印前 5 次完整现场；之后静默补发（见 g_job_rescue_logs 的说明）。
+        if (plat_xadd32(&g_job_rescue_logs, 1) < 5) {
             // 同时打印该 slot 当前 task 的名字和条目队列状态：如果 qcount 很大或是
             // RenderDisplay::draw(Middle)，主线程被唤醒后会亲自进入这个任务的条目循环；
             // 下一次停帧就可以把这个任务和新的主线程卡住位置对应起来。
@@ -2050,7 +2082,8 @@ void kern_job_poll(void) {
                 if (!dbg_string(key, keybuf, (int)sizeof keybuf)) keybuf[0] = 0;
             }
             rt_log("[HLE_WARN] job-watchdog: job %#llx worker is idle (f8=0, q118=0) but completion event %#llx "
-                   "was never signalled; injected LightEvent signal (XC3_JOB_RESCUE=0 disables)",
+                   "was never signalled; injected LightEvent signal (further rescues are silent; "
+                   "XC3_JOB_RESCUE=0 disables)",
                    (unsigned long long)job, (unsigned long long)waddr);
             rt_log("[HLE_INFO] job-watchdog: slot task=%#llx key=\"%s\" qcount=%u qbase=%#llx ring c0=%u c4=%u",
                    (unsigned long long)task, keybuf, qcnt, (unsigned long long)qbase, c0, c4);
@@ -2354,6 +2387,12 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
         __atomic_store_n(&t->last_svc, imm, __ATOMIC_RELAXED);
         __atomic_store_n(&t->last_svc_pc, pc, __ATOMIC_RELAXED);
     }
+    // 《健身环大冒险》适配：每条 SVC 入口都做一次轻量、无锁的“Job 完成信号是否丢失”检查。
+    // 快路径只读 g_main 的等待类型/地址和事件字（两个原子量，主线程不在地址等待时立即
+    // 返回）；命中丢失信号时才短暂拿 G 补发。Job worker 跑完封包/回调后必然要执行下一条
+    // SVC（SignalToAddress、YieldThread、SleepThread、消息队列等待……），因此这是
+    // “worker 刚写完 slot+0xf8 = 0”之后最早的宿主观察点，不需要等 2 ms 定时器。
+    kern_job_poll();
     // 每 32 条 SVC 才读一次时钟和画面计数：音频线程每秒有大量 SVC，不能在这里增加明显开销。
     if (!force && (++g_idle_tick & 31u) != 0) return;
     // 宿主看门狗每秒一次：核对虚拟核心账本。若 Job 工作线程停在 core_take 的 condvar 上，
@@ -2727,6 +2766,8 @@ static void thread_finish(RtThread *t) {
     wake_sync_waiters();
     if (t->closed) thr_free(t);
     unlock();
+    // 线程退出、核心已交还：如果它刚在 guest 里写完 slot+0xf8 = 0，这里立即补查一次。
+    job_poll_after_unlock();
 }
 
 // ExitThread: back to the thread start with a non-unwinding longjmp; no SEH unwinding through lifted frames.
@@ -2978,6 +3019,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
             t->wobj = (uint64_t)ns;
             t->nblk++;
             unlock();
+            // 让出核心、即将睡眠之前补查一次：这是空闲 Job worker 收尾后的必经之路。
+            job_poll_after_unlock();
             uint64_t t0 = kern_now_ns();
             sleep_ns(t, ns);
             uint64_t took = kern_now_ns() - t0;
@@ -3070,6 +3113,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
             core_take(t);
         }
         unlock();
+        // Yield/YieldToAnyThread 交出核心后立即补查：空闲 worker 最常用的收尾路径。
+        job_poll_after_unlock();
         if (!give) plat_yield();
         return 1;
     }
@@ -3314,6 +3359,9 @@ int kern_svc(Cpu *c, uint32_t imm) {
                 wake(w, 0);
             }
         unlock();
+        // 刚完成一次 SignalToAddress（Job 完成事件的 signal 就走这里）：如果这次 signal
+        // 因为等待者尚未登记而丢失，worker 侧此刻 slot+0xf8 已经落 0，立即补查并补发。
+        job_poll_after_unlock();
         x[0] = r;
         return 1;
     }

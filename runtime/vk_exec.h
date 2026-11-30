@@ -172,6 +172,22 @@ void vk_exec_frame_log(const tex_t *presented, uint64_t frame);
 typedef struct {
     uint64_t zero, noslot, ok, fail, noview, memo;
     uint64_t ubo_zero, c1_zero;
+    // 《健身环大冒险》适配：2D/UI 绘制状态计数（vk_exec_draw.c 维护，present 每 300 帧打印增量）。
+    // 背景：玩家选择/标题画面阶段只有 3D 背景，前景 UI（卡片、文字、Logo）完全不可见；账号数据
+    // 本身已经加载成功（ListQualifiedUsers + LoadProfileImage 均返回 0）。这组计数把 UI 的 draw
+    // 从“提交/裁剪/跳过/渲染条件关闭”四类里区分开，避免继续盲猜：
+    //   blend_* 只统计开启颜色混合的 draw（RFA 的 UI/文字几乎全部开混合，3D 背景大多不开）。
+    //   draw_all / draw_quad  —— 真正录制进命令缓冲的全部 draw / QUADS 图元 draw（UI 文字常用）；
+    //   blend_drawn           —— 混合 draw 已录制；
+    //   blend_big             —— 其中 pass 渲染区域 >= 1600x900（即直接画在 1920x1080 最终目标上）；
+    //   blend_clip            —— 混合 draw 被空剪刀矩形裁掉（宽或高为 0，准备阶段就跳过）；
+    //   blend_shader_wait     —— 顶点/片元着色器还在后台翻译，本帧跳过；
+    //   blend_pipe_pending    —— 图形管线还在后台链接，本帧跳过；
+    //   blend_pipe_failed     —— 图形管线创建失败；
+    //   blend_render_off      —— 落在 SetRenderEnable(false)/条件渲染失败的区段，游戏自己关掉的。
+    uint64_t draw_all, draw_quad;
+    uint64_t blend_drawn, blend_big, blend_clip;
+    uint64_t blend_shader_wait, blend_pipe_pending, blend_pipe_failed, blend_render_off;
 } VkExecDbgStats;
 void vk_exec_dbg_stats(VkExecDbgStats *out);   // 原子读取累计值（任意线程可调用）
 // Called at each present before the upload batch is flushed: notes the presented image (w x h in fmt), and the scaled

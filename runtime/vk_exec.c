@@ -221,13 +221,37 @@ static void sample_frame_log(const tex_t *p, uint64_t frame, const VkExecFrame *
                                   fw[i].h, fw[i].fmt, fw[i].n);
     if (nfw > 8) snprintf(list + o, sizeof list - o, " ...");
     rt_log("[HLE_INFO] present: frame=%llu wrote:%s", (unsigned long long)frame, list);
+    // 《健身环大冒险》诊断：2D/UI 绘制的状态增量（自上次采样以来）。判读方法：
+    //   blend drawn 增长、其中 >=1600x900 的 big 也增长 → UI draw 确实画到了最终分辨率目标上，
+    //                                                    问题在绘制状态/合成，而不是“没提交”；
+    //   clipped 增长        → 剪刀矩形把 UI 整块裁掉（看 scissor 与屏幕/视口换算）；
+    //   shader-wait 增长    → UI 的顶点/片元着色器还在后台翻译，每帧被跳过；
+    //   pipe-pending 增长   → UI 图形管线还在后台链接，每帧被跳过；
+    //   render-off 增长     → 游戏自己用 SetRenderEnable(false)/条件渲染关掉了这段绘制。
+    // 前 24 种混合 draw 的完整固定功能状态由 vk_exec_draw.c 的 “ui-draw sample” 行给出。
+    static VkExecDbgStats prev_ui;
+    VkExecDbgStats ui;
+    vk_exec_dbg_stats(&ui);
+#define UI_DELTA(f) (ui.f - (ui.f >= prev_ui.f ? prev_ui.f : 0ull))
+    rt_log("[HLE_INFO] present: frame=%llu UI draw states since last sample: drawn(all)=%llu quad=%llu; "
+           "blend drawn=%llu (>=1600x900: %llu); skipped blend: clipped=%llu shader-wait=%llu pipe-pending=%llu "
+           "pipe-failed=%llu render-off=%llu",
+           (unsigned long long)frame, (unsigned long long)UI_DELTA(draw_all), (unsigned long long)UI_DELTA(draw_quad),
+           (unsigned long long)UI_DELTA(blend_drawn), (unsigned long long)UI_DELTA(blend_big),
+           (unsigned long long)UI_DELTA(blend_clip), (unsigned long long)UI_DELTA(blend_shader_wait),
+           (unsigned long long)UI_DELTA(blend_pipe_pending), (unsigned long long)UI_DELTA(blend_pipe_failed),
+           (unsigned long long)UI_DELTA(blend_render_off));
+#undef UI_DELTA
+    prev_ui = ui;
 }
 
 void vk_exec_frame_log(const tex_t *p, uint64_t frame) {
     pt_log(frame);
     VkExecFrame *f = &vk_exec_frame;
     int trace = (rt_trace & RT_TRACE_GFX) != 0;
-    int sample = frame == 300 || frame == 600 || frame == 900;   // 《健身环大冒险》诊断采样帧
+    // 《健身环大冒险》诊断采样帧：每 300 帧一次（300/600/900/1200/...）。此前只采到 900 帧，
+    // 而账号选择/标题 UI 在 600 帧之后才出现，900 帧以后是否还在提交 UI draw 完全看不到。
+    int sample = frame > 0 && frame % 300 == 0;
     int hit = 0;
     char list[512] = "";
     size_t o = 0;
