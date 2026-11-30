@@ -30,10 +30,15 @@ _Static_assert(sizeof(ControllerSupportResult) == 8, "controller support result 
 //   JoyLeft=1<<3=0x08, JoyRight=1<<4=0x10。
 // 《健身环大冒险》在硬件上强制双 Joy-Con（右手 Ring-Con + 左手腿部固定带），因此默认是 JoyDual；
 // 之前默认 FullKey 会让 SDK 查询 JoyDual 状态时返回 ResultNpadNotConnected(0x58cca)。
+// 游戏随后会调用 SetNpadJoyAssignmentModeSingle：本文件按 ipc_hid.c 的 Split 状态
+// 把 Player1/JoyLeft(0x8) 与 Player2/JoyRight(0x10) 都视为已连接，GetNpadStates
+// 的 JoyLeft/JoyRight 两条状态填充同一份宿主输入（保证左右按键都能响应）。
 enum {
     STYLE_FULL_KEY = 1,
     STYLE_HANDHELD = 2,
     STYLE_JOY_DUAL = 4,
+    STYLE_JOY_LEFT = 8,
+    STYLE_JOY_RIGHT = 0x10,
     ATTR_CONNECTED = 1,
     ATTR_LEFT_CONNECTED = 4,
     ATTR_RIGHT_CONNECTED = 0x10,
@@ -47,6 +52,17 @@ static int64_t sample;
 static uint32_t pad_id(void) { return ov_handheld() ? 0x20u : 0u; }
 static uint32_t pad_style(void) { return ov_handheld() ? STYLE_HANDHELD : STYLE_JOY_DUAL; }
 
+// 《健身环大冒险》适配：当前模式下某个 NpadId 是否算“已连接”。
+// Single 模式（SetNpadJoyAssignmentModeSingle）下 Player1(0)=JoyLeft、
+// Player2(1)=JoyRight，两者都属于当前虚拟手柄；即使游戏的 SetSupportedNpadIdType
+// 只列了 Player1，也必须让 id=1 可用，否则 GetNpadStyleSet(id=1)/GetNpadStates(id=1)
+// 会返回未连接，连接向导仍会认为右手柄缺失。
+static int id_supported(uint32_t id) {
+    if (ov_handheld()) return allowed && id == 0x20u;
+    if (hid_npad_split_active()) return id == 0 || id == 1;
+    return allowed && id == pad_id();
+}
+
 static const uint32_t *need_id(Cpu *c, int i, const char *fn) {
     const uint32_t *id = arg_p(c, i);
     if (!id) rt_fatal("nn::hid::%s: null controller id", fn);
@@ -59,7 +75,8 @@ static void ov_initialize_npad(Cpu *c) {
     plat_mutex_lock(&lock);
     enabled = 1;
     plat_mutex_unlock(&lock);
-    rt_log("hid: controllers initialized (one connected %s controller)",
+    rt_log("hid: controllers initialized (base %s controller; assignment mode follows "
+           "SetNpadJoyAssignmentMode*, Single will split into Player1 JoyLeft + Player2 JoyRight)",
            ov_handheld() ? "handheld" : "dual Joy-Con (JoyDual)");
 }
 
@@ -83,11 +100,35 @@ static void ov_supported_styles(Cpu *c) {
 }
 
 // NpadStyleSet GetNpadStyleSet(const NpadIdType &id)
+//
+// 《健身环大冒险》适配：Single 模式下不能再返回 JoyDual(0x4)：
+//   id 0 -> JoyLeft(0x8)，id 1 -> JoyRight(0x10)。
+// 游戏用这个接口确认“左右独立 Joy-Con 都已连接”；返回 0x4 会让连接向导
+// 认为没有可用的拆分 Joy-Con。Split 模式不要求 SetSupportedNpadStyleSet 的
+// 掩码包含 0x8/0x10（游戏通常只声明 JoyDual），否则会在自己的掩码上再次卡住。
 static void ov_style_set(Cpu *c) {
     uint32_t id = *need_id(c, 0, "GetNpadStyleSet");
+    int split = hid_npad_split_active();
     plat_mutex_lock_shared(&lock);
-    uint32_t v = enabled && allowed && id == pad_id() ? styles & pad_style() : 0;
+    uint32_t v = 0;
+    if (enabled) {
+        if (split) {
+            v = hid_npad_style_for_id(id);
+        } else if (allowed && id == pad_id()) {
+            v = styles & pad_style();
+        }
+    }
     plat_mutex_unlock_shared(&lock);
+    static volatile int32_t logs;
+    if (plat_xadd32(&logs, 1) < 16) {
+        const char *name = v == STYLE_JOY_LEFT ? "JoyLeft"
+                         : v == STYLE_JOY_RIGHT ? "JoyRight"
+                         : v == STYLE_JOY_DUAL ? "JoyDual"
+                         : v == STYLE_HANDHELD ? "Handheld"
+                         : v == STYLE_FULL_KEY ? "FullKey" : "none";
+        rt_log("[HLE_INFO] hid: GetNpadStyleSet(id=%#x) -> %#x (%s, %s)", id, v, name,
+               split ? "Split P1/P2" : "single controller");
+    }
     ret_x(c, v);
 }
 
@@ -100,9 +141,10 @@ static void ov_style_set(Cpu *c) {
 //   x0 = NpadControllerColor* 输出：NpadColor body{r,g,b,a} + NpadColor button{r,g,b,a}
 //   x1 = const NpadIdType*（u32*）
 //   返回 w0 = Result（0 = ResultSuccess）
-// 颜色与 ipc_hid.c 写进共享内存的完全一致：左手 Joy-Con 蓝色机身 + 黑色按键。
+// 颜色与 ipc_hid.c 写进共享内存的完全一致：Single 模式下 id=0 左手电光蓝、
+// id=1 右手电光红；Dual/Handheld 仍返回左手蓝。
 // 注意 NpadColor 在内存里是 4 个独立字节（不是小端 u32），颜色编码是 0xAARRGGBB，
-// 因此这里按字节写 1E 90 FF FF（蓝）与 00 00 00 FF（黑）。
+// 因此这里按字节写 1E 90 FF FF（蓝）、FF 3C 28 FF（红）与 00 00 00 FF（黑）。
 static void ov_controller_color(Cpu *c) {
     uint8_t *out = arg_p(c, 0);
     const uint32_t *idp = arg_p(c, 1);
@@ -113,43 +155,71 @@ static void ov_controller_color(Cpu *c) {
     // 在这里调用同一组探针：打印 Guest 帧链 + 首次调用时扫描 main 里的 hidbus 虚表槽。
     // 只读诊断，内部有次数/一次性保护，不改变颜色返回值。
     hid_probe_controller_query(c);
-    if (out) {
-        static const uint8_t pair[8] = {0x1E, 0x90, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0xFF};
-        memcpy(out, pair, sizeof pair);
-    }
+    int right = hid_npad_split_active() && id == 1;
+    static const uint8_t left_pair[8] = {0x1E, 0x90, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0xFF};
+    static const uint8_t right_pair[8] = {0xFF, 0x3C, 0x28, 0xFF, 0x00, 0x00, 0x00, 0xFF};
+    if (out) memcpy(out, right ? right_pair : left_pair, sizeof left_pair);
     // 该调用只出现在手柄确认/系统界面切换时，打印前 8 次即可。
     static volatile int32_t logs;
     if (plat_xadd32(&logs, 1) < 8)
-        rt_log("[HLE_INFO] hid: GetNpadControllerColor(id=%#x) -> left Joy-Con blue body, black buttons "
-               "(ResultSuccess)", id);
+        rt_log("[HLE_INFO] hid: GetNpadControllerColor(id=%#x) -> %s Joy-Con body, black buttons (ResultSuccess)",
+               id, right ? "right red" : "left blue");
     ret_x(c, 0);
 }
 
-// int GetNpadStates(<State> *out, int count, const NpadIdType &id): the newest state only. want: the style of the
-// overload, 0 for the Joy-Con overloads (never connected).
+// int GetNpadStates(<State> *out, int count, const NpadIdType &id): the newest state only.
+// want: the style of the overload。
+//
+// 《健身环大冒险》适配：Single 模式下游戏会分别请求
+//   GetNpadStates<NpadJoyLeftState>(id=0)  -> JoyLeft(0x8)
+//   GetNpadStates<NpadJoyRightState>(id=1) -> JoyRight(0x10)
+// 两者都返回同一个宿主“虚拟手柄”的合并按键/摇杆（方向键在左手、A/B/R/ZR 在右手，
+// 但复制到两条状态里，保证游戏轮询哪一边都能立即响应）。属性按侧设置连接位。
 static void npad_states(Cpu *c, uint32_t want) {
     NpadState *out = arg_p(c, 0);
     int max = (int)arg_x(c, 1);
     uint32_t id = *need_id(c, 2, "GetNpadStates");
     if (max <= 0) { ret_x(c, 0); return; }
     if (!out) rt_fatal("nn::hid::GetNpadStates: null output");
+    int split = hid_npad_split_active();
     plat_mutex_lock(&lock);
     NpadState s = {.sampling = ++sample};
-    int live = want && enabled && allowed && id == pad_id() && want == pad_style() && (styles & want);
+    uint32_t connected_style = hid_npad_style_for_id(id);
+    int supported = id_supported(id);
+    // Split 模式下不要求 styles 掩码包含 0x8/0x10：游戏通常只声明 JoyDual，
+    // 但在 SetNpadJoyAssignmentModeSingle 之后按 JoyLeft/JoyRight 轮询状态。
+    // 兼容：若游戏仍用旧的 GetNpadStates<NpadJoyDualState>(id=0)（切换前缓存的
+    // 重载），也返回 live 合并状态，避免菜单输入突然失效；样式/分配模式门控
+    // 仍由 GetNpadStyleSet/GetNpadJoyAssignment 决定。
+    int want_live = connected_style == want ||
+                    (split && want == STYLE_JOY_DUAL && id == 0);
+    int live = want && enabled && supported && want_live && (split || (styles & want));
     plat_mutex_unlock(&lock);
     if (live) {
         s.attributes = ATTR_CONNECTED;
         if (want == STYLE_JOY_DUAL)
-            s.attributes |= ATTR_LEFT_CONNECTED | ATTR_RIGHT_CONNECTED;   // NpadAttribute 0x15
+            s.attributes |= ATTR_LEFT_CONNECTED | ATTR_RIGHT_CONNECTED;   // 0x15
+        else if (want == STYLE_JOY_LEFT)
+            s.attributes |= ATTR_LEFT_CONNECTED;                          // 0x05
+        else if (want == STYLE_JOY_RIGHT)
+            s.attributes |= ATTR_RIGHT_CONNECTED;                         // 0x11
         input_poll(&s.buttons, &s.lx, &s.ly, &s.rx, &s.ry);
     }
+    static volatile int32_t split_logs;
+    if (live && split && (want == STYLE_JOY_LEFT || want == STYLE_JOY_RIGHT) &&
+        plat_xadd32(&split_logs, 1) < 8)
+        rt_log("[HLE_INFO] hid: GetNpadStates(id=%#x, style=%s) -> live %s (buttons=%#llx stick L=(%d,%d) "
+               "R=(%d,%d))", id, want == STYLE_JOY_LEFT ? "JoyLeft" : "JoyRight",
+               want == STYLE_JOY_LEFT ? "P1 JoyLeft" : "P2 JoyRight",
+               (unsigned long long)s.buttons, s.lx, s.ly, s.rx, s.ry);
     *out = s;
     ret_x(c, 1);
 }
 static void ov_states_full_key(Cpu *c) { npad_states(c, STYLE_FULL_KEY); }
 static void ov_states_handheld(Cpu *c) { npad_states(c, STYLE_HANDHELD); }
 static void ov_states_joy_dual(Cpu *c) { npad_states(c, STYLE_JOY_DUAL); }
-static void ov_states_joycon(Cpu *c) { npad_states(c, 0); }
+static void ov_states_joy_left(Cpu *c) { npad_states(c, STYLE_JOY_LEFT); }
+static void ov_states_joy_right(Cpu *c) { npad_states(c, STYLE_JOY_RIGHT); }
 
 // XC3. void GetNpadState(<State> *out, const NpadIdType &id): GetNpadStates with a count of one.
 static void npad_state(Cpu *c, uint32_t want) {
@@ -161,6 +231,8 @@ static void npad_state(Cpu *c, uint32_t want) {
 static void ov_state_full_key(Cpu *c) { npad_state(c, STYLE_FULL_KEY); }
 static void ov_state_handheld(Cpu *c) { npad_state(c, STYLE_HANDHELD); }
 static void ov_state_joy_dual(Cpu *c) { npad_state(c, STYLE_JOY_DUAL); }
+static void ov_state_joy_left(Cpu *c) { npad_state(c, STYLE_JOY_LEFT); }
+static void ov_state_joy_right(Cpu *c) { npad_state(c, STYLE_JOY_RIGHT); }
 
 // XC3: the touch screen. The host has none, so every sample holds no touches.
 // void InitializeTouchScreen()
@@ -256,7 +328,18 @@ typedef struct { float amp_low, freq_low, amp_high, freq_high; } VibrationValue;
 typedef struct { uint32_t type, position; } VibrationDeviceInfo;   // type 1 linear resonant actuator; position 1 left, 2 right
 _Static_assert(sizeof(VibrationValue) == 16 && sizeof(VibrationDeviceInfo) == 8, "vibration ABI");
 
-enum { STYLE_INDEX_FULL_KEY = 3, STYLE_INDEX_HANDHELD = 4, SIX_AXIS_DEVICE = 2, RUMBLE_MS = 250 };
+// Handle 的 byte0 是 SDK 的 style index：
+//   3 FullKey、4 Handheld、5 JoyDual、6 JoyLeft、7 JoyRight；
+// byte1 是 NpadId，byte2 是设备号（振动 0 左 / 1 右，六轴某些版本写 2，
+// 但本作实测 JoyDual 六轴 handle 就是 0x5/0x10005，因此六轴解析不能强制检查 byte2）。
+enum {
+    STYLE_INDEX_FULL_KEY = 3,
+    STYLE_INDEX_HANDHELD = 4,
+    STYLE_INDEX_JOY_DUAL = 5,
+    STYLE_INDEX_JOY_LEFT = 6,
+    STYLE_INDEX_JOY_RIGHT = 7,
+    RUMBLE_MS = 250
+};
 #define RUMBLE_STALE_NS 250000000ull     // a side the game has not updated for 250 ms is silent
 #define RUMBLE_REFRESH_NS 50000000ull    // an unchanged value is sent again every 50 ms (its 250 ms start over)
 #define RUMBLE_MIN_GAP_NS 10000000ull    // a changed value at most every 10 ms (the game streams every few ms)
@@ -294,7 +377,34 @@ static void rumble_cfg(void) {
 }
 static uint16_t motor(float a) { return rumble_motor(a, rumble_curve, rumble_strength); }
 
-static uint32_t pad_style_index(void) { return ov_handheld() ? STYLE_INDEX_HANDHELD : STYLE_INDEX_FULL_KEY; }
+// 《健身环大冒险》适配：解析游戏传回来的振动/六轴 handle。
+// 返回值：-1 = 不属于当前连接的手柄；0 = 左；1 = 右；2 = FullKey/Handheld（无方向）。
+//   Dual      ：style index 5 (JoyDual)，id 0，byte2 区分左右振动设备；
+//   Single    ：style index 6 (JoyLeft, id 0) / 7 (JoyRight, id 1)，左右由样式决定；
+//   Handheld  ：style index 4，id 0x20；
+//   FullKey   ：style index 3，id 0。
+// 旧代码只接受 style index 3/4，导致实测 handle 0x5（JoyDual）的六轴/振动全部被
+// 拒绝（日志 "six-axis call for handle 0x5 ... reads at rest"），振动也没到 Ring-Con。
+static int handle_side(uint32_t v) {
+    uint32_t style = v & 0xffu, id = (v >> 8) & 0xffu, dev = (v >> 16) & 0xffu;
+    if (ov_handheld()) {
+        if (style == STYLE_INDEX_HANDHELD && id == 0x20u) return dev < 2 ? (int)dev : 2;
+        return -1;
+    }
+    if (hid_npad_split_active()) {
+        if (style == STYLE_INDEX_JOY_LEFT && id == 0) return 0;
+        if (style == STYLE_INDEX_JOY_RIGHT && id == 1) return 1;
+        // 游戏可能在 SetNpadJoyAssignmentModeSingle 之前就拿到了 JoyDual/FullKey 的
+        // 六轴或振动 handle，之后继续使用旧 handle。为不让体感/振动因此失效，
+        // 拆分模式下仍接受 style 5/3、id 0 的旧 handle，按 byte2 区分左右。
+        if ((style == STYLE_INDEX_JOY_DUAL || style == STYLE_INDEX_FULL_KEY) && id == 0)
+            return dev < 2 ? (int)dev : 2;
+        return -1;
+    }
+    if ((style == STYLE_INDEX_JOY_DUAL || style == STYLE_INDEX_FULL_KEY) && id == 0)
+        return dev < 2 ? (int)dev : 2;
+    return -1;
+}
 
 // The SDK's id check (utility functions): players 1-8, other (0x10) and handheld (0x20); the public functions abort
 // on another id.
@@ -310,7 +420,10 @@ static void ov_vibration_handles(Cpu *c) {
     uint32_t *out = arg_p(c, 0), style = (uint32_t)arg_x(c, 3);
     int max = (int)arg_x(c, 1);
     uint32_t id = handle_id(c, "GetVibrationDeviceHandles");
-    if (!out || max <= 0 || __builtin_popcount(style) != 1)
+    // 《健身环大冒险》适配：Split 模式下 style 可能是 0x18（JoyLeft|JoyRight）或
+    // 单个 0x8/0x10；旧检查要求 popcount==1，会在多样式集合上直接 rt_fatal。
+    // 这里只拒绝空集合，仍按表格顺序取第一个匹配的样式（与 SDK utility 的行为一致）。
+    if (!out || max <= 0 || style == 0)
         rt_fatal("nn::hid::GetVibrationDeviceHandles: invalid arguments (count %d, styles %#x)", max, style);
     static volatile int32_t asked;
     rumble_cfg();
@@ -361,9 +474,12 @@ static const uint32_t *need_handle(const void *p, const char *fn) {
 }
 
 // The vibration device (0 left, 1 right) a handle names on the connected controller, or -1 (logged once).
+// 《健身环大冒险》适配：用 handle_side 解析 JoyDual(0x5)/JoyLeft(0x6)/JoyRight(0x10007)；
+// Single 模式下右手 Ring-Con 的振动会正确走 side=1（宿主右手柄/右电机）。
 static int vibration_side(const uint32_t *h, const char *fn) {
-    uint32_t v = *need_handle(h, fn), dev = v >> 16 & 0xff;
-    if ((v & 0xff) == pad_style_index() && (v >> 8 & 0xff) == pad_id() && dev < 2) return (int)dev;
+    uint32_t v = *need_handle(h, fn);
+    int side = handle_side(v);
+    if (side == 0 || side == 1) return side;
     static volatile int32_t warned;
     once(&warned, "hid: vibration call for handle %#x, not a device of the connected controller: ignored", v);
     return -1;
@@ -498,32 +614,55 @@ static void ov_vib_permit(Cpu *c) {
     ret_x(c, 0);
 }
 
-static volatile int32_t six_running;   // StartSixAxisSensor .. StopSixAxisSensor
+// 《健身环大冒险》适配：六个轴按“侧”记录运行状态。
+//   [0] = 左 / FullKey / Handheld，[1] = 右。
+// 旧代码只有一个全局 six_running，且要求 handle 的 byte2 == 2；本作实测 JoyDual
+// 六轴 handle 是 0x5/0x10005（byte2=0/1），旧检查永远失败，所以体感一直返回“静止”。
+// 现在用 handle_side 只按 style/id 匹配（六轴 API 不区分振动设备号），
+// Single 模式下 Player1/JoyLeft 与 Player2/JoyRight 都返回同一份宿主陀螺仪数据。
+static volatile int32_t six_running[2];
 
-static int six_axis_ours(const uint32_t *h, const char *fn) {
+static int six_axis_side(const uint32_t *h, const char *fn) {
     uint32_t v = *need_handle(h, fn);
-    if ((v & 0xff) == pad_style_index() && (v >> 8 & 0xff) == pad_id() && (v >> 16 & 0xff) == SIX_AXIS_DEVICE) return 1;
-    static volatile int32_t warned;
-    once(&warned, "hid: six-axis call for handle %#x, not the connected controller's sensor: reads at rest", v);
-    return 0;
+    int side = handle_side(v);
+    if (side < 0) {
+        static volatile int32_t warned;
+        once(&warned, "hid: six-axis call for handle %#x, not a connected controller's sensor: reads at rest", v);
+    }
+    return side;
 }
+static int six_side_index(int side) { return side == 1 ? 1 : 0; }
 
 // Result detail::StartSixAxisSensor(const SixAxisSensorHandle &): angle and direction start over
 static void ov_six_start(Cpu *c) {
     const uint32_t *h = arg_p(c, 0);
-    if (six_axis_ours(h, "StartSixAxisSensor")) {
+    int side = six_axis_side(h, "StartSixAxisSensor");
+    if (side >= 0) {
         static volatile int32_t logged;
-        once(&logged, "hid: the game started the six-axis sensor (handle %#x)", *h);
+        if (!plat_xchg32(&logged, 1))
+            rt_log("[HLE_INFO] hid: the game started the six-axis sensor (handle %#x, %s)", *h,
+                   side == 0 ? "left/JoyLeft" : side == 1 ? "right/JoyRight" : "FullKey/Handheld");
+        if (side == 2) {
+            plat_xchg32(&six_running[0], 1);
+            plat_xchg32(&six_running[1], 1);
+        } else {
+            plat_xchg32(&six_running[side], 1);
+        }
         motion_restart(motion_global());
         input_motion_start();
-        plat_xchg32(&six_running, 1);
     }
     ret_x(c, 0);
 }
 
 // Result detail::StopSixAxisSensor(const SixAxisSensorHandle &)
 static void ov_six_stop(Cpu *c) {
-    if (six_axis_ours(arg_p(c, 0), "StopSixAxisSensor")) plat_xchg32(&six_running, 0);
+    int side = six_axis_side(arg_p(c, 0), "StopSixAxisSensor");
+    if (side == 2) {
+        plat_xchg32(&six_running[0], 0);
+        plat_xchg32(&six_running[1], 0);
+    } else if (side >= 0) {
+        plat_xchg32(&six_running[side], 0);
+    }
     ret_x(c, 0);
 }
 
@@ -533,7 +672,9 @@ static void ov_six_stop(Cpu *c) {
 static int six_fill(MotionState *s, int max, const uint32_t *h, const char *fn) {
     if (max <= 0) return 0;
     if (!s) rt_fatal("nn::hid::detail::%s: null output", fn);
-    int live = six_axis_ours(h, fn) && six_running && input_motion_enabled();
+    int side = six_axis_side(h, fn);
+    int running = side >= 0 && __atomic_load_n(&six_running[six_side_index(side)], __ATOMIC_RELAXED);
+    int live = running && input_motion_enabled();
     int n = live ? motion_read(motion_global(), s, max, kern_now_ns()) : 0;
     if (!n) {
         static const MotionState rest = {.acc = {0, 0, -1}, .dir = {1, 0, 0, 0, 1, 0, 0, 0, 1}};
@@ -541,7 +682,7 @@ static int six_fill(MotionState *s, int max, const uint32_t *h, const char *fn) 
     } else
         for (int i = n; i < max; i++) s[i] = s[n - 1];
     static volatile int32_t first_rest, first_live;
-    if (!n && six_running) once(&first_rest, "hid: six-axis read with no motion samples: at rest (%u states)", (uint32_t)max);
+    if (!n && running) once(&first_rest, "hid: six-axis read with no motion samples: at rest (%u states)", (uint32_t)max);
     if (n) once(&first_live, "hid: first six-axis read with live motion (%u samples)", (uint32_t)n);
     return max;
 }
@@ -573,12 +714,14 @@ HOST_OVERRIDE("_ZN2nn3hid22GetNpadControllerColorEPNS0_19NpadControllerColorERKj
 HOST_OVERRIDE("_ZN2nn3hid18GetNpadJoyConColorEPNS0_19NpadControllerColorERKj", ov_controller_color);
 HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj", ov_states_full_key);
 HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj", ov_states_joy_dual);
-HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj", ov_states_joycon);
-HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", ov_states_joycon);
+HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj", ov_states_joy_left);
+HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", ov_states_joy_right);
 HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj", ov_states_handheld);
 HOST_OVERRIDE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", ov_state_full_key);
 HOST_OVERRIDE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", ov_state_handheld);
 HOST_OVERRIDE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj", ov_state_joy_dual);
+HOST_OVERRIDE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj", ov_state_joy_left);
+HOST_OVERRIDE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj", ov_state_joy_right);
 HOST_OVERRIDE("_ZN2nn3hid21InitializeTouchScreenEv", ov_initialize_touch);
 HOST_OVERRIDE("_ZN2nn3hid20GetTouchScreenStatesILm16EEEiPNS0_16TouchScreenStateIXT_EEEi", ov_touch_states);
 HOST_OVERRIDE("_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE", ov_hold_type);

@@ -39,11 +39,17 @@
 //   nn::hid::detail::GetNpadJoyAssignment(NpadJoyAssignmentMode*, const u32&)，
 // 不是 GetNpadStyleSet。它的合法返回只有 0(Dual)/1(Single)；旧 host 实现把 JoyDual
 // 样式位 0x4 写进 out，游戏轮询到非法值后停在“连接健身环”之前，hidbus 状态机
-// （main f_700010d1c0 的 state 1/8）永远不启动。现在由 g_hid.joy_assignment_mode
-// 提供真正的模式，并处理 SetNpadJoyAssignmentModeSingle/Dual。
+// （main f_700010d1c0 的 state 1/8）永远不启动。
 //
-// 另外 hid_repair_npad_state() 会在发现 SDK 把 style_tag 清零后恢复 Player1/Handheld 状态，
-// 并补齐颜色字段与分配模式；NN_ABORT 诊断时打印当前共享内存视图（含颜色属性），便于排查。
+// 最新日志进一步证明游戏会调用 SetNpadJoyAssignmentModeSingle，要求：
+//   Player1 (id=0) = JoyLeft(0x8)  + joy_left  Lifo（左手/腿部固定带）；
+//   Player2 (id=1) = JoyRight(0x10) + joy_right Lifo（右手/Ring-Con）。
+// 现在 g_hid.joy_assignment_mode[0/1] 分别记录两边的模式（Single=1/1，Dual=0/0），
+// SetNpadJoyAssignmentModeSingle/Dual 会真正重建共享内存条目、样式、颜色和 LIFO。
+//
+// 另外 hid_repair_npad_state() 会在发现 SDK 把 style_tag 清零后按当前模式恢复
+// Player1+Player2（或 Handheld）状态，并补齐颜色字段、DeviceType、电量与分配模式；
+// NN_ABORT 诊断时打印当前共享内存视图（含颜色属性），便于排查。
 //
 // ==== 颜色接口（安装指南结束后的手柄确认界面） ====
 // nn::hid::GetNpadControllerColor 的包装层在 sdk+0x355e60，低层 getter 经 sdk GOT 0x348
@@ -68,7 +74,10 @@
 #define HID_SHARED_SIZE 0x40000u   // nn::hid::detail::SharedMemoryFormat（yuzu 静态断言 0x40000）
 #define HID_PERM_RW 3u
 #define HID_STYLE_FULL_KEY 1u      // NpadStyleSet::Fullkey = 1<<0
+#define HID_STYLE_HANDHELD 2u      // NpadStyleSet::Handheld = 1<<1
 #define HID_STYLE_JOY_DUAL 4u      // NpadStyleSet::JoyDual = 1<<2（不是 0x10；0x10 是 JoyRight）
+#define HID_STYLE_JOY_LEFT 8u      // NpadStyleSet::JoyLeft = 1<<3
+#define HID_STYLE_JOY_RIGHT 0x10u  // NpadStyleSet::JoyRight = 1<<4
 
 // nn::hid::detail::SharedMemoryFormat 中 NPad 段的偏移/尺寸（yuzu shared_memory_format.h）：
 //   npad            0x9A00，每个 NpadSharedMemoryEntry 0x5000，共 10 个
@@ -78,6 +87,8 @@
 #define HID_NPAD_BASE 0x9A00u
 #define HID_NPAD_ENTRY 0x5000u
 // 10 个 NpadSharedMemoryEntry 的下标：0..7 = Player1..8，8 = Other，9 = Handheld（NpadIdType 0x20）。
+#define HID_NPAD_ID_PLAYER1 0u
+#define HID_NPAD_ID_PLAYER2 1u
 #define HID_NPAD_ID_HANDHELD 9u
 #define HID_NPAD_FULLKEY_LIFO 0x28u
 #define HID_NPAD_HANDHELD_LIFO 0x378u
@@ -86,6 +97,19 @@
 #define HID_NPAD_JOY_RIGHT_LIFO 0xD68u
 #define HID_NPAD_DEVICE_TYPE 0x4188u
 #define HID_NPAD_SYSTEM_PROPERTIES 0x4190u
+// 《健身环大冒险》适配：Single 模式（左右 Joy-Con 拆分）时两个条目的 DeviceType。
+// 按本轮日志/游戏期望写 JoyLeft=0x4、JoyRight=0x8；该字段只是“设备形态”描述，
+// 真正决定手柄是否连接/用哪条 Lifo 的是 +0x00 的 style_tag。
+#define HID_NPAD_DEVICE_JOY_LEFT 0x4u
+#define HID_NPAD_DEVICE_JOY_RIGHT 0x8u
+// NpadAttribute 的连接位：bit0 is_connected、bit2 is_left_connected、
+// bit4 is_right_connected。单手柄条目带上对应的一侧，JoyDual 用 0x15。
+#define HID_ATTR_CONNECTED 0x01u
+#define HID_ATTR_LEFT_CONNECTED 0x04u
+#define HID_ATTR_RIGHT_CONNECTED 0x10u
+#define HID_ATTR_JOY_LEFT (HID_ATTR_CONNECTED | HID_ATTR_LEFT_CONNECTED)     // 0x05
+#define HID_ATTR_JOY_RIGHT (HID_ATTR_CONNECTED | HID_ATTR_RIGHT_CONNECTED)   // 0x11
+#define HID_ATTR_JOY_DUAL (HID_ATTR_CONNECTED | HID_ATTR_LEFT_CONNECTED | HID_ATTR_RIGHT_CONNECTED)  // 0x15
 // NPadSystemProperties（s64）的位定义（pineapple types/npad_types.h）：
 //   bit0..2  is_charging_joy_dual/left/right，bit3..5 is_powered_joy_dual/left/right，
 //   bit11    is_vertical，bit12 is_horizontal，bit13 use_plus，bit14 use_minus，
@@ -168,17 +192,51 @@
 typedef struct {
     uint8_t *shared;               // guest 可见的 0x40000 字节 HID 共享内存（映射后切到客户端地址）
     uint32_t style_set;            // 游戏最近一次 SetSupportedNpadStyleSet 的值
-    // 《健身环大冒险》适配：当前活动手柄的 NpadJoyAssignmentMode。
-    //   0 = Dual  ：左右 Joy-Con 作为两个可独立使用的设备（健身环/腿部固定带需要）；
-    //   1 = Single：左右 Joy-Con 合并成一个手柄（握把/掌机）。
+    // 《健身环大冒险》适配：Player1/Player2 的 NpadJoyAssignmentMode。
+    //   0 = Dual  ：左右 Joy-Con 合并/未拆分（默认，Player1 = JoyDual 0x4）；
+    //   1 = Single：左右 Joy-Con 拆成两个独立单手柄：
+    //               Player1 (id 0) = JoyLeft(0x8)，Player2 (id 1) = JoyRight(0x10)。
     // 游戏通过 SetNpadJoyAssignmentModeSingle/Dual 改变它，再调用
-    // nn::hid::GetNpadJoyAssignment 轮询直到读回期望值；这个字段就是轮询的答案。
-    uint32_t joy_assignment_mode;
+    // nn::hid::GetNpadJoyAssignment(id=0/1) 轮询直到两边都读回期望值。
+    // 只能对 0/1 两个条目分别返回，所以这里用数组而不是单值。
+    uint32_t joy_assignment_mode[2];
     int shared_mapped;             // 1 = shared 指向 guest 通过 svcMapSharedMemory 映射出的副本
 } HidState;
 
-static HidState g_hid = {.style_set = HID_STYLE_JOY_DUAL, .joy_assignment_mode = 0u};
+static HidState g_hid = {.style_set = HID_STYLE_JOY_DUAL, .joy_assignment_mode = {0u, 0u}};
 static PlatMutex g_lock = PLAT_MUTEX_INIT;
+
+// 《健身环大冒险》适配：Single 模式判定。必须在 g_lock 下读时才用这个版本。
+static int hid_split_active_locked(void) {
+    return g_hid.joy_assignment_mode[HID_NPAD_ID_PLAYER1] == 1 &&
+           g_hid.joy_assignment_mode[HID_NPAD_ID_PLAYER2] == 1;
+}
+
+// 供 ov_input.c 的 GetNpadStyleSet / GetNpadStates / 手柄 handle 解析使用。
+// 这些函数会被高频调用，只做两次原子读，不拿 HID 全局锁。
+//   Single 模式：id 0 = JoyLeft(0x8)，id 1 = JoyRight(0x10)；
+//   Dual   模式：id 0 = JoyDual(0x4)，id 1 = 未连接(0)。
+int hid_npad_split_active(void) {
+    return __atomic_load_n(&g_hid.joy_assignment_mode[HID_NPAD_ID_PLAYER1], __ATOMIC_RELAXED) == 1 &&
+           __atomic_load_n(&g_hid.joy_assignment_mode[HID_NPAD_ID_PLAYER2], __ATOMIC_RELAXED) == 1;
+}
+
+uint32_t hid_npad_assignment_mode_for_id(uint32_t npad_id) {
+    // 掌机模式活动 id 是 0x20；它和 Player1 共用 mode[0]。
+    if (npad_id == 0x20u) npad_id = ov_handheld() ? HID_NPAD_ID_PLAYER1 : 0xffffffffu;
+    if (npad_id != HID_NPAD_ID_PLAYER1 && npad_id != HID_NPAD_ID_PLAYER2) return 0u;
+    return (uint32_t)__atomic_load_n(&g_hid.joy_assignment_mode[npad_id], __ATOMIC_RELAXED);
+}
+
+uint32_t hid_npad_style_for_id(uint32_t npad_id) {
+    if (ov_handheld()) return npad_id == 0x20u ? HID_STYLE_HANDHELD : 0u;
+    if (hid_npad_split_active()) {
+        if (npad_id == HID_NPAD_ID_PLAYER1) return HID_STYLE_JOY_LEFT;
+        if (npad_id == HID_NPAD_ID_PLAYER2) return HID_STYLE_JOY_RIGHT;
+        return 0u;
+    }
+    return npad_id == HID_NPAD_ID_PLAYER1 ? HID_STYLE_JOY_DUAL : 0u;
+}
 
 static void hid_applet_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
 static void hid_dummy_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
@@ -223,9 +281,12 @@ static uint32_t hid_peek_color(const uint8_t *p, uint32_t off) {
 //     GetNpadControllerColor 就会返回这一组。
 //   - joycon.left/right 分别给左右颜色，双色接口（GetNpadJoyConColor 一类的变体）
 //     可以从这里读到两边。
-static void hid_fill_pad_colors(uint8_t *e) {
+// fullkey_body 是该条目“单色接口”返回的机身颜色：
+//   Player1 / Handheld 用左手的电光蓝；Player2（Single 模式下的右手）用右手的电光红。
+// joycon.left/right 始终分别写蓝/红，双色接口（GetNpadJoyConColor）两边都能读到。
+static void hid_fill_pad_colors_body(uint8_t *e, uint32_t fullkey_body) {
     hid_poke32(e, HID_NPAD_COLOR_FULLKEY_ATTR, HID_COLOR_ATTR_OK);
-    hid_poke_color(e, HID_NPAD_COLOR_FULLKEY_BODY, HID_JOYCON_LEFT_BODY);
+    hid_poke_color(e, HID_NPAD_COLOR_FULLKEY_BODY, fullkey_body);
     hid_poke_color(e, HID_NPAD_COLOR_FULLKEY_BUTTON, HID_JOYCON_BUTTON);
     hid_poke32(e, HID_NPAD_COLOR_JOYCON_ATTR, HID_COLOR_ATTR_OK);
     hid_poke_color(e, HID_NPAD_COLOR_JOYCON_LEFT_BODY, HID_JOYCON_LEFT_BODY);
@@ -233,6 +294,10 @@ static void hid_fill_pad_colors(uint8_t *e) {
     hid_poke_color(e, HID_NPAD_COLOR_JOYCON_RIGHT_BODY, HID_JOYCON_RIGHT_BODY);
     hid_poke_color(e, HID_NPAD_COLOR_JOYCON_RIGHT_BUTTON, HID_JOYCON_BUTTON);
 }
+
+static void hid_fill_pad_colors(uint8_t *e) { hid_fill_pad_colors_body(e, HID_JOYCON_LEFT_BODY); }
+// Player2 = 右手 Joy-Con：单色接口返回红色机身；对手柄确认界面来说与真实右手柄一致。
+static void hid_fill_pad_colors_right(uint8_t *e) { hid_fill_pad_colors_body(e, HID_JOYCON_RIGHT_BODY); }
 
 // 《健身环大冒险》适配：把活动手柄条目的三组 NpadBatteryLevel 写成 Full(4)。
 // 真实硬件与 yuzu 的模拟手柄都报告 Full；SDK 初始化把共享内存清零后这里是
@@ -244,11 +309,14 @@ static void hid_fill_battery(uint8_t *e) {
     hid_poke32(e, HID_NPAD_BATTERY_RIGHT, HID_BATTERY_FULL);
 }
 
-// Player1（下标 0）和 Handheld（下标 9）两个条目的颜色都写满：
+// Player1（下标 0）和 Handheld（下标 9）两个条目的颜色在**所有模式**下都写满：
 // 手柄确认界面会同时探测 Player1 与 Handheld，缺一个都可能再触发 0x58cca 断言。
-// 只写颜色字段，不动 style_tag / LIFO，因此不会把未连接的模式误标成已连接。
-static void hid_fill_both_pad_colors(uint8_t *p) {
-    hid_fill_pad_colors(p + HID_NPAD_BASE + 0u * HID_NPAD_ENTRY);
+// Player2（下标 1）只在 Single 模式下才是右手 Joy-Con；Dual 模式下它必须保持
+// “未连接”的观感，因此这里不预填它的颜色，由 hid_fill_joy_right_entry /
+// hid_repair_npad_state 的 Split 分支单独写电光红。只写颜色字段，不动
+// style_tag / LIFO，因此不会把未连接的条目误标成已连接。
+static void hid_fill_all_pad_colors(uint8_t *p) {
+    hid_fill_pad_colors(p + HID_NPAD_BASE + HID_NPAD_ID_PLAYER1 * HID_NPAD_ENTRY);
     hid_fill_pad_colors(p + HID_NPAD_BASE + HID_NPAD_ID_HANDHELD * HID_NPAD_ENTRY);
 }
 
@@ -273,61 +341,109 @@ static void hid_init_lifo(uint8_t *lifo, uint32_t connection_bits) {
 //   docked   -> Player1 = 下标 0
 //   handheld -> Handheld = 下标 9（NpadIdType 0x20）
 static uint32_t hid_active_entry_index(void) { return ov_handheld() ? HID_NPAD_ID_HANDHELD : 0u; }
-static uint8_t *hid_active_entry(uint8_t *p) { return p + HID_NPAD_BASE + hid_active_entry_index() * HID_NPAD_ENTRY; }
+static uint8_t *hid_pad_entry(uint8_t *p, uint32_t index) { return p + HID_NPAD_BASE + index * HID_NPAD_ENTRY; }
+static uint8_t *hid_active_entry(uint8_t *p) { return hid_pad_entry(p, hid_active_entry_index()); }
+static uint32_t hid_pad_style_offset(uint32_t index) { return HID_NPAD_BASE + index * HID_NPAD_ENTRY; }
 
-// 《健身环大冒险》在硬件上强制使用双 Joy-Con（右手 Ring-Con、左手腿部固定带），
-// 即 NpadStyleTag 的 JoyDual 位。注意位掩码来自 pineapple-src/src/core/hid/hid_types.h：
-//   Fullkey=1<<0=0x01, Handheld=1<<1=0x02, JoyDual=1<<2=0x04,
-//   JoyLeft=1<<3=0x08, JoyRight=1<<4=0x10。
-// 0x58cca 是 HID 模块的 ResultNpadNotConnected(710)；SDK 低层 getter 在共享内存 style_tag
-// 为 0 时就会返回这个错误，而不是返回样式 0。下面这组值是 sdk 自己的共享内存初始化函数
-// f_7002f48b80 使用的同一套偏移（npad 0x9A00，handheld 0x378，joy_dual 0x6C8，...），
-// 已与 gen/sdk/sdk_0020.c 第 54927 行起的初始化代码逐项核对。
-static void hid_fill_active_pad(uint8_t *p) {
-    // 《健身环大冒险》适配：先把 Player1 / Handheld 两个条目的颜色写满（详见
-    // hid_fill_pad_colors 的说明）。颜色与运行模式无关，两个条目都写才不会被
-    // 手柄确认界面里对另一 NpadIdType 的探测再次触发 0x58cca。
-    hid_fill_both_pad_colors(p);
-
-    if (ov_handheld()) {
-        // 掌机模式：游戏查询 NpadIdType::Handheld(0x20)，对应共享内存下标 9。
-        // 该条目的 style_tag 写 Handheld(2)，handheld LIFO 写“已连接”；DeviceType/
-        // SystemProperties/电池按 pineapple 对 Handheld 的初始化补齐（掌机 = 左右
-        // Joy-Con 都接在机身上，DeviceType 的 handheld_left|handheld_right = 0x0C）。
-        uint8_t *e = hid_active_entry(p);
-        hid_poke32(e, 0x00, 2);                      // style_tag = Handheld(0x02)
-        // 分配模式跟随游戏通过 SetNpadJoyAssignmentMode* 设定的值（默认 Dual=0）。
-        // GetNpadJoyAssignment 的宿主实现也读同一个字段，二者必须一致。
-        hid_poke32(e, 0x04, g_hid.joy_assignment_mode);
-        hid_init_lifo(e + HID_NPAD_HANDHELD_LIFO, 0x01);   // NpadAttribute::Connected
-        hid_poke32(e, HID_NPAD_DEVICE_TYPE, 0x0C);
-        hid_poke64(e, HID_NPAD_SYSTEM_PROPERTIES, HID_NPAD_SYSTEM_PROPERTIES_VERTICAL);
-        hid_fill_battery(e);
-        return;
-    }
-
-    uint8_t *e = hid_active_entry(p);                // docked：Player1 的 NpadSharedMemoryEntry
-    hid_poke32(e, 0x00, HID_STYLE_JOY_DUAL);        // style_tag = JoyDual(0x04)
-    // 默认 Dual(0)：左右 Joy-Con 分开使用，健身环在右手、腿部固定带在左手。
-    // 若游戏先调用 SetNpadJoyAssignmentModeSingle（或 Dual）改变模式，这里写回同一个值，
-    // 供任何直接读共享内存的 SDK 代码使用。
-    hid_poke32(e, 0x04, g_hid.joy_assignment_mode);
-    // JoyDual 当前样本：连接 + 左右 Joy-Con 都连接（0x15）。
-    hid_init_lifo(e + HID_NPAD_JOY_DUAL_LIFO, 0x15);
-    // 同时填左/右单手柄 LIFO，部分 SDK 会回退查询这两种样式。
-    hid_init_lifo(e + HID_NPAD_JOY_LEFT_LIFO, 0x05);
-    hid_init_lifo(e + HID_NPAD_JOY_RIGHT_LIFO, 0x11);
+// 《健身环大冒险》适配：Dual 模式（默认）：Player1 = JoyDual(0x4)。
+// 左右 Joy-Con 作为一对双手柄；同时保留 joy_left/joy_right 两条 Lifo 的初始样本，
+// 部分 SDK 查询会回退到单手柄样式。
+static void hid_fill_joy_dual_entry(uint8_t *e) {
+    hid_fill_pad_colors(e);
+    hid_poke32(e, 0x00, HID_STYLE_JOY_DUAL);
+    hid_poke32(e, 0x04, 0);                              // NpadJoyAssignmentMode::Dual
+    hid_init_lifo(e + HID_NPAD_JOY_DUAL_LIFO, HID_ATTR_JOY_DUAL);
+    hid_init_lifo(e + HID_NPAD_JOY_LEFT_LIFO, HID_ATTR_JOY_LEFT);
+    hid_init_lifo(e + HID_NPAD_JOY_RIGHT_LIFO, HID_ATTR_JOY_RIGHT);
     // DeviceType: joycon_left(bit4) | joycon_right(bit5) = 0x30；
     // SystemProperties: is_vertical(bit11) | use_plus(bit13) | use_minus(bit14) |
-    // use_directional_buttons(bit15) = 0xE800（与 yuzu 的 JoyconDual 初始化一致；
-    // 横握位 is_horizontal 不置位）；电池等级写 Full(4)。
+    // use_directional_buttons(bit15) = 0xE800；电池 Full(4)。
     hid_poke32(e, HID_NPAD_DEVICE_TYPE, 0x30);
     hid_poke64(e, HID_NPAD_SYSTEM_PROPERTIES, HID_NPAD_SYSTEM_PROPERTIES_VERTICAL);
     hid_fill_battery(e);
 }
 
-// 当前活动条目在整块共享内存中的 style_tag 偏移；用于判断 SDK 是否把共享内存清零。
-static uint32_t hid_active_style_offset(void) { return HID_NPAD_BASE + hid_active_entry_index() * HID_NPAD_ENTRY; }
+// 《健身环大冒险》适配：Single 模式 Player1 = 左手 Joy-Con。
+// style_tag=JoyLeft(0x8)，assignment=Single(1)，joy_left Lifo 已连接样本；
+// 颜色为电光蓝，DeviceType=JoyLeft(0x4)，满电。
+static void hid_fill_joy_left_entry(uint8_t *e) {
+    hid_fill_pad_colors(e);
+    hid_poke32(e, 0x00, HID_STYLE_JOY_LEFT);
+    hid_poke32(e, 0x04, 1);                              // NpadJoyAssignmentMode::Single
+    // 连接状态 = IsConnected | IsLeftConnected = 0x05（与旧 JoyDual 回退用的
+    // joy_left 样本一致；游戏至少检查 bit0，左/右位让 SDK 知道是哪一侧）。
+    hid_init_lifo(e + HID_NPAD_JOY_LEFT_LIFO, HID_ATTR_JOY_LEFT);
+    hid_poke32(e, HID_NPAD_DEVICE_TYPE, HID_NPAD_DEVICE_JOY_LEFT);
+    hid_poke64(e, HID_NPAD_SYSTEM_PROPERTIES, HID_NPAD_SYSTEM_PROPERTIES_VERTICAL);
+    hid_fill_battery(e);
+}
+
+// 《健身环大冒险》适配：Single 模式 Player2 = 右手 Joy-Con（Ring-Con）。
+// style_tag=JoyRight(0x10)，assignment=Single(1)，joy_right Lifo 已连接样本；
+// 颜色为电光红，DeviceType=JoyRight(0x8)，满电。
+static void hid_fill_joy_right_entry(uint8_t *e) {
+    hid_fill_pad_colors_right(e);
+    hid_poke32(e, 0x00, HID_STYLE_JOY_RIGHT);
+    hid_poke32(e, 0x04, 1);
+    hid_init_lifo(e + HID_NPAD_JOY_RIGHT_LIFO, HID_ATTR_JOY_RIGHT);
+    hid_poke32(e, HID_NPAD_DEVICE_TYPE, HID_NPAD_DEVICE_JOY_RIGHT);
+    hid_poke64(e, HID_NPAD_SYSTEM_PROPERTIES, HID_NPAD_SYSTEM_PROPERTIES_VERTICAL);
+    hid_fill_battery(e);
+}
+
+// Dual 模式下 Player2 必须显示“未连接”：清 style_tag / assignment / DeviceType /
+// SystemProperties / 电量；颜色字段保留（手柄确认界面可能仍会探测 id=1 的颜色，
+// 但 style_tag=0 不会被当成已连接），LIFO 不重置以免影响后续 Single 切换。
+static void hid_clear_pad_entry(uint8_t *e) {
+    hid_poke32(e, 0x00, 0);
+    hid_poke32(e, 0x04, 0);
+    hid_poke32(e, HID_NPAD_DEVICE_TYPE, 0);
+    hid_poke64(e, HID_NPAD_SYSTEM_PROPERTIES, 0);
+    hid_poke32(e, HID_NPAD_BATTERY_DUAL, 0);
+    hid_poke32(e, HID_NPAD_BATTERY_LEFT, 0);
+    hid_poke32(e, HID_NPAD_BATTERY_RIGHT, 0);
+}
+
+// 《健身环大冒险》在硬件上强制使用双 Joy-Con（右手 Ring-Con、左手腿部固定带）。
+// 默认 Dual 模式写 Player1=JoyDual；游戏调用 SetNpadJoyAssignmentModeSingle 后，
+// 本函数按 g_hid.joy_assignment_mode[0/1] 重建为 Player1=JoyLeft + Player2=JoyRight。
+// 0x58cca 是 HID 模块的 ResultNpadNotConnected(710)；SDK 低层 getter 在共享内存
+// style_tag 为 0 时就会返回这个错误。下面这组偏移来自 sdk 自己的共享内存初始化函数
+// f_7002f48b80（npad 0x9A00，handheld 0x378，joy_dual 0x6C8，joy_left 0xA18，
+// joy_right 0xD68），已与 gen/sdk/sdk_0020.c 第 54927 行起的代码逐项核对。
+static void hid_fill_active_pad(uint8_t *p) {
+    // Player1/Handheld 的颜色先写满；Player2 的颜色在 Split 分支由
+    // hid_fill_joy_right_entry 写电光红（Dual 下它必须保持未连接）。
+    hid_fill_all_pad_colors(p);
+
+    if (ov_handheld()) {
+        // 掌机模式：游戏查询 NpadIdType::Handheld(0x20)，对应共享内存下标 9。
+        // style_tag=Handheld(2)，handheld LIFO 已连接；DeviceType 的
+        // handheld_left|handheld_right = 0x0C；电池 Full。
+        uint8_t *e = hid_active_entry(p);
+        hid_poke32(e, 0x00, HID_STYLE_HANDHELD);
+        hid_poke32(e, 0x04, 0);                          // 掌机：Dual
+        hid_init_lifo(e + HID_NPAD_HANDHELD_LIFO, HID_ATTR_CONNECTED);
+        hid_poke32(e, HID_NPAD_DEVICE_TYPE, 0x0C);
+        hid_poke64(e, HID_NPAD_SYSTEM_PROPERTIES, HID_NPAD_SYSTEM_PROPERTIES_VERTICAL);
+        hid_fill_battery(e);
+        // 掌机下 Player1/Player2 不是活动手柄，样式清零，避免残留的拆分状态。
+        hid_clear_pad_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER1));
+        hid_clear_pad_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER2));
+        return;
+    }
+
+    if (hid_split_active_locked()) {
+        // Single：左手=Player1/JoyLeft，右手=Player2/JoyRight。
+        hid_fill_joy_left_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER1));
+        hid_fill_joy_right_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER2));
+        return;
+    }
+
+    // Dual：Player1=JoyDual，Player2 未连接。
+    hid_fill_joy_dual_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER1));
+    hid_clear_pad_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER2));
+}
 
 // ---------------------------------------------------------------------------
 // 《健身环大冒险》适配：Npad Lifo 的实时输入采样
@@ -339,8 +455,11 @@ static uint32_t hid_active_style_offset(void) { return HID_NPAD_BASE + hid_activ
 // 因而不再提交下一帧（本次 frame 22 后主线程等待 job 完成事件的现象与此吻合）。
 //
 // 这里用独立的宿主线程以约 125 Hz 调 input_poll()（它已经处理菜单打开时的输入屏蔽），
-// 把键盘/手柄的按键和摇杆写进当前活动 Npad（docked=Player1 JoyDual，handheld=Handheld）
-// 的 Lifo。写法严格遵循 ring_lifo.h 的 WriteNextEntry：先填 next 条目，最后才发布
+// 把键盘/手柄的按键和摇杆写进当前活动 Npad：
+//   docked Dual   -> Player1 JoyDual；
+//   Single 拆分   -> Player1 JoyLeft + Player2 JoyRight（两条 Lifo 写同一份合并输入）；
+//   handheld      -> Handheld。
+// 写法严格遵循 ring_lifo.h 的 WriteNextEntry：先填 next 条目，最后才发布
 // buffer_tail，保证 guest 读到的 entry 的 sampling_number 单调递增。
 static void hid_lifo_write_sample(uint8_t *lifo, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry,
                                   uint32_t connection_bits) {
@@ -367,32 +486,55 @@ static void hid_lifo_write_sample(uint8_t *lifo, uint64_t buttons, int32_t lx, i
     hid_poke64(lifo, 0x10, next);                      // 最后发布 buffer_tail
 }
 
+// 《健身环大冒险》适配：把宿主输入写进 Guest 共享内存 Lifo。
+//   handheld    ：只写 Handheld 条目；
+//   Single 拆分 ：同时写 Player1 JoyLeft 和 Player2 JoyRight 两条 Lifo。宿主只有
+//                 一个“合并后的虚拟手柄”，所以两条 Lifo 写同一份按键/摇杆数据；
+//                 这样游戏轮询左手的 Player1 或右手的 Player2 都能立即看到按键
+//                 （方向键在左手，A/B/R/ZR 在右手，但菜单/连接界面不会漏输入）；
+//   Dual        ：写 Player1 JoyDual。
+// 注意：NpadGenericState 本身不含六轴；六轴走 ov_input.c 的
+// detail::GetSixAxisSensorState/GetSixAxisSensorStates 覆盖，Single 模式下
+// handle 0x6 (JoyLeft) 与 0x10007 (JoyRight) 都返回同一份宿主运动数据。
 static void hid_push_input_sample(void) {
     uint64_t buttons = 0;
     int32_t lx = 0, ly = 0, rx = 0, ry = 0;
     input_poll(&buttons, &lx, &ly, &rx, &ry);   // 菜单打开时返回全 0，不会把菜单操作传给游戏
+    int handheld, split;
     plat_mutex_lock(&g_lock);
     uint8_t *p = g_hid.shared;
     if (!p || !g_hid.shared_mapped) {
         plat_mutex_unlock(&g_lock);
         return;
     }
-    int handheld = ov_handheld();
-    uint8_t *e = p + HID_NPAD_BASE + (handheld ? HID_NPAD_ID_HANDHELD : 0u) * HID_NPAD_ENTRY;
-    uint32_t conn = handheld ? 0x01u : 0x15u;   // Connected / 左右 Joy-Con 都连接
-    hid_lifo_write_sample(e + (handheld ? HID_NPAD_HANDHELD_LIFO : HID_NPAD_JOY_DUAL_LIFO), buttons, lx, ly, rx, ry,
-                          conn);
+    handheld = ov_handheld();
+    split = !handheld && hid_split_active_locked();
+    if (handheld) {
+        uint8_t *e = hid_pad_entry(p, HID_NPAD_ID_HANDHELD);
+        hid_lifo_write_sample(e + HID_NPAD_HANDHELD_LIFO, buttons, lx, ly, rx, ry, HID_ATTR_CONNECTED);
+    } else if (split) {
+        uint8_t *left = hid_pad_entry(p, HID_NPAD_ID_PLAYER1);
+        uint8_t *right = hid_pad_entry(p, HID_NPAD_ID_PLAYER2);
+        hid_lifo_write_sample(left + HID_NPAD_JOY_LEFT_LIFO, buttons, lx, ly, rx, ry, HID_ATTR_JOY_LEFT);
+        hid_lifo_write_sample(right + HID_NPAD_JOY_RIGHT_LIFO, buttons, lx, ly, rx, ry, HID_ATTR_JOY_RIGHT);
+    } else {
+        uint8_t *e = hid_pad_entry(p, HID_NPAD_ID_PLAYER1);
+        hid_lifo_write_sample(e + HID_NPAD_JOY_DUAL_LIFO, buttons, lx, ly, rx, ry, HID_ATTR_JOY_DUAL);
+    }
     plat_mutex_unlock(&g_lock);
+    const char *what = handheld ? "Handheld"
+                     : split    ? "Split: Player1 JoyLeft + Player2 JoyRight"
+                                : "Player1 JoyDual";
     // 第一条样本单独打印，确认 125 Hz 采样线程真的在写 guest 可见的 Lifo。
     static volatile int32_t first;
     if (!plat_xchg32(&first, 1))
         rt_log("[HLE_INFO] hid: live Npad Lifo sampling started (%s, buttons=%#llx)",
-               handheld ? "Handheld" : "Player1 JoyDual", (unsigned long long)buttons);
+               what, (unsigned long long)buttons);
     // 前几次按键样本打印出来，确认键盘/手柄真的进入了 guest 共享内存（不打印每帧的空样本）。
     static volatile int32_t logs;
     if (buttons && plat_xadd32(&logs, 1) < 16)
         rt_log("[HLE_INFO] hid: guest Npad sample buttons=%#llx stick L=(%d,%d) R=(%d,%d) (%s)",
-               (unsigned long long)buttons, lx, ly, rx, ry, handheld ? "Handheld" : "Player1 JoyDual");
+               (unsigned long long)buttons, lx, ly, rx, ry, what);
 }
 
 static void hid_input_main(void *arg) {
@@ -411,7 +553,7 @@ static void hid_start_input_thread(void) {
         rt_log("[HLE_WARN] hid: cannot start the guest Npad input sampler; shared-memory input stays static");
         return;
     }
-    rt_log("[HLE_INFO] hid: guest Npad input sampler started (125 Hz; writes the active JoyDual/Handheld Lifo)");
+    rt_log("[HLE_INFO] hid: guest Npad input sampler started (125 Hz; writes the active JoyDual / Split JoyLeft+JoyRight / Handheld Lifo)");
 }
 
 // 分配（只分配一次）并返回 HID 共享内存。mem_kernel_alloc 返回 guest 可见、已清零的页面；
@@ -428,10 +570,12 @@ static uint8_t *hid_shared(void) {
         memset(p, 0, HID_SHARED_SIZE);
         hid_fill_active_pad(p);
         g_hid.shared = p;
-        rt_log("[HLE_INFO] hid: initialized %s Npad state (docked Player1=JoyDual / handheld=Handheld; "
-               "system_properties=%#x -> vertical grip, battery=Full(%u))",
-               ov_handheld() ? "Handheld" : "Player1 JoyDual", HID_NPAD_SYSTEM_PROPERTIES_VERTICAL,
-               HID_BATTERY_FULL);
+        rt_log("[HLE_INFO] hid: initialized %s Npad state (system_properties=%#x -> vertical grip, "
+               "battery=Full(%u))",
+               ov_handheld() ? "Handheld"
+                            : hid_split_active_locked() ? "Split Player1 JoyLeft + Player2 JoyRight"
+                                                        : "Player1 JoyDual",
+               HID_NPAD_SYSTEM_PROPERTIES_VERTICAL, HID_BATTERY_FULL);
         rt_log("[HLE_INFO] hid: shared memory 0x%x bytes at %#llx (Npad state initialized, guest-visible)",
                HID_SHARED_SIZE, (unsigned long long)(uintptr_t)p);
     }
@@ -448,6 +592,11 @@ static void hid_on_mapped(void *ctx, uint64_t addr) {
     plat_mutex_lock(&g_lock);
     g_hid.shared = (uint8_t *)(uintptr_t)addr;
     g_hid.shared_mapped = 1;
+    // 《健身环大冒险》适配：如果游戏在映射完成前就调用了
+    // SetNpadJoyAssignmentModeSingle，源缓冲区已经切到拆分状态，但复制到客户端
+    // 的这份副本可能是在此之前生成的。这里按当前模式重建一次，保证副本里的
+    // Player1/JoyLeft(0x8) 与 Player2/JoyRight(0x10) 立即生效。
+    if (g_hid.shared) hid_fill_active_pad(g_hid.shared);
     plat_mutex_unlock(&g_lock);
     rt_log("[HLE_INFO] hid: client mapped HID shared memory at %#llx; service now reads/writes that copy",
            (unsigned long long)addr);
@@ -458,8 +607,9 @@ static void hid_on_mapped(void *ctx, uint64_t addr) {
 // SDK 的 nn::hid::Initialize / CreateAppletResource 客户端路径会在映射后把整块 HID 共享内存
 // 重新初始化（gen/sdk/sdk_0020.c f_7002f48b80：清零各段并把所有 Npad LIFO 清空）。这会抹掉
 // 我们在 GetSharedMemoryHandle 时填好的 Npad 连接状态，导致随后的 GetNpadStyleSet 读到
-// style_tag=0 并返回 0x58cca。这里检查当前活动条目（Player1 或 Handheld）的 style_tag，
-// 只要被清掉就重新写入连接状态；已经是目标样式时不写，避免每帧重置 LIFO 的 sampling_number。
+// style_tag=0 并返回 0x58cca。这里按当前模式检查 Player1/Player2（或 Handheld）的
+// style_tag；已经被清掉就重建对应条目，样式正确时只补颜色/分配模式/电量/DeviceType，
+// 不重置 LIFO 的 sampling_number。
 static void hid_repair_npad_state(const char *why) {
     plat_mutex_lock(&g_lock);
     uint8_t *p = g_hid.shared;
@@ -467,53 +617,131 @@ static void hid_repair_npad_state(const char *why) {
         plat_mutex_unlock(&g_lock);
         return;
     }
-    uint32_t style_off = hid_active_style_offset();
-    uint32_t want_style = ov_handheld() ? 2u : HID_STYLE_JOY_DUAL;
-    uint32_t before = hid_peek32(p, style_off);
-    if (before == want_style) {
-        // 《健身环大冒险》适配：style 没被清掉，但 SDK 的初始化也可能只把颜色属性重置成
-        // NoController(2)（yuzu npad.cpp 的 InitNewlyAddedController 就是这样），
-        // 颜色 getter 会因此返回 0x58cca。颜色每次查询前都补齐（36 字节写入，代价可忽略）。
-        hid_fill_both_pad_colors(p);
-        // 分配模式也可能被 SDK 的共享内存初始化（f_7002f48b80）清零。游戏在连接
-        // 健身环前会轮询 GetNpadJoyAssignment；这里一并恢复成游戏最近一次设置的值，
-        // 避免“刚设为 Dual，下一次查询又变成 0/无效值”的假象。
-        hid_poke32(p, style_off + 0x04, g_hid.joy_assignment_mode);
+    hid_fill_all_pad_colors(p);
+
+    if (ov_handheld()) {
+        uint8_t *e = hid_active_entry(p);
+        uint32_t off = hid_pad_style_offset(HID_NPAD_ID_HANDHELD);
+        uint32_t before = hid_peek32(p, off);
+        if (before != HID_STYLE_HANDHELD) {
+            hid_fill_active_pad(p);
+            uint32_t after = hid_peek32(p, off);
+            plat_mutex_unlock(&g_lock);
+            rt_log("[HLE_INFO] hid: restored Handheld Npad state after SDK shared-memory init (%s): "
+                   "style_tag %#x -> %#x", why, before, after);
+            return;
+        }
+        hid_poke32(e, 0x04, 0);
+        hid_poke32(e, HID_NPAD_DEVICE_TYPE, 0x0C);
+        hid_poke64(e, HID_NPAD_SYSTEM_PROPERTIES, HID_NPAD_SYSTEM_PROPERTIES_VERTICAL);
+        hid_fill_battery(e);
+        // 掌机下 Player1/Player2 不是活动手柄；若残留拆分样式，清掉。
+        hid_clear_pad_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER1));
+        hid_clear_pad_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER2));
+        plat_mutex_unlock(&g_lock);
+        return;
+    }
+
+    uint32_t off1 = hid_pad_style_offset(HID_NPAD_ID_PLAYER1);
+    uint32_t off2 = hid_pad_style_offset(HID_NPAD_ID_PLAYER2);
+    uint32_t s1 = hid_peek32(p, off1), s2 = hid_peek32(p, off2);
+    if (hid_split_active_locked()) {
+        if (s1 == HID_STYLE_JOY_LEFT && s2 == HID_STYLE_JOY_RIGHT) {
+            // 拆分状态完好：只刷新需要每帧保持一致的小字段，绝不动 Lifo 头/采样号。
+            uint8_t *e1 = hid_pad_entry(p, HID_NPAD_ID_PLAYER1);
+            uint8_t *e2 = hid_pad_entry(p, HID_NPAD_ID_PLAYER2);
+            hid_fill_pad_colors(e1);
+            hid_fill_pad_colors_right(e2);
+            hid_poke32(e1, 0x04, 1);
+            hid_poke32(e2, 0x04, 1);
+            hid_poke32(e1, HID_NPAD_DEVICE_TYPE, HID_NPAD_DEVICE_JOY_LEFT);
+            hid_poke32(e2, HID_NPAD_DEVICE_TYPE, HID_NPAD_DEVICE_JOY_RIGHT);
+            hid_poke64(e1, HID_NPAD_SYSTEM_PROPERTIES, HID_NPAD_SYSTEM_PROPERTIES_VERTICAL);
+            hid_poke64(e2, HID_NPAD_SYSTEM_PROPERTIES, HID_NPAD_SYSTEM_PROPERTIES_VERTICAL);
+            hid_fill_battery(e1);
+            hid_fill_battery(e2);
+            plat_mutex_unlock(&g_lock);
+            return;
+        }
+        hid_fill_active_pad(p);
+        uint32_t a1 = hid_peek32(p, off1), a2 = hid_peek32(p, off2);
+        plat_mutex_unlock(&g_lock);
+        rt_log("[HLE_INFO] hid: rebuilt Split Npad state (P1 JoyLeft/P2 JoyRight) after SDK shared-memory "
+               "init (%s): styles %#x/%#x -> %#x/%#x", why, s1, s2, a1, a2);
+        return;
+    }
+
+    if (s1 == HID_STYLE_JOY_DUAL && s2 == 0) {
+        // Dual 状态完好：Player1 JoyDual，Player2 未连接；只刷新字段。
+        uint8_t *e1 = hid_pad_entry(p, HID_NPAD_ID_PLAYER1);
+        uint8_t *e2 = hid_pad_entry(p, HID_NPAD_ID_PLAYER2);
+        hid_poke32(e1, 0x04, 0);
+        hid_poke32(e2, 0x04, 0);
+        hid_poke32(e1, HID_NPAD_DEVICE_TYPE, 0x30);
+        hid_poke64(e1, HID_NPAD_SYSTEM_PROPERTIES, HID_NPAD_SYSTEM_PROPERTIES_VERTICAL);
+        hid_fill_battery(e1);
+        hid_clear_pad_entry(e2);
         plat_mutex_unlock(&g_lock);
         return;
     }
     hid_fill_active_pad(p);
-    uint32_t after = hid_peek32(p, style_off);
+    uint32_t a1 = hid_peek32(p, off1), a2 = hid_peek32(p, off2);
     plat_mutex_unlock(&g_lock);
-    rt_log("[HLE_INFO] hid: restored %s Npad state after SDK shared-memory init (%s): style_tag %#x -> %#x",
-           ov_handheld() ? "Handheld" : "Player1 JoyDual", why, before, after);
+    rt_log("[HLE_INFO] hid: restored Dual Npad state (P1 JoyDual, P2 none) after SDK shared-memory init "
+           "(%s): styles %#x/%#x -> %#x/%#x", why, s1, s2, a1, a2);
 }
 
-// 《健身环大冒险》适配：记录游戏设置的 Joy-Con 分配模式，并同步到 HID 共享内存。
+// 《健身环大冒险》适配：处理游戏设置的 Joy-Con 分配模式，并真正切换共享内存条目。
 //
-// 背景（日志与 gen/main 证据）：
-//   - 游戏在“连接健身环”之前会调用 nn::hid::GetNpadJoyAssignment 轮询左右 Joy-Con
-//     是否已经拆成 Dual 模式；日志里同一 id=0 连续查询了 6 次。
-//   - 该 API 的 SDK 低层实现是 sdk+0x341400（符号名
-//     _ZN2nn3hid6detail20GetNpadJoyAssignmentEPNS0_21NpadJoyAssignmentModeERKj），
-//     合法返回值只有 0(Dual) / 1(Single)，其它值在 SDK 内会断言。
-//   - 控制器管理器真正启动 hidbus 的状态机在 main f_700010d1c0：对象 +0x10 为 1 时
-//     选中 f_700010d350（GetBusHandle），为 8 时选中 f_700010d480（Initialize），
-//     为 6 时选中 f_700010d4b0。这两个函数指针就存放在运行时扫描到的
-//     0x7002282668 / 0x7002282658。
-// 所以分配模式是连接流程的门控之一：游戏读到的值必须是它刚设置的那个模式。
+// 最新日志（第 342-344 行）证明游戏启动外设检测后主动调用：
+//   SetNpadJoyAssignmentModeSingle
+// 即要求把左右 Joy-Con 拆成两个独立的单手持设备：
+//   Player1 (id = 0) = 左手 JoyLeft(0x8)，绑定腿部固定带，写 joy_left Lifo；
+//   Player2 (id = 1) = 右手 JoyRight(0x10)，插入 Ring-Con，写 joy_right Lifo。
+// 旧实现只把分配模式记成 1，却仍把 Player1 的 style_tag 留成 JoyDual(0x4)、
+// Player2 留成未连接，所以游戏一直认为“左右独立 Joy-Con 未连接完整”，拒绝弹出
+// 健身环向导，也从不调用 hidbus。
+//
+// 本函数在收到 Single 时重建两个条目（样式、颜色、DeviceType、电量、LIFO 初始样本），
+// 收到 Dual 时恢复 Player1=JoyDual、Player2 未连接。GetNpadJoyAssignment(id=0/1)
+// 由 g_hid.joy_assignment_mode[0/1] 返回 1/1 或 0/0，二者严格一致。
 static void hid_set_joy_assignment(uint32_t mode, const char *why) {
+    if (mode > 1) mode = 1;
     plat_mutex_lock(&g_lock);
-    uint32_t old = g_hid.joy_assignment_mode;
-    g_hid.joy_assignment_mode = mode;
+    uint32_t old0 = g_hid.joy_assignment_mode[HID_NPAD_ID_PLAYER1];
+    uint32_t old1 = g_hid.joy_assignment_mode[HID_NPAD_ID_PLAYER2];
+    __atomic_store_n(&g_hid.joy_assignment_mode[HID_NPAD_ID_PLAYER1], mode, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_hid.joy_assignment_mode[HID_NPAD_ID_PLAYER2], mode, __ATOMIC_RELAXED);
+
     uint8_t *p = g_hid.shared;
+    uint32_t s1 = 0, s2 = 0;
     if (p) {
-        uint8_t *e = hid_active_entry(p);
-        hid_poke32(e, 0x04, mode);
+        if (ov_handheld()) {
+            // 掌机模式没有 Player1/Player2 拆分；只更新 Handheld 条目的模式字段。
+            uint8_t *e = hid_active_entry(p);
+            hid_poke32(e, 0x04, mode);
+        } else if (mode == 1) {
+            hid_fill_joy_left_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER1));
+            hid_fill_joy_right_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER2));
+        } else {
+            hid_fill_joy_dual_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER1));
+            hid_clear_pad_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER2));
+        }
+        s1 = hid_peek32(p, hid_pad_style_offset(HID_NPAD_ID_PLAYER1));
+        s2 = hid_peek32(p, hid_pad_style_offset(HID_NPAD_ID_PLAYER2));
     }
     plat_mutex_unlock(&g_lock);
-    rt_log("[HLE_INFO] hid: %s -> NpadJoyAssignmentMode=%u (%s)%s", why, mode,
-           mode ? "Single" : "Dual", old == mode ? " (unchanged)" : "");
+
+    if (ov_handheld()) {
+        rt_log("[HLE_INFO] hid: %s -> NpadJoyAssignmentMode=%u (handheld); shared-memory Handheld entry updated "
+               "(was %u/%u)", why, mode, old0, old1);
+        return;
+    }
+    rt_log("[HLE_INFO] hid: %s -> Player1/Player2 assignment=%u/%u (%s); shared-memory style_tag=%#x/%#x "
+           "(was %u/%u)", why, mode, mode,
+           mode ? "Single: P1=JoyLeft(0x8) + P2=JoyRight(0x10)"
+                : "Dual: P1=JoyDual(0x4), P2=none",
+           s1, s2, old0, old1);
 }
 
 // sdk 模块 GOT 槽 0x11E4468 的替换函数。
@@ -527,9 +755,10 @@ static void hid_set_joy_assignment(uint32_t mode, const char *why) {
 //
 // 旧实现把 JoyDual 样式位(0x4)当成模式写进 out，游戏读到 4（enum 只有 0/1），
 // 控制器管理器因此认为分配模式无效，停在“连接健身环”提示之前，永远走不到 hidbus。
-// 现在返回真正的模式：活动手柄（docked Player1 / handheld）用 g_hid.joy_assignment_mode，
-// 其它 Npad id 返回 0 + ResultSuccess，让“可选第二玩家”探测正常结束（SDK 包装层在
-// Result != 0 时会 NN_ABORT，所以这里不能返回 0x58cca）。
+// 现在按 NpadId 返回真正的模式：Single 时 Player1/Player2 都是 1，Dual 时都是 0
+// （见 g_hid.joy_assignment_mode[2]）；其它 Npad id 返回 0 + ResultSuccess，让
+// “可选第二玩家”探测正常结束（SDK 包装层在 Result != 0 时会 NN_ABORT，所以
+// 这里不能返回 0x58cca）。
 static void ov_sdk_hid_joy_assignment_get(Cpu *c) {
     uint32_t *out = (uint32_t *)arg_p(c, 0);
     const uint32_t *idp = (const uint32_t *)arg_p(c, 1);
@@ -540,19 +769,17 @@ static void ov_sdk_hid_joy_assignment_get(Cpu *c) {
     // style/颜色/分配模式恢复，保证随后真正读取 Npad 状态的 SDK 代码看到一致的数据。
     hid_repair_npad_state("SDK GetNpadJoyAssignment");
 
-    uint32_t want_id = ov_handheld() ? 0x20u : 0u;
-    uint32_t mode;
-    plat_mutex_lock(&g_lock);
-    mode = (id == want_id) ? g_hid.joy_assignment_mode : 0u;
-    plat_mutex_unlock(&g_lock);
+    // Single 模式下游戏会分别轮询 id=0 和 id=1，两边都必须返回 1；Dual 模式下
+    // 两边都返回 0。不能用“只有活动 id 才有模式”的旧逻辑，否则 id=1 永远读不到 1。
+    uint32_t mode = hid_npad_assignment_mode_for_id(id);
     if (out) memcpy(out, &mode, sizeof mode);
 
-    // 该函数在连接流程里会被轮询：只打印前 8 次，既能看到 Player1/Player2 的查询，
-    // 也能确认游戏最终读到的是 Dual(0) 而不是旧的 4。
+    // 该函数在连接流程里会被轮询：只打印前 8 次，确认 id=0/1 都读到期望值。
     static volatile int32_t calls;
     if (plat_xadd32(&calls, 1) < 8) {
-        rt_log("[HLE_INFO] hid: SDK detail GetNpadJoyAssignment(id=%#x) -> mode=%u (%s, ResultSuccess)",
-               id, mode, mode ? "Single" : "Dual");
+        rt_log("[HLE_INFO] hid: SDK detail GetNpadJoyAssignment(id=%#x) -> mode=%u (%s, P1/P2=%u/%u, "
+               "ResultSuccess)", id, mode, mode ? "Single" : "Dual",
+               hid_npad_assignment_mode_for_id(0), hid_npad_assignment_mode_for_id(1));
     }
     ret_x(c, 0);
 }
@@ -805,16 +1032,16 @@ static void ov_sdk_hid_color_get(Cpu *c) {
     // 它们看到的也是“已连接、颜色有效”的状态，不会再返回 0x58cca。
     hid_repair_npad_state("SDK GetNpadControllerColor");
 
-    if (out) {
-        // body = 左手 Joy-Con 蓝色 (R=1E,G=90,B=FF,A=FF)，button = 黑色 (0,0,0,FF)。
-        // 必须按 NpadColor{r,g,b,a} 的字节顺序写，不能把小端 u32 直接拷进去。
-        static const uint8_t pair[8] = {0x1E, 0x90, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0xFF};
-        memcpy(out, pair, sizeof pair);
-    }
+    // Single 模式下 id=1 是右手 Joy-Con（Ring-Con）：单色接口必须返回电光红，
+    // id=0 / Handheld / Dual 仍返回左手电光蓝。颜色按 NpadColor{r,g,b,a} 写。
+    int right = hid_npad_split_active() && id == HID_NPAD_ID_PLAYER2;
+    static const uint8_t left_pair[8] = {0x1E, 0x90, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0xFF};
+    static const uint8_t right_pair[8] = {0xFF, 0x3C, 0x28, 0xFF, 0x00, 0x00, 0x00, 0xFF};
+    if (out) memcpy(out, right ? right_pair : left_pair, sizeof left_pair);
     static volatile int32_t calls;
     if (plat_xadd32(&calls, 1) < 8)
-        rt_log("[HLE_INFO] hid: SDK detail GetNpadControllerColor(id=%#x) -> left Joy-Con blue body, black buttons "
-               "(ResultSuccess)", id);
+        rt_log("[HLE_INFO] hid: SDK detail GetNpadControllerColor(id=%#x) -> %s Joy-Con body, black buttons "
+               "(ResultSuccess)", id, right ? "right red" : "left blue");
     ret_x(c, 0);
 }
 
@@ -937,7 +1164,10 @@ void hid_debug_dump_state(const char *why) {
         rt_log("[HLE_INFO] hid state (%s): shared memory view %p is no longer readable", why, (void *)p);
         return;
     }
-    uint32_t p1_style = hid_peek32(p, HID_NPAD_BASE);
+    uint32_t p1_style = hid_peek32(p, HID_NPAD_BASE + HID_NPAD_ID_PLAYER1 * HID_NPAD_ENTRY);
+    uint32_t p2_style = hid_peek32(p, HID_NPAD_BASE + HID_NPAD_ID_PLAYER2 * HID_NPAD_ENTRY);
+    uint32_t p1_assign = hid_peek32(p, HID_NPAD_BASE + HID_NPAD_ID_PLAYER1 * HID_NPAD_ENTRY + 0x04);
+    uint32_t p2_assign = hid_peek32(p, HID_NPAD_BASE + HID_NPAD_ID_PLAYER2 * HID_NPAD_ENTRY + 0x04);
     uint32_t hh_style = hid_peek32(p, HID_NPAD_BASE + HID_NPAD_ID_HANDHELD * HID_NPAD_ENTRY);
     // JoyDual Lifo 的当前样本：Lifo 头 0x20 + AtomicStorage 0x8 + NPadGenericState.connection_status 0x20。
     uint32_t conn = hid_peek32(p, HID_NPAD_BASE + HID_NPAD_JOY_DUAL_LIFO + 0x48);
@@ -948,11 +1178,11 @@ void hid_debug_dump_state(const char *why) {
     uint32_t jc_attr = hid_peek32(p, HID_NPAD_BASE + HID_NPAD_COLOR_JOYCON_ATTR);
     uint32_t left_body = hid_peek_color(p, HID_NPAD_BASE + HID_NPAD_COLOR_JOYCON_LEFT_BODY);
     uint32_t right_body = hid_peek_color(p, HID_NPAD_BASE + HID_NPAD_COLOR_JOYCON_RIGHT_BODY);
-    rt_log("[HLE_INFO] hid state (%s): view=%s Player1.style_tag=%#x Handheld.style_tag=%#x "
-           "Player1.joy_dual.connection=%#x sampling=%llu fullkey_color.attribute=%#x joycon_color.attribute=%#x "
-           "left.body=%#08x right.body=%#08x",
-           why, mapped ? "client mapping" : "kernel buffer", p1_style, hh_style, conn,
-           (unsigned long long)sampling, fk_attr, jc_attr, left_body, right_body);
+    rt_log("[HLE_INFO] hid state (%s): view=%s P1.style_tag=%#x P2.style_tag=%#x Handheld.style_tag=%#x "
+           "P1/P2.assignment=%u/%u Player1.joy_dual.connection=%#x sampling=%llu fullkey_color.attribute=%#x "
+           "joycon_color.attribute=%#x left.body=%#08x right.body=%#08x",
+           why, mapped ? "client mapping" : "kernel buffer", p1_style, p2_style, hh_style, p1_assign, p2_assign,
+           conn, (unsigned long long)sampling, fk_attr, jc_attr, left_body, right_body);
 }
 
 // 一次性日志：某些激活命令会被反复调用，只打印第一次。
@@ -1162,10 +1392,12 @@ void hid_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
     // GetNpadJoyAssignment 直到读回同一个值；这里必须真的记住它并同步到共享内存。
     //   122 SetNpadJoyAssignmentModeSingleByDefault：真实实现只对 Pro Controller 生效，
     //       Joy-Con 保持当前模式；这里只记录一次，方便确认游戏走了哪条分支。
-    //   123 SetNpadJoyAssignmentModeSingle：左右 Joy-Con 合并为一个手柄 -> Single(1)。
-    //   124 SetNpadJoyAssignmentModeDual  ：左右 Joy-Con 拆成两个独立手柄 -> Dual(0)，
-    //       健身环（右手）/腿部固定带（左手）需要这个模式。
-    //   125 MergeSingleJoyAsDualJoy       ：把两个单手柄合并成 Dual 对 -> Dual(0)。
+    //   123 SetNpadJoyAssignmentModeSingle：按本轮日志，游戏用它在启动时把左右
+    //       Joy-Con 拆成两个独立的单手持设备 -> P1 JoyLeft(0x8) + P2 JoyRight(0x10)，
+    //       assignment 1/1；健身环（右手）/腿部固定带（左手）需要这个状态。
+    //   124 SetNpadJoyAssignmentModeDual  ：合并回 JoyDual 对 -> P1 JoyDual(0x4)、
+    //       P2 未连接，assignment 0/0。
+    //   125 MergeSingleJoyAsDualJoy       ：把两个单手柄合并成 JoyDual 对 -> Dual(0/0)。
     case 122:
         if (!plat_xchg32(&log_assign_default, 1))
             rt_log("[HLE_INFO] hid: SetNpadJoyAssignmentModeSingleByDefault (Joy-Con keeps its mode)");

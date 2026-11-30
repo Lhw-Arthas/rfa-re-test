@@ -66,6 +66,16 @@ void hid_debug_dump_state(const char *why);
 // （主模块导入被 override 后不会再进入 sdk 包装层），所以由那里调用。
 void hid_probe_controller_query(Cpu *c);
 
+// 《健身环大冒险》适配：Npad 分配模式 / 样式查询（ipc_hid.c，供 ov_input.c 使用）。
+//   hid_npad_split_active()：1 = 游戏已调用 SetNpadJoyAssignmentModeSingle，
+//       左右 Joy-Con 拆成 Player1 JoyLeft(0x8) + Player2 JoyRight(0x10)；
+//   hid_npad_style_for_id(id)：当前模式下该 NpadId 的 NpadStyleSet（0 表示未连接）；
+//   hid_npad_assignment_mode_for_id(id)：GetNpadJoyAssignment 的结果（0/1）。
+// 这些函数只读原子状态，不拿 HID 全局锁，可在输入热路径调用。
+int hid_npad_split_active(void);
+uint32_t hid_npad_style_for_id(uint32_t npad_id);
+uint32_t hid_npad_assignment_mode_for_id(uint32_t npad_id);
+
 // 《健身环大冒险》适配：pl:u 平台共享字体后端（ipc_pl.c）。
 // 共享内存里依次放 6 个 key=0 的 BFTTF 条目（8 字节头 + 明文 TTF），
 // offset 已跳过头部，size 是明文 TTF 字节数；缺失字体用最小合法 TTF 占位。
