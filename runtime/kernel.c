@@ -362,19 +362,20 @@ static int cores_enabled(void) {
 
 static int core_allowed(const RtThread *t, int c) { return (int)((t->mask >> c) & 1); }
 
-// ---- 《健身环大冒险》适配：放宽工作线程的核心掩码（XC3_RELAX_WORKER_MASK，默认开启） ----
+// ---- 《健身环大冒险》适配：放宽工作线程的核心掩码（XC3_RELAX_WORKER_MASK，默认关闭） ----
 // 现场日志：Job 工作线程 0x100c（p44）被创建时固定成 mask=0x2（只许 Core 1），与音频
 // 线程 0x1019（p43）在同一核心上抢时间片；同一时刻 Core 0 却完全空闲（"core 0 free"），
 // 主线程在 ActorCalcList 入队任务后仍要等 worker 很久，帧率掉到个位数。
 // 规则：优先级数值 >= 40 的线程（本作 p43/p44/p45）如果掩码只含一个核（0x1/0x2/0x4），
 // 就放宽成 0x7（Core 0/1/2 都可调度）。t->core（理想核）保持不变：core_take 仍会先试
 // 理想核，理想核被占时自动改拿其它空闲核；掩码只会变宽，不会变窄。
-// XC3_RELAX_WORKER_MASK=0 关闭本行为（用于对照旧行为定位问题）。
+// XC3_RELAX_WORKER_MASK=1 才开启本行为；默认 "0" 关闭（cfg.c 默认值），
+// 因为多核抢跑会让 worker 在 NVN 录制缓冲写完之前就被主线程消费，导致画面闪烁与 dead_handle。
 static int g_relax_mask = -1;
 static int relax_mask_on(void) {
     if (g_relax_mask < 0) {
         const char *e = cfg_value("XC3_RELAX_WORKER_MASK");
-        g_relax_mask = strcmp(e, "0") != 0;   // 未设置时 cfg_value 返回空串，按“开启”处理
+        g_relax_mask = !strcmp(e, "1");   // 只有显式设为 1 才放宽；空串/0 均按“关闭”处理
     }
     return g_relax_mask;
 }
@@ -2012,7 +2013,7 @@ static void job_release_task_of_slot(uint64_t job) {
 
 // 《健身环大冒险》适配：slot 完成事件的就绪判定。返回：
 //   0 = 未就绪（继续正常等待）；
-//   1 = f8==0 且 slot+0x128==0（worker 空闲且任务指针已清零，f_41990 的完整收尾形态）；
+//   1 = f8==0（worker 已把状态字清回空闲；本作收尾时不会清零 slot+0x128，故不再要求它）；
 //   2 = f8==9（worker 在 f_7000f41630 里把 f8 写成 9 后停在 f_7000f403a0 等任务完成事件）。
 // f8==9 的现场（最新日志）：slot 0x1351cf390、task=0x171558ab0("ActorCalcList")、
 // ring c0=c4=5、task+0x1c=0、q118=0，但 worker 永远等不到任务事件，主线程在 slot
@@ -2045,23 +2046,13 @@ static int job_event_ready(uint64_t addr, uint64_t *job_out) {
         if (job_out) *job_out = job;
         return 2;
     }
-    // 《健身环大冒险》适配：f8 == 0 只表示 worker 把状态字清回了“空闲”。f_7000f41990 的
-    // 收尾顺序是：清 slot+0x128（当前任务指针）→ 写 slot+0xf8 = 0 → signal 完成事件。
-    // 放宽工作线程核心掩码后多核并行，worker 写完 f8=0 到它返回调用者、把输出句柄写完
-    // 之间有一个微秒级窗口；此时若宿主提前替它补发完成信号，主线程会立刻去读还没写完的
-    // 输出（nvn CallCommands 收到过期句柄即由此暴露）。因此这里要求 slot+0x128 == 0
-    // （任务指针已清零）才认为 worker 已彻底退出本帧分发；否则本次不补发，等 worker 收尾
-    // 完成后的下一次 SVC / 看门狗轮询再判定（那时必然满足）。
-    uint64_t cur_task = ~0ull;
-    if (!dbg_u64(job + 0x128, &cur_task) || cur_task != 0) {
-        // 限频记录“f8=0 但任务指针还没清零”的窗口，确认该竞态确实被踩到过。
-        static volatile int32_t pending_logs;
-        if (plat_xadd32(&pending_logs, 1) < 16)
-            rt_log("[HLE_INFO] kernel: job slot %#llx f8=0 but slot+0x128=%#llx is still set; deferring the "
-                   "completion signal until the worker finishes its tail",
-                   (unsigned long long)job, (unsigned long long)cur_task);
-        return 0;
-    }
+    // 回退说明：上一轮曾要求 slot+0x128（当前任务指针）必须为 0 才认为 worker 已退出，
+    // 依据是 f_7000f41990 的收尾顺序“清 0x128 → 写 f8=0 → signal 完成事件”。但《健身环
+    // 大冒险》实际收尾时并不会清零 0x128（该字段保留上一次任务指针），于是 f8 已经为 0
+    // 仍被判定为“未就绪”，看门狗 job-slot 救援被永久阻断，主线程在 slot 完成事件上白等。
+    // 现恢复旧行为：f8==0 即视为 worker 空闲，允许补发完成信号。
+    // 画面闪烁 / dead_handle 已通过关闭多核抢占（RELAX_WORKER_MASK 默认 0）解决，
+    // 不再依赖这里的 0x128 窗口检查。
     if (job_out) *job_out = job;
     return 1;
 }

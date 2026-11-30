@@ -1093,15 +1093,26 @@ HOST_OBSERVER("_ZN2nn6hidbus8FinalizeERKNS0_9BusHandleE", obs_hidbus_finalize);
 //   f_700010bbf0  清 this+0x180 bit3 后进 d1c0
 //   f_700010bd40  纯尾调 d1c0
 //   f_700010c490  纯尾调 d1c0
-// 若运行日志里一条都没有，说明状态机是用直接 BL 进入这些函数的；下一步只能通过
-// 修改重编译产物（gen）里的调用点继续定位，runtime 探针到此为止。
+//
+// 《健身环大冒险》适配（2026-12-01，IDA 手工反汇编结论）：d1c0 的“阶段 → 回调”表里，
+// 阶段 1/2/5 只对应 GetBusHandle / Initialize / Finalize 三个总线管理动作；真正开始
+// Ring-Con 轮询的是默认阶段的 f_700010d7e0（内部调用 nn::hidbus 的
+// EnableExternalDevice(true, 0x20) + EnableJoyPollingReceiveMode，输入命令
+// 0x00020101），读取轮询样本的是子模式 2 的 f_700010d4e0。把这两个回调也挂上观察器：
+//   - 日志出现 d7e0：游戏已经发出“开始轮询”，Ring-Con 检测链路已启动；
+//   - 日志出现 d4e0：游戏正在读 Ring-Con 力值（标题“挤压开始”必须有这一步）；
+//   - 两者都没有：门控在更早的游戏状态机（阶段 4 之前），与 runtime HLE 返回值无关。
+// 注意 sub_710010C930 是“直接尾调 d1c0”的同族入口，不经过派发表，观察不到；
+// 它只在 this+0x10 == 4 且 this+0x184 == 1 时才把子模式切到 2（进入 d4e0 轮询）。
 #define RT_MAIN_CONTROLLER_DISPATCH 0x700010d1c0ull
 #define RT_MAIN_CONTROLLER_THUNK_BBF0 0x700010bbf0ull
 #define RT_MAIN_CONTROLLER_THUNK_BD40 0x700010bd40ull
 #define RT_MAIN_CONTROLLER_THUNK_C490 0x700010c490ull
+#define RT_MAIN_CONTROLLER_POLL_START 0x700010d7e0ull
+#define RT_MAIN_CONTROLLER_POLL_READ 0x700010d4e0ull
 
-static GuestFn g_controller_hook_orig[4];   // 与 g_controller_hook_addr 一一对应
-static uint64_t g_controller_hook_addr[4];
+static GuestFn g_controller_hook_orig[6];   // 与 g_controller_hook_addr 一一对应
+static uint64_t g_controller_hook_addr[6];
 static int g_controller_hook_count;
 static volatile int32_t g_controller_dispatch_logs;
 
@@ -1147,7 +1158,7 @@ static void obs_main_controller_dispatch(Cpu *c) {
             memcpy(&phase, (const void *)(uintptr_t)(thisp + 0x10), 4);
         if (thisp && plat_mem_readable(thisp + 0x184, 4))
             memcpy(&mode, (const void *)(uintptr_t)(thisp + 0x184), 4);
-        rt_log("[HLE_INFO] hid: controller state dispatch (f_700010d1c0): this+0x10=%u this+0x184=%u C+0xa34=%d",
+        rt_log("[HLE_INFO] hid: controller dispatch/callback: this+0x10=%u this+0x184=%u C+0xa34=%d",
                phase, mode, (int)hid_controller_dispatch_handle());
     }
     orig(c);
@@ -1160,6 +1171,8 @@ void hid_observe_controller_dispatch(void) {
         {RT_MAIN_CONTROLLER_THUNK_BBF0, "f_700010bbf0"},
         {RT_MAIN_CONTROLLER_THUNK_BD40, "f_700010bd40"},
         {RT_MAIN_CONTROLLER_THUNK_C490, "f_700010c490"},
+        {RT_MAIN_CONTROLLER_POLL_START, "f_700010d7e0 (poll start)"},
+        {RT_MAIN_CONTROLLER_POLL_READ, "f_700010d4e0 (poll read)"},
     };
     for (int i = 0; i < (int)(sizeof targets / sizeof targets[0]); i++) {
         GuestFn old = rt_dispatch_hook(targets[i].addr, obs_main_controller_dispatch);

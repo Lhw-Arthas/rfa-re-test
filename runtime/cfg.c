@@ -124,8 +124,10 @@ static const CfgMeta metas[] = {
     // Advanced: scheduling
     {"ASYNC_PREEMPT", "1", "0|1|2", RESTART}, {"REPLAY_ASYNC", "1", "0|1", RESTART},
     {"FREE_CORES", "0", "0|1", RESTART}, {"TIMER_1MS", "1", "0|1", RESTART},
-    // 《健身环大冒险》适配：单核工作线程（p43/p44/p45）的核心掩码放宽为 0x7（kernel.c relax_worker_mask）
-    {"RELAX_WORKER_MASK", "1", "0|1", RESTART},
+    // 《健身环大冒险》适配：单核工作线程（p43/p44/p45）的核心掩码放宽为 0x7（kernel.c relax_worker_mask）。
+    // 默认改回 "0"（关闭）：多核并行会让 worker 提前抢跑，在录制缓冲（NVN 命令录制）尚未写完时
+    // 就被主线程消费，表现为画面闪烁以及 dead_handle 句柄被跳过；需要对照实验时再手动设为 1。
+    {"RELAX_WORKER_MASK", "0", "0|1", RESTART},
     // shaders and pipelines
     {"PIPE_WAIT", "default", "default|draw", RESTART}, {"PIPE_SKIP", "fullscreen", "strict|any|fullscreen", RESTART},
     {"LIB_PREBUILD", "1", "0|1", RESTART}, {"LIB_PREBUILD_THREADS", "", "1..64", RESTART},
