@@ -382,6 +382,12 @@ static int g_ap_log;              // redirects logged so far (AP_LOG_N)
 #define AP_LOG_N 40
 static uintptr_t g_gen_lo, g_gen_hi;   // host code of the lifted modules: first and last function start
 static uint64_t g_ap_sent, g_ap_taken, g_ap_host, g_ap_pc, g_ap_deferred, g_ap_fail, g_ap_spin_ok;
+// 《健身环大冒险》适配：最近一次被异步抢占重定向的 owner 现场（诊断用，原子写）。
+// ap_try 成功把某个 owner 的 Host RIP 重定向到 kern_ap_stub 时记录线程句柄和该 RIP；
+// job-watchdog 每秒读一次，用于在“task+0x1c=0 但 slot 仍为 f8=3”的停帧里指出
+// 工作线程到底停在哪个 lifted 函数内（预期是 f_7000f40420 的普通 load test 循环）。
+static uint32_t g_ap_last_owner;
+static uint64_t g_ap_last_rip;
 void kern_ap_stub(void);
 
 static void ap_init(void) {
@@ -615,6 +621,10 @@ static int ap_try(RtThread *w) {
         g_ap_fail++;
     } else if (to) {
         g_ap_sent++;
+        // 《健身环大冒险》适配：记录被抢占的 owner 现场，供 job-watchdog 的停帧诊断使用。
+        // 这里在持有 G 时写、读端用原子读；只存两个标量，不影响抢占路径。
+        __atomic_store_n(&g_ap_last_owner, o->handle, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ap_last_rip, rip, __ATOMIC_RELAXED);
         r = AP_SENT;
     }
     if (r == AP_SENT && g_ap_log < AP_LOG_N) {
@@ -630,7 +640,11 @@ static int ap_try(RtThread *w) {
         // 顺便读取 task+0x1c 自旋锁和 slot+0xf8 状态。这样每条 interrupt 日志都能回答
         // “worker 被踢下核心时锁到底是 0 还是 1”：
         //   - task+0x1c=1 → 它正在锁上自旋/持锁，重点查释放路径；
-        //   - task+0x1c=0 → 它不在锁上，而是被调度饿死（core waiter）。
+        //   - task+0x1c=0 → 锁已经释放。如果 slot+0xf8 仍为 3，说明工作线程不是被锁挡住，
+        //     而是卡在 f_7000f40420 的普通 LDR test 循环里（main+0xf404a8）：宿主 clang
+        //     把循环里的普通 Guest load 当成 loop-invariant 提升到了循环外（LICM），
+        //     第一次读到 1 之后就永远读不到释放后的 0。runtime/cpu.h 已把 LDn 改成
+        //     relaxed 原子读来阻止这种提升；这条日志在修复后只应在真正的锁竞争时出现。
         const Cpu *oc = o->cur;
         int t1c = -1, sf8 = -1;
         if (oc && gfn == 0x7000f40420ull) {   // 只对 Job 任务体 f_7000f40420 解释 x20/x21
@@ -1767,8 +1781,32 @@ static int job_signal_event(uint64_t addr) {
 // 造成更隐蔽的数据竞争。这里只做诊断：每秒最多一条 [HLE_WARN]，打印 slot 状态、
 // task+0x1c 锁值/最后写入者、环形索引和任务名。下一次日志就能区分：
 //   - task+0x1c == 1 且最后写入者是别的线程 → 锁泄漏/持有者卡住；
-//   - task+0x1c == 0 → 锁已经释放，worker 只是没被调度（看 hang: core 段）。
+//   - task+0x1c == 0 且 f8 == 3 → 锁已经释放，但工作线程仍停在 f_7000f40420 的
+//     “普通 LDR 轮询”里没有重新读内存（宿主 clang -O1 的 LICM 把 Guest load 提升
+//     出了循环）。这不是调度问题；修复在 runtime/cpu.h：LDn 使用 relaxed 原子读，
+//     LLVM 不会提升 atomic load。下面的 [HLE_INFO] 会打印采样到的 worker 现场，
+//     修复生效后这组日志不应再持续出现。
 static uint64_t g_inflight_job, g_inflight_since_ms, g_inflight_log_ms;
+static uint32_t g_inflight_stuck3;   // 连续观察到 “f8=3 且 task+0x1c=0” 的秒数（见下）
+
+// 《健身环大冒险》适配：把最近一次异步抢占（ap_try 重定向到 kern_ap_stub）采样到的
+// owner 现场格式化成一行可读文本。ap_try 已经知道被中断线程的 Host RIP，这里用
+// rt_host_fn_guest/rt_host_fn_start 反查出 Guest 函数和函数内偏移。只用于停帧诊断，
+// 每秒最多调用一次（读两个原子标量；没有采样时直接返回，不做全模块扫描）。
+static void job_ap_owner_site(char *buf, size_t cap) {
+    uint32_t h = __atomic_load_n(&g_ap_last_owner, __ATOMIC_RELAXED);
+    uint64_t rip = __atomic_load_n(&g_ap_last_rip, __ATOMIC_RELAXED);
+    if (!rip) {
+        snprintf(buf, cap, "no asynchronous-preemption sample yet");
+        return;
+    }
+    uint64_t gfn = rt_host_fn_guest(rip);
+    uintptr_t hstart = rt_host_fn_start(rip);
+    char gs[96];
+    ldr_describe(gfn, gs, sizeof gs);
+    snprintf(buf, cap, "thread %#x host exe+%#llx at %s+%#llx", h, (unsigned long long)(rip - plat_exe_base()), gs,
+             (unsigned long long)(hstart ? rip - hstart : 0));
+}
 
 static void job_inflight_note(uint64_t job, uint32_t f8) {
     uint64_t now = plat_now_ms();
@@ -1776,6 +1814,7 @@ static void job_inflight_note(uint64_t job, uint32_t f8) {
         g_inflight_job = job;
         g_inflight_since_ms = now;
         g_inflight_log_ms = 0;
+        g_inflight_stuck3 = 0;
     }
     if (now - g_inflight_since_ms < 1000 || now - g_inflight_log_ms < 1000) return;
     g_inflight_log_ms = now;
@@ -1800,6 +1839,36 @@ static void job_inflight_note(uint64_t job, uint32_t f8) {
            "lock_owner=%#llx lock_pc=%s",
            (unsigned long long)(now - g_inflight_since_ms), (unsigned long long)job, f8, (unsigned long long)task,
            kb, t74, qcnt, (unsigned long long)qbase, c0, c4, t1c, (unsigned long long)(lreg ? low : 0), lpc_s);
+    // 《健身环大冒险》适配：f8=3 是 f_7000f40420 “刚写完准备取 task+0x1c 锁”的状态。
+    // 如果此时锁值已经是 0，说明工作线程不是被锁挡住，而是卡在普通的 LDR 轮询
+    // （main+0xf404a8）里：宿主编译器把这个循环不变的读提升到了循环外，锁释放后
+    // 它永远不会再读内存。runtime/cpu.h 的 LDn 已改为 relaxed 原子读来阻止提升。
+    // 只有连续 3 次（约 3 秒）采样都停在同一个状态才下结论：真正的锁竞争或慢任务
+    // 会让 f8 在一秒内变化，不会累积到 3。修复生效后这组 [HLE_INFO] 不应再出现。
+    if (!(task && f8 == 3 && t1c == 0)) {
+        g_inflight_stuck3 = 0;
+        return;
+    }
+    if (g_inflight_stuck3 < 3 && ++g_inflight_stuck3 < 3) return;
+    {
+        static uint64_t explained_job;
+        static uint32_t last_owner;
+        char site[192];
+        job_ap_owner_site(site, sizeof site);
+        uint32_t owner = __atomic_load_n(&g_ap_last_owner, __ATOMIC_RELAXED);
+        if (explained_job != job) {
+            explained_job = job;
+            rt_log("[HLE_INFO] job-watchdog: worker status f8=3 with task+0x1c=0: the worker is not "
+                   "waiting on the job lock; it spins in the plain-LDR test loop of f_7000f40420 "
+                   "(main+0xf404a8) without re-reading guest memory (host compiler LICM hoisted the "
+                   "load). runtime/cpu.h lifts LDn as relaxed atomic loads so the poll re-executes.");
+        }
+        if (last_owner != owner) {
+            last_owner = owner;
+            rt_log("[HLE_INFO] job-watchdog: %s; job=%#llx task=%#llx lock %#llx=0 slot f8=3", site,
+                   (unsigned long long)job, (unsigned long long)task, (unsigned long long)(task + 0x1c));
+        }
+    }
 }
 
 static void kern_job_poll(void) {

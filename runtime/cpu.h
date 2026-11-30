@@ -102,10 +102,40 @@ extern volatile int g_fnprof;
 void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
 #define FN_ENTER(a) do { if (__builtin_expect(g_fnprof, 0)) fnprof_hit(a, c->x[30], c->x[0]); } while (0)
 
-#define LD8(a)  (*(const u8a *)(uintptr_t)(a))
-#define LD16(a) (*(const u16u *)(uintptr_t)(a))
-#define LD32(a) (*(const u32u *)(uintptr_t)(a))
-#define LD64(a) (*(const u64u *)(uintptr_t)(a))
+// ---- 《健身环大冒险》适配：Guest 标量 load 改为 relaxed 原子读（修复 Job 工作线程停帧）----
+//
+// 问题现场（xc3.log 停帧转储）：
+//   - 主线程等 Job 完成事件，worker slot f8=3；
+//   - 工作线程 0x100c 占着 core 1、一直在跑，但 task+0x1c == 0（任务锁早已释放）；
+//   - 工作线程的 Host RIP 连续停在 main+0xf404a8（f_7000f40420 内的 test 循环）；
+//   - ex_spin_n < 1000（它并没有在 LDXR/STXR 循环里），也没有 “guest spin stuck” 警告。
+//
+// 该循环来自 Guest 的“先普通 LDR 轮询、再 LDXR/STXR 取锁”：
+//     while (*(u32 *)(task + 0x1c) == 1) { }      // 原始 ARM: ldr w9,[x8]; cmp w9,#1; b.eq
+//     ... ldxr/stxr 取锁 ...
+// 生成的 C 就是 `while (LD32(task + 0x1c) == 1);`。循环体只有一个普通内存读，没有调用、
+// 没有写、没有屏障，宿主编译器（clang -O1）的 LICM 会把“循环不变”的读提升到循环外：
+// 只要第一次读到 1（锁恰好被别的线程短暂持有），提升后的循环就永远不再访问内存，
+// 哪怕锁随后被释放（日志里 task+0x1c=0），工作线程也会永久空转，slot+0xf8 永远停在 3。
+//
+// 上游 xc3-recomp 依靠 tools/spin_waits.py 为每个自旋循环生成 `spin` 补丁，在回边插入
+// rt_spin_gate(...) 调用（调用会阻止 LICM）。《健身环大冒险》的生成产物没有补丁表
+// （生成的 patches.h 里 RT_PATCH_COUNT 为 0），因此这些回边没有被修补，普通的 LD32
+// 就会被提升。修改生成代码是禁止的，而且 CI 会重新生成；所以在这里把
+// Guest 标量 load 改成 relaxed 原子读：
+//   - LLVM 不会把 atomic load 提升出循环（monotonic 不是 isUnordered），每次轮询都会
+//     真实地重新读 Guest 内存，锁一释放循环就能退出；
+//   - x86-64 上 relaxed 原子读与普通 mov 完全同码（没有 lock 前缀、没有栅栏），
+//     RFA 的 Windows 构建不会多出任何指令；代价只是编译器不能再合并/提升这些读；
+//   - 只改 load 不改 store：自旋等待依赖的是“读重新执行”，而 store 本来就不会被提到
+//     循环外；保持普通写可以少一层优化限制。
+//
+// 注意：不能只把 u32u 声明成 volatile —— volatile 会禁止更多优化，而 relaxed 原子读
+// 的语义约束更小；也不能指望 -O1 下的 LICM 关闭（那会损失全部生成代码的性能）。
+#define LD8(a)  __atomic_load_n((const uint8_t *)(uintptr_t)(a), __ATOMIC_RELAXED)
+#define LD16(a) __atomic_load_n((const uint16_t *)(uintptr_t)(a), __ATOMIC_RELAXED)
+#define LD32(a) __atomic_load_n((const uint32_t *)(uintptr_t)(a), __ATOMIC_RELAXED)
+#define LD64(a) __atomic_load_n((const uint64_t *)(uintptr_t)(a), __ATOMIC_RELAXED)
 #define ST8(a, v)  (*(u8a *)(uintptr_t)(a) = (uint8_t)(v))
 #define ST16(a, v) (*(u16u *)(uintptr_t)(a) = (uint16_t)(v))
 #define ST32(a, v) (*(u32u *)(uintptr_t)(a) = (uint32_t)(v))
