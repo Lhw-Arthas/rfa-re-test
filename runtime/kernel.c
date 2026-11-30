@@ -1247,9 +1247,18 @@ static void dump_host_stack(uint32_t tid) {
         HMODULE m = NULL;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            (LPCWSTR)(uintptr_t)ctx.Rip, &m);
-        if (n < (int)sizeof line - 40)
+        if (n < (int)sizeof line - 120) {
             n += snprintf(line + n, sizeof line - (size_t)n, (uintptr_t)m == exe ? " exe+%#llx" : " %p",
                           (uintptr_t)m == exe ? (unsigned long long)(ctx.Rip - exe) : (unsigned long long)ctx.Rip);
+            // 《健身环大冒险》适配：把 lifted Host 代码反查成 Guest 函数，便于从同一份日志
+            // 直接知道主线程卡在 f_7000... 的哪一个函数（例如 f_40420 还是渲染回调）。
+            if ((uintptr_t)m == exe) {
+                uint64_t g = rt_host_fn_guest(ctx.Rip);
+                char gb[80];
+                if (g && n < (int)sizeof line - 100)
+                    n += snprintf(line + n, sizeof line - (size_t)n, " (~%s)", ldr_describe(g, gb, sizeof gb));
+            }
+        }
         DWORD64 base;
         PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(ctx.Rip, &base, NULL);
         if (!f) {   // a leaf function: the return address is on top of the stack
@@ -1310,7 +1319,7 @@ static void dbg_dump_guest_object(const char *tag, uint64_t obj, char *vs, size_
     // 只对 vtable 落在 Guest 模块地址范围内的对象做展开，避免把普通指针当对象。
     if (vt - 0x7000000000ull >= 0x40000000ull) return;
     uint32_t state18 = 0, lock1c = 0, f8 = 0, c118 = 0, lock120 = 0, cnt68 = 0, idxf4 = 0;
-    uint64_t arr70 = 0, task128 = 0, key130 = 0, key78 = 0, item0 = 0, itemvt = 0, itemcb = 0;
+    uint64_t arr70 = 0, task128 = 0, key130 = 0, key78 = 0;
     dbg_u32(obj + 0x18, &state18);
     dbg_u32(obj + 0x1c, &lock1c);
     dbg_u32(obj + 0x68, &cnt68);
@@ -1326,6 +1335,15 @@ static void dbg_dump_guest_object(const char *tag, uint64_t obj, char *vs, size_
     if (!dbg_string(key78, keybuf, (int)sizeof keybuf)) keybuf[0] = 0;
     char tk[96] = "";
     if (!dbg_string(key130, tk, (int)sizeof tk)) tk[0] = 0;
+    // 虚函数表关键槽：+0x8 是 Job Task::Execute（应指向 f_7000f40420），
+    // +0x98 是 f_41040 在“主线程内联执行 slot0”时调用的入口。
+    uint64_t v8 = 0, v10 = 0, v18 = 0, v98 = 0;
+    dbg_u64(vt + 0x8, &v8);
+    dbg_u64(vt + 0x10, &v10);
+    dbg_u64(vt + 0x18, &v18);
+    dbg_u64(vt + 0x98, &v98);
+    rt_log("%s   vtable +8=%s +10=%s +18=%s +98=%s", tag, ldr_describe(v8, vs, vcap),
+           ldr_describe(v10, vs, vcap), ldr_describe(v18, vs, vcap), ldr_describe(v98, vs, vcap));
     rt_log("%s obj=%#llx vt=%s state18=%u lock1c=%#x cnt68=%u arr70=%#llx key78=\"%s\"", tag,
            (unsigned long long)obj, ldr_describe(vt, vs, vcap), state18, lock1c, cnt68,
            (unsigned long long)arr70, keybuf);
@@ -1337,21 +1355,32 @@ static void dbg_dump_guest_object(const char *tag, uint64_t obj, char *vs, size_
     // 如果 +0x128 是当前任务，展开任务对象：vtable、+0x78 名字、+0xb0/+0xb8 条目队列，
     // 以及条目 vtable+0x10 的“业务回调”。下一行日志就能把工作线程真正执行的函数地址打出来。
     if (task128 && plat_mem_readable(task128, 0xc0)) {
-        uint64_t tvt = 0, tkey = 0, qb = 0;
-        uint32_t qcnt = 0;
+        uint64_t tvt = 0, tkey = 0, qb = 0, t58 = 0;
+        uint32_t qcnt = 0, tc0 = 0, tc4 = 0;
         dbg_u64(task128, &tvt);
         dbg_u64(task128 + 0x78, &tkey);
+        dbg_u64(task128 + 0x58, &t58);
         dbg_u32(task128 + 0xb0, &qcnt);
         dbg_u64(task128 + 0xb8, &qb);
+        dbg_u32(task128 + 0xc0, &tc0);
+        dbg_u32(task128 + 0xc4, &tc4);
         char tks[96] = "";
         if (!dbg_string(tkey, tks, (int)sizeof tks)) tks[0] = 0;
-        rt_log("%s   task vt=%s key=\"%s\" qcount=%u qbase=%#llx", tag, ldr_describe(tvt, vs, vcap), tks,
-               qcnt, (unsigned long long)qb);
-        if (qb && qcnt && plat_mem_readable(qb, 8) && dbg_u64(qb, &item0) && item0) {
-            dbg_u64(item0, &itemvt);
-            dbg_u64(itemvt + 0x10, &itemcb);
-            rt_log("%s   item0=%#llx itemvt=%s callback+0x10=%s", tag, (unsigned long long)item0,
-                   ldr_describe(itemvt, vs, vcap), ldr_describe(itemcb, vs, vcap));
+        rt_log("%s   task vt=%s key=\"%s\" qcount=%u qbase=%#llx batch58=%#llx ring c0=%u c4=%u", tag,
+               ldr_describe(tvt, vs, vcap), tks, qcnt, (unsigned long long)qb, (unsigned long long)t58, tc0, tc4);
+        // 把队列里的每个业务条目及其 vtable+0x10 回调都列出来。主线程如果卡在某一个
+        // RenderDisplay 条目里，这一组地址就是下一轮精读的范围；配合 x26（当前索引）
+        // 可以直接定位到具体条目。
+        if (qb && qcnt) {
+            uint32_t n = qcnt < 64 ? qcnt : 64;
+            for (uint32_t i = 0; i < n; i++) {
+                uint64_t it = 0, ivt = 0, icb = 0;
+                if (!dbg_u64(qb + 8ull * i, &it) || !it) continue;
+                dbg_u64(it, &ivt);
+                dbg_u64(ivt + 0x10, &icb);
+                rt_log("%s   item[%u]=%#llx itemvt=%s callback+0x10=%s", tag, i, (unsigned long long)it,
+                       ldr_describe(ivt, vs, vcap), ldr_describe(icb, vs, vcap));
+            }
         }
     }
     // 如果这个对象自己带 +0x70 数组（主线程等待的 Job 常是这种“worker slot”），列出前几项。
@@ -1394,7 +1423,13 @@ static void dbg_dump_wait_context(uint64_t waddr) {
 // 自旋锁诊断：在挂起转储里打印本线程最近连续 LDXR 的地址/次数，以及登记的最后加锁者。
 // 只对自旋次数足够大的线程打印，避免普通原子操作噪声。
 static void dbg_dump_excl_spin(const Cpu *c, char *d, size_t dcap) {
-    if (!c || c->ex_spin_n < 1000) return;
+    if (!c) return;
+    // 即使没有形成“连续 LDXR 自旋”，也打印本线程最后一次成功写入 1 的锁。
+    // 这能直接回答“obj+0x1c=1 到底是谁加的锁”，不需要等它进入 ldx 循环。
+    if (c->ex_lock_addr)
+        rt_log("hang:   last lock written by this thread: addr=%#llx val=%#llx", (unsigned long long)c->ex_lock_addr,
+               (unsigned long long)c->ex_lock_val);
+    if (c->ex_spin_n < 1000) return;
     uint32_t cur = 0;
     int cur_ok = dbg_u32(c->ex_spin_addr, &cur);
     rt_log("hang:   exclusive spin: %llu passes at %#llx current=%s%#x last_pc=%s", (unsigned long long)c->ex_spin_n,
@@ -1415,9 +1450,6 @@ static void dbg_dump_excl_spin(const Cpu *c, char *d, size_t dcap) {
     } else {
         rt_log("hang:   exclusive owner: no registration (lock value was not written as a nonzero 1 by stx)");
     }
-    if (c->ex_lock_addr)
-        rt_log("hang:   last lock written by this thread: addr=%#llx val=%#llx", (unsigned long long)c->ex_lock_addr,
-               (unsigned long long)c->ex_lock_val);
 }
 
 void kern_hang_dump(void) {
@@ -1442,6 +1474,10 @@ void kern_hang_dump(void) {
         rt_log("hang:   x19 %#llx x20 %#llx x21 %#llx x22 %#llx x23 %#llx x24 %#llx", (unsigned long long)c->x[19],
                (unsigned long long)c->x[20], (unsigned long long)c->x[21], (unsigned long long)c->x[22],
                (unsigned long long)c->x[23], (unsigned long long)c->x[24]);
+        // Job 的条目循环把“当前批次计数/环形队列索引”放在 x25/x26/x27；f_40420 在调用
+        // 业务回调前会把 x26 写进 Cpu，因此这三个寄存器能指出主线程正在处理第几个 item。
+        rt_log("hang:   x25 %#llx x26 %#llx x27 %#llx x28 %#llx", (unsigned long long)c->x[25],
+               (unsigned long long)c->x[26], (unsigned long long)c->x[27], (unsigned long long)c->x[28]);
         rt_log("hang:   pc %s", ldr_describe(c->pc, d, sizeof d));
         rt_log("hang:   lr %s", ldr_describe(c->x[30], d, sizeof d));
         uint64_t fp = c->x[29];
@@ -1461,6 +1497,27 @@ void kern_hang_dump(void) {
             dbg_dump_guest_object("hang:   x20", c->x[20], vs, sizeof vs);
             dbg_dump_guest_object("hang:   x21", c->x[21], vs, sizeof vs);
         }
+    }
+    // 列出所有“最后被 stx32 写 1、当前仍为非 0”的 Guest 锁，并把 owner 映射回线程句柄。
+    // 这能直接回答 slot+0x1c=1 是不是某个工作线程持有；如果 owner 是主线程自己，
+    // 说明是同一线程重入/自我等待，而不是 0x100d/0x100c。
+    rt_log("hang:   ---- guest locks currently held (stx32 value 1) ----");
+    for (int i = 0; i < EXCL_NOTE_N; i++) {
+        uint64_t a = __atomic_load_n(&g_excl_note[i].addr, __ATOMIC_ACQUIRE);
+        if (!a) continue;
+        uint32_t val = 0;
+        if (!dbg_u32(a, &val) || val == 0) continue;
+        uint64_t owner = __atomic_load_n(&g_excl_note[i].owner, __ATOMIC_RELAXED);
+        uint64_t pc = __atomic_load_n(&g_excl_note[i].pc, __ATOMIC_RELAXED);
+        RtThread *ot = (RtThread *)(uintptr_t)owner, *found = NULL;
+        for (RtThread *x = g_all; x; x = x->all)
+            if (x == ot) { found = x; break; }
+        rt_log("hang:   lock %#llx value=%#x owner=%s pc=%s", (unsigned long long)a, val,
+               found ? "guest thread" : "host/unknown", ldr_describe(pc, d, sizeof d));
+        if (found)
+            rt_log("hang:   lock owner thread %#x p%d state=%s last_svc=%#x at %s", found->handle, found->prio,
+                   (unsigned)found->st < S_N ? s_name[found->st] : "?", found->last_svc,
+                   ldr_describe(found->last_svc_pc, d, sizeof d));
     }
     unlock();
 }
@@ -1528,10 +1585,28 @@ static void kern_job_poll(void) {
     int logit = !last_log_ms || now - last_log_ms >= 1000;
     if (logit) last_log_ms = now;
     if (job_signal_event(waddr)) {
-        if (logit)
+        if (logit) {
+            // 同时打印该 slot 当前 task 的名字和条目队列状态：如果 qcount 很大或是
+            // RenderDisplay::draw(Middle)，主线程被唤醒后会亲自进入这个任务的条目循环；
+            // 下一次停帧就可以把这个任务和新的主线程卡住位置对应起来。
+            uint64_t task = 0, key = 0, qbase = 0;
+            uint32_t qcnt = 0, c0 = 0, c4 = 0;
+            char keybuf[96] = "";
+            dbg_u64(job + 0x128, &task);
+            if (task) {
+                dbg_u64(task + 0x78, &key);
+                dbg_u32(task + 0xb0, &qcnt);
+                dbg_u64(task + 0xb8, &qbase);
+                dbg_u32(task + 0xc0, &c0);
+                dbg_u32(task + 0xc4, &c4);
+                if (!dbg_string(key, keybuf, (int)sizeof keybuf)) keybuf[0] = 0;
+            }
             rt_log("[HLE_WARN] job-watchdog: job %#llx worker is idle (f8=0, q118=0) but completion event %#llx "
                    "was never signalled; injected LightEvent signal (XC3_JOB_RESCUE=0 disables)",
                    (unsigned long long)job, (unsigned long long)waddr);
+            rt_log("[HLE_INFO] job-watchdog: slot task=%#llx key=\"%s\" qcount=%u qbase=%#llx ring c0=%u c4=%u",
+                   (unsigned long long)task, keybuf, qcnt, (unsigned long long)qbase, c0, c4);
+        }
     }
 }
 
@@ -1684,6 +1759,10 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
     // 游戏自建线程（例如日志里的 0x100c）而不是进程主线程，也能一眼看到它的等待对象、
     // PC/LR 和 Guest 调用链。
     if (dump_no == 1) kern_hang_dump();
+    // 后续每次停帧采样再抓一次主线程的 Host 调用栈：如果主线程卡在 Guest 函数内部，
+    // 第一帧的 hang 转储可能已经过去很久；连续两次 top RIP 与 Guest 反查地址相同，
+    // 就能确认它是在哪个 lifted 函数里自旋，而不是等待某个 LightEvent。
+    if (dump_no > 1 && m) dump_host_stack(__atomic_load_n(&m->tid, __ATOMIC_RELAXED));
     // 前两次附带主线程的 Guest 调用链；后续只打采样行，避免刷屏。
     if (dump_no <= 2 && mc) kern_backtrace(mc);
 }

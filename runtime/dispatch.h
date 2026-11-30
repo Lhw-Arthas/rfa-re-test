@@ -37,6 +37,10 @@ void rt_dispatch_init(const RtModule *mods, int count);
 // The host function for a guest address, or NULL when nothing is there. Does not run guest code.
 GuestFn rt_dispatch_lookup(uint64_t pc);
 
+// 《健身环大冒险》适配：把 lifted 代码里的 Host RIP 反查成最接近的 Guest 函数起始地址。
+// 仅用于停帧/挂起诊断（runtime/kernel.c 的 dump_host_stack），不在热路径使用。
+uint64_t rt_host_fn_guest(uint64_t rip);
+
 // "0x7000001234 (main+0x1234)" for a guest address inside a module, else the bare address. Returns buf.
 const char *rt_guest_name(uint64_t pc, char *buf, int size);
 

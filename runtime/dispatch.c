@@ -171,6 +171,26 @@ GuestFn rt_dispatch_lookup(uint64_t pc) {
     return g_ready ? host_lookup(pc) : NULL;
 }
 
+// ---- 《健身环大冒险》适配：Host RIP -> Guest 函数起始地址的反向查询 ----
+// 停帧时 dump_host_stack 只能给出 exe+0x...，无法知道主线程到底停在哪个 f_7000... 函数里。
+// 这里扫描所有模块的函数表，找出“起始 Host 地址不高于 rip、且最接近”的 Guest 函数。
+// 生成的函数通常按 Guest 地址顺序排布，因此这个最近下界对定位当前函数足够用；
+// 只有挂起诊断会调用，O(函数总数) 一次，不在热路径。
+uint64_t rt_host_fn_guest(uint64_t rip) {
+    uint64_t best_guest = 0, best_host = 0;
+    for (int i = 0; i < g_nmods; i++) {
+        const RtModule *m = g_mods[i];
+        for (uint64_t k = 0; k < m->count; k++) {
+            uint64_t h = (uint64_t)(uintptr_t)m->fns[k];
+            if (h <= rip && h >= best_host) {
+                best_host = h;
+                best_guest = m->addrs[k];
+            }
+        }
+    }
+    return best_guest;
+}
+
 __attribute__((noinline, noreturn, cold)) static void dispatch_fail(Cpu *c) {
     char at[64], lr[64];
     uint64_t pc = c->pc;
