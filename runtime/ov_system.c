@@ -486,7 +486,16 @@ static void ov_account_initialize(Cpu *c) {
 // bool TryOpenPreselectedUser(UserHandle *out)
 static void ov_open_user(Cpu *c) {
     UserHandle *out = arg_p(c, 0);
-    if (!out) rt_fatal("nn::account::TryOpenPreselectedUser: null handle");
+    // 《健身环大冒险》适配：输出指针判空。以前这里直接 rt_fatal，但玩家选择/账号切换
+    // 流程里 SDK 或游戏有可能用 NULL 探测“是否有预选用户”；返回 false 让调用方走
+    // “没有预选用户”的分支，比整局崩溃更安全。
+    if (!out) {
+        static volatile int32_t once;
+        if (plat_xadd32(&once, 1) < 4)
+            rt_log("[HLE_WARN] nn::account::TryOpenPreselectedUser: null UserHandle -> false");
+        ret_x(c, 0);
+        return;
+    }
     plat_mutex_lock(&account_lock);
     load_uid();
     int ok = 0;
@@ -559,18 +568,96 @@ static void ov_open_user_uid(Cpu *c) {
     ret_x(c, ok ? 0 : ACCOUNT_R_INVALID);
 }
 
-// Result ListAllUsers(int *count, Uid *out, int max)
-static void ov_list_users(Cpu *c) {
+// 《健身环大冒险》适配：用户列表接口的公共实现。
+//   ListAllUsers / ListOpenUsers / ListQualifiedUsers 的参数与语义完全一致：
+//     Result f(int *out_count, Uid *out_uids, int max_uids)
+//   离线运行时只有一个本地用户，因此三个接口都返回 1 个用户：
+//     - out_uids && max_uids > 0：out_uids[0] = 本地 Uid，其余槽位清零。
+//       Switch 一个账号最多保存 8 个用户，这里把 max 截到 8，防止调用方传入异常大的 max
+//       时对 guest 内存越界写；
+//     - *out_count 只在 out_count 非空时才写。玩家账号选择界面实际调用
+//       ListQualifiedUsers 时传入了 x0 = NULL（崩溃日志），SDK 自带实现会在成功路径末尾
+//       无条件 ST32 到 x0（gen/sdk/sdk_0005.c f_7002d11140 的 L_7002d112bc），这是第一个
+//       危险点；
+//     - 所有输出指针都判空，返回 ResultSuccess(0)。
+//
+// 更根本的原因：SDK 自带的 account 客户端实现依赖 nn::account::Initialize 创建的内部
+// 服务客户端对象（sdk 数据区 0x7003dfb128）。本运行时的 Initialize 是宿主 stub
+// （ov_account_initialize），该指针从未被赋值，于是 SDK 实现一进入就 `LD64(0)`——
+// 崩溃日志里“读取地址 0、x0 = 0”正是这一步（x0 此时是对象指针，不是 out_count）。
+// 所以这些客户端接口必须整体由宿主实现接管，不能只依赖判空。
+static void list_users(Cpu *c, const char *name) {
     int32_t *count = arg_p(c, 0);
     Uid *out = arg_p(c, 1);
     int32_t max = (int32_t)arg_x(c, 2);
-    if (!count) { ret_x(c, ACCOUNT_R_INVALID); return; }
     plat_mutex_lock(&account_lock);
     load_uid();
-    *count = 1;
-    if (out && max > 0) out[0] = local;
+    if (out && max > 0) {
+        int32_t n = max > 8 ? 8 : max;
+        out[0] = local;
+        for (int32_t i = 1; i < n; i++) memset(&out[i], 0, sizeof out[i]);
+    }
+    if (count) *count = 1;
     plat_mutex_unlock(&account_lock);
+    static volatile int32_t logs;   // 三个接口共用计数，玩家选择界面反复调用也不会刷屏
+    if (plat_xadd32(&logs, 1) < 8)
+        rt_log("[HLE_INFO] nn::account::%s -> 1 user (out_uids=%p, max_uids=%d, out_count=%s)", name,
+               (void *)out, max, count ? "set" : "NULL");
     ret_x(c, 0);
+}
+
+// Result ListAllUsers(int *count, Uid *out, int max)
+static void ov_list_users(Cpu *c) { list_users(c, "ListAllUsers"); }
+// Result ListQualifiedUsers(int *count, Uid *out, int max): 玩家账号选择界面使用
+static void ov_list_qualified_users(Cpu *c) { list_users(c, "ListQualifiedUsers"); }
+// Result ListOpenUsers(int *count, Uid *out, int max)
+static void ov_list_open_users(Cpu *c) { list_users(c, "ListOpenUsers"); }
+
+// Result GetUserCount(int *out): 始终 1 个本地用户；out 判空。
+static void ov_user_count(Cpu *c) {
+    int32_t *out = arg_p(c, 0);
+    plat_mutex_lock(&account_lock);
+    load_uid();   // 与 Initialize 一样，确保本地账号已生成后再报数
+    plat_mutex_unlock(&account_lock);
+    if (out) *out = 1;
+    static volatile int32_t logs;
+    if (plat_xadd32(&logs, 1) < 4)
+        rt_log("[HLE_INFO] nn::account::GetUserCount -> 1 (out=%p)", (void *)out);
+    ret_x(c, 0);
+}
+
+// Result IsUserRegistrationRequestPermitted(bool *out): 离线运行时没有系统账号注册界面，
+// 返回 false（未许可）。输出指针判空——绝不写 0 地址。
+static void ov_registration_permitted(Cpu *c) {
+    uint8_t *out = arg_p(c, 0);
+    if (out) *out = 0;
+    static volatile int32_t logs;
+    if (plat_xadd32(&logs, 1) < 4)
+        rt_log("[HLE_INFO] nn::account::IsUserRegistrationRequestPermitted -> false (offline)");
+    ret_x(c, 0);
+}
+
+// Result LoadProfileImage(size_t *out_size, void *out, size_t size, const Uid &uid):
+// 玩家账号选择界面会读取用户头像 JPEG。这里返回“没有头像”（*out_size = 0）并成功：
+//   - 空数据是安全的合法结果，游戏会按“无头像”走默认表现；写入截断/伪造的 JPEG
+//     反而可能让游戏内置解码器报错甚至断言；
+//   - out_size 判空（SDK 允许先传 out = NULL、size = 0 查询尺寸）；
+//   - out 缓冲区本轮不写：out_size = 0 时调用方不应读取它。
+static void ov_profile_image(Cpu *c) {
+    size_t *out_size = arg_p(c, 0);
+    if (out_size) *out_size = 0;
+    static volatile int32_t logs;
+    if (plat_xadd32(&logs, 1) < 4)
+        rt_log("[HLE_INFO] nn::account::LoadProfileImage -> 0-byte image (ResultSuccess)");
+    ret_x(c, 0);
+}
+
+// void Finalize(): 与 Initialize 配对。SDK 实现会销毁内部服务客户端对象，而该对象在
+// 本运行时里从未创建（Initialize 也是宿主 stub），因此必须一并接管为安全的空操作。
+static void ov_account_finalize(Cpu *c) {
+    (void)c;
+    static volatile int32_t once;
+    if (plat_xadd32(&once, 1) < 2) rt_log("[HLE_INFO] nn::account::Finalize (no-op)");
 }
 
 // Result GetLastOpenedUser(Uid *out)
@@ -1267,6 +1354,16 @@ HOST_OVERRIDE("_ZN2nn7account16GetUserExistenceEPbRKNS0_3UidE", ov_user_existenc
 HOST_OVERRIDE("_ZN2nn7account11GetNicknameEPNS0_8NicknameERKNS0_3UidE", ov_nickname);
 HOST_OVERRIDE("_ZN2nn7account8OpenUserEPNS0_10UserHandleERKNS0_3UidE", ov_open_user_uid);
 HOST_OVERRIDE("_ZN2nn7account12ListAllUsersEPiPNS0_3UidEi", ov_list_users);
+// 《健身环大冒险》适配：玩家账号选择界面。ListQualifiedUsers 是本次崩溃的入口
+// （sdk+0x355f1c 的 GetNpadControllerColor 修复后，游戏进入玩家选择界面时调用）。
+// 见上方 list_users 的说明：SDK 自带实现既会无条件写 *out_count（游戏传入 NULL），
+// 又会解引用从未创建的内部服务客户端对象。
+HOST_OVERRIDE("_ZN2nn7account18ListQualifiedUsersEPiPNS0_3UidEi", ov_list_qualified_users);
+HOST_OVERRIDE("_ZN2nn7account13ListOpenUsersEPiPNS0_3UidEi", ov_list_open_users);
+HOST_OVERRIDE("_ZN2nn7account12GetUserCountEPi", ov_user_count);
+HOST_OVERRIDE("_ZN2nn7account34IsUserRegistrationRequestPermittedEPb", ov_registration_permitted);
+HOST_OVERRIDE("_ZN2nn7account16LoadProfileImageEPmPvmRKNS0_3UidE", ov_profile_image);
+HOST_OVERRIDE("_ZN2nn7account8FinalizeEv", ov_account_finalize);
 HOST_OVERRIDE("_ZN2nn7account44EnsureNetworkServiceAccountIdTokenCacheAsyncEPNS0_12AsyncContextERKNS0_10UserHandleE", ov_no_nsa);
 HOST_OVERRIDE("_ZN2nn7account17GetLastOpenedUserEPNS0_3UidE", ov_last_user);
 HOST_OVERRIDE("_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE", ov_no_nsa);
