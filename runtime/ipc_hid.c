@@ -206,6 +206,22 @@ typedef struct {
 static HidState g_hid = {.style_set = HID_STYLE_JOY_DUAL, .joy_assignment_mode = {0u, 0u}};
 static PlatMutex g_lock = PLAT_MUTEX_INIT;
 
+// 《健身环大冒险》适配：NpadStyleSetUpdateEvent 的服务端可写句柄。
+//
+// AcquireNpadStyleSetUpdateEventHandle（cmd 106）返回给客户端的是 KReadableEvent；
+// 服务端必须保留同一个 Event 对象的**可写句柄**，否则无法在之后通知“手柄样式变了”。
+// Switch 的 nn::hid 客户端状态机在 SetNpadJoyAssignmentModeSingle/Dual 之后等待
+// 这个事件确认新的 style；旧实现创建事件后立刻关闭可写句柄，事件永远不会再被
+// signal，客户端判定拆分超时，于是立刻 SetDual 回滚，下一帧再 SetSingle —— 形成
+// 日志里每帧交替的乒乓死循环，并导致每帧重建共享内存、掉到约 10 FPS。
+//
+// 这里按客户端 Acquire 次数保存最多 8 个可写句柄（单机 Ring Fit 通常只会 acquire
+// Player1/Player2 两个）；模式切换时按顺序全部 signal。句柄满时关闭最旧的一个
+// （关闭可写句柄不会影响客户端仍持有的可读句柄，Event 的 refs 还在）。
+#define HID_STYLE_EVENT_MAX 8u
+static uint32_t g_style_event[HID_STYLE_EVENT_MAX];
+static unsigned g_style_event_n;   // 受 g_lock 保护
+
 // 《健身环大冒险》适配：Single 模式判定。必须在 g_lock 下读时才用这个版本。
 static int hid_split_active_locked(void) {
     return g_hid.joy_assignment_mode[HID_NPAD_ID_PLAYER1] == 1 &&
@@ -691,6 +707,26 @@ static void hid_repair_npad_state(const char *why) {
            "(%s): styles %#x/%#x -> %#x/%#x", why, s1, s2, a1, a2);
 }
 
+// 《健身环大冒险》适配：模式切换后通知所有已 Acquire 的 NpadStyleSetUpdateEvent。
+//
+// 在 g_lock 内直接 signal：HID 侧只允许 g_lock -> 内核 G 的锁序（内核代码不会回头
+// 拿 g_lock），这样不会与 hid_return_style_event 替换/关闭旧事件的路径竞争，
+// 避免“刚复制出旧句柄、另一线程就把它关闭”导致 kern_event_signal 报错。
+// 没有客户端 acquire 过事件时是空操作。
+static void hid_signal_style_update(const char *why) {
+    unsigned n;
+    plat_mutex_lock(&g_lock);
+    n = g_style_event_n;
+    for (unsigned i = 0; i < n; i++) kern_event_signal(g_style_event[i]);
+    plat_mutex_unlock(&g_lock);
+    if (n) {
+        // 乒乓修复后这里可能每帧触发；只打印前 12 次，之后静默 signal。
+        static volatile int32_t logs;
+        if (plat_xadd32(&logs, 1) <= 12)
+            rt_log("[HLE_INFO] hid: signalled %u NpadStyleSetUpdateEvent(s) after %s", n, why);
+    }
+}
+
 // 《健身环大冒险》适配：处理游戏设置的 Joy-Con 分配模式，并真正切换共享内存条目。
 //
 // 最新日志（第 342-344 行）证明游戏启动外设检测后主动调用：
@@ -707,41 +743,74 @@ static void hid_repair_npad_state(const char *why) {
 // 由 g_hid.joy_assignment_mode[0/1] 返回 1/1 或 0/0，二者严格一致。
 static void hid_set_joy_assignment(uint32_t mode, const char *why) {
     if (mode > 1) mode = 1;
+    int handheld = ov_handheld();
+    int rebuilt = 0;
+    uint32_t old0, old1, s1 = 0, s2 = 0;
+
     plat_mutex_lock(&g_lock);
-    uint32_t old0 = g_hid.joy_assignment_mode[HID_NPAD_ID_PLAYER1];
-    uint32_t old1 = g_hid.joy_assignment_mode[HID_NPAD_ID_PLAYER2];
+    old0 = g_hid.joy_assignment_mode[HID_NPAD_ID_PLAYER1];
+    old1 = g_hid.joy_assignment_mode[HID_NPAD_ID_PLAYER2];
     __atomic_store_n(&g_hid.joy_assignment_mode[HID_NPAD_ID_PLAYER1], mode, __ATOMIC_RELAXED);
     __atomic_store_n(&g_hid.joy_assignment_mode[HID_NPAD_ID_PLAYER2], mode, __ATOMIC_RELAXED);
 
     uint8_t *p = g_hid.shared;
-    uint32_t s1 = 0, s2 = 0;
     if (p) {
-        if (ov_handheld()) {
+        s1 = hid_peek32(p, hid_pad_style_offset(HID_NPAD_ID_PLAYER1));
+        s2 = hid_peek32(p, hid_pad_style_offset(HID_NPAD_ID_PLAYER2));
+        if (handheld) {
             // 掌机模式没有 Player1/Player2 拆分；只更新 Handheld 条目的模式字段。
             uint8_t *e = hid_active_entry(p);
             hid_poke32(e, 0x04, mode);
-        } else if (mode == 1) {
-            hid_fill_joy_left_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER1));
-            hid_fill_joy_right_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER2));
         } else {
-            hid_fill_joy_dual_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER1));
-            hid_clear_pad_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER2));
+            // 《健身环大冒险》适配（乒乓修复）：先检查目标样式是否已经就位。
+            // 如果游戏重复调用同一个 Set 命令（日志里的每帧 SetSingle/SetDual 乒乓），
+            // 绝不能再次 hid_fill_joy_*_entry —— 那会重置 joy_left/joy_right Lifo 的
+            // sampling_number，并让 125 Hz 采样线程的输入刚写入就被清掉，造成每帧
+            // 重建整页共享内存和约 10 FPS 的卡顿。只有样式确实不匹配时才重建。
+            int styles_ok = mode == 1 ? (s1 == HID_STYLE_JOY_LEFT && s2 == HID_STYLE_JOY_RIGHT)
+                                      : (s1 == HID_STYLE_JOY_DUAL && s2 == 0);
+            if (!styles_ok) {
+                if (mode == 1) {
+                    hid_fill_joy_left_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER1));
+                    hid_fill_joy_right_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER2));
+                } else {
+                    hid_fill_joy_dual_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER1));
+                    hid_clear_pad_entry(hid_pad_entry(p, HID_NPAD_ID_PLAYER2));
+                }
+                rebuilt = 1;
+                s1 = hid_peek32(p, hid_pad_style_offset(HID_NPAD_ID_PLAYER1));
+                s2 = hid_peek32(p, hid_pad_style_offset(HID_NPAD_ID_PLAYER2));
+            }
         }
-        s1 = hid_peek32(p, hid_pad_style_offset(HID_NPAD_ID_PLAYER1));
-        s2 = hid_peek32(p, hid_pad_style_offset(HID_NPAD_ID_PLAYER2));
     }
     plat_mutex_unlock(&g_lock);
 
-    if (ov_handheld()) {
-        rt_log("[HLE_INFO] hid: %s -> NpadJoyAssignmentMode=%u (handheld); shared-memory Handheld entry updated "
-               "(was %u/%u)", why, mode, old0, old1);
+    // 关键：无论样式是否已经就位，每次 SetSingle/SetDual 都要 signal 一次
+    // NpadStyleSetUpdateEvent。客户端的 nn::hid 状态机靠这个事件确认分配模式
+    // 已经生效；旧实现从不 signal，所以它在 SetSingle 后等不到通知，立刻
+    // SetDual 回滚，下一帧再试，形成日志第 531-565 行的乒乓死循环。
+    hid_signal_style_update(why);
+
+    // 日志限流：SetSingle / SetDual 各只打印前 12 次，之后完全静默（事件仍然
+    // 正常 signal，模式仍然正常切换）。这样乒乓即使尚未完全停止，也不会刷屏。
+    static volatile int32_t single_logs, dual_logs;
+    int logit = mode ? (plat_xadd32(&single_logs, 1) <= 12) : (plat_xadd32(&dual_logs, 1) <= 12);
+    if (!logit) return;
+
+    const char *action = !p ? "shared memory not allocated; mode recorded"
+                       : handheld ? "Handheld assignment field updated"
+                       : rebuilt ? "rebuilt shared-memory entries + Lifos"
+                                 : "already in mode; kept shared memory/Lifo sampling";
+    if (handheld) {
+        rt_log("[HLE_INFO] hid: %s -> NpadJoyAssignmentMode=%u (handheld; %s; was %u/%u)", why, mode, action,
+               old0, old1);
         return;
     }
     rt_log("[HLE_INFO] hid: %s -> Player1/Player2 assignment=%u/%u (%s); shared-memory style_tag=%#x/%#x "
-           "(was %u/%u)", why, mode, mode,
+           "(%s; was %u/%u)", why, mode, mode,
            mode ? "Single: P1=JoyLeft(0x8) + P2=JoyRight(0x10)"
                 : "Dual: P1=JoyDual(0x4), P2=none",
-           s1, s2, old0, old1);
+           s1, s2, action, old0, old1);
 }
 
 // sdk 模块 GOT 槽 0x11E4468 的替换函数。
@@ -1195,6 +1264,7 @@ static void hid_log_once_value(volatile int32_t *flag, const char *fmt, uint32_t
 
 // OutCopyHandle<KReadableEvent>：创建一个可读事件，先 signal 一次，保证客户端第一次 Wait 立即返回。
 // 返回的是 copy handle（rs->copy）；服务侧的可写句柄随即关闭，事件对象由客户端的可读句柄持有。
+// 只适用于“之后不需要再通知”的事件（例如 AcquireXpadIdEventHandle）。
 static void hid_return_event(IpcResponse *rs, const char *what) {
     uint32_t hw = kern_event_new();
     kern_event_signal(hw);
@@ -1202,6 +1272,41 @@ static void hid_return_event(IpcResponse *rs, const char *what) {
     kern_handle_close(hw);
     rs->copy[rs->ncopy++] = hr;
     rt_log("[HLE_INFO] hid: %s -> event handle=%#x (signaled once)", what, hr);
+}
+
+// 《健身环大冒险》适配：AcquireNpadStyleSetUpdateEventHandle 专用。
+//
+// 与 hid_return_event 的区别：服务端必须**保留可写句柄**。Switch 的 nn::hid
+// 客户端在 SetNpadJoyAssignmentModeSingle/Dual 之后等待这个事件确认新样式；
+// 如果服务端创建完就关闭可写句柄，事件永远停在初始的 signalled 状态、之后再也
+// 无法被唤醒，客户端会判定拆分超时并回滚，形成日志里的 SetSingle/SetDual 乒乓。
+// 这里把可写句柄存进 g_style_event[]，模式切换时由 hid_signal_style_update()
+// 逐个 kern_event_signal。初始仍 signal 一次，客户端第一次 Wait 不会阻塞。
+static void hid_return_style_event(IpcResponse *rs) {
+    uint32_t hw = kern_event_new();
+    kern_event_signal(hw);
+    uint32_t hr = kern_event_readable(hw);
+
+    uint32_t old = 0;
+    unsigned slots;
+    plat_mutex_lock(&g_lock);
+    if (g_style_event_n >= HID_STYLE_EVENT_MAX) {
+        old = g_style_event[0];
+        memmove(g_style_event, g_style_event + 1, (HID_STYLE_EVENT_MAX - 1) * sizeof g_style_event[0]);
+        g_style_event_n = HID_STYLE_EVENT_MAX - 1;
+    }
+    g_style_event[g_style_event_n++] = hw;
+    slots = g_style_event_n;
+    plat_mutex_unlock(&g_lock);
+    // 只关闭服务端的旧可写句柄；客户端仍持有的可读句柄引用着同一个 Event，
+    // refs 不会归零，因此关闭旧句柄不会让客户端的句柄失效。
+    if (old) kern_handle_close(old);
+
+    rs->copy[rs->ncopy++] = hr;
+    static volatile int32_t logs;
+    if (plat_xadd32(&logs, 1) <= 8)
+        rt_log("[HLE_INFO] hid: AcquireNpadStyleSetUpdateEventHandle -> read handle=%#x "
+               "(writable kept; %u slot(s); mode changes will signal it)", hr, slots);
 }
 
 // OutCopyHandle<KSharedMemory>：返回一个 KERN_TMEM 包装对象，addr 指向真正的 HID 共享内存。
@@ -1371,7 +1476,9 @@ void hid_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
         return;
     }
     case 106:   // AcquireNpadStyleSetUpdateEventHandle -> OutCopyHandle<KReadableEvent>
-        hid_return_event(rs, "AcquireNpadStyleSetUpdateEventHandle");
+        // 必须保留可写句柄：SetNpadJoyAssignmentModeSingle/Dual 之后用它 signal，
+        // 否则 nn::hid 客户端等不到样式变更事件，会回滚成 SetDual 乒乓。
+        hid_return_style_event(rs);
         return;
     case 107:   // DisconnectNpad
         return;
