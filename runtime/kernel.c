@@ -127,6 +127,38 @@ static RtThread *g_all, *g_wait, *g_main;
 static uint64_t g_next_id = 0x51, g_wseq, g_created;
 static uint64_t g_main_stack;
 
+// ---- 《健身环大冒险》适配：Guest 自旋锁持有者登记表 ----
+// gen/main 的 Job 工作线程在 f_7000f40420 里用 Guest LDXR/STXR 自旋锁保护任务队列
+// （任务对象 +0x1c、Job/Worker 对象 +0x120 等）。这些自旋不经过任何 SVC，停帧日志里只会看到
+// 工作线程“一直在跑”。cpu.h 的 stx32 在成功写入非零值时调用这里，把一个 64 项的直接映射表
+// 更新为“地址 -> 最后持有者线程/PC”。不拿 G 锁、只做原子写，允许并发，仅用于诊断读取。
+#define EXCL_NOTE_N 64
+typedef struct ExclNote {
+    uint64_t addr;
+    uint64_t owner;   // 指向 RtThread 的裸指针（诊断时再映射成 handle）
+    uint64_t pc;      // 写入锁时的 Guest PC（Cpu->pc，可能停留在上一次间接调用处）
+} ExclNote;
+static ExclNote g_excl_note[EXCL_NOTE_N];
+
+void kern_excl_note(uint64_t addr, uint64_t owner, uint64_t pc) {
+    // 地址低位做索引；不同地址碰撞时后写覆盖先写。先写 owner/pc，最后 release 写 addr，
+    // 这样读取端只在 addr 匹配时采信 owner/pc。
+    unsigned i = (unsigned)((addr >> 2) & (EXCL_NOTE_N - 1));
+    __atomic_store_n(&g_excl_note[i].owner, owner, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_excl_note[i].pc, pc, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_excl_note[i].addr, addr, __ATOMIC_RELEASE);
+}
+
+// 查询某个自旋地址最后被哪个 Guest 线程写入非零锁值。诊断代码在持有 G 时调用。
+static int excl_note_lookup(uint64_t addr, uint64_t *owner, uint64_t *pc) {
+    unsigned i = (unsigned)((addr >> 2) & (EXCL_NOTE_N - 1));
+    uint64_t a = __atomic_load_n(&g_excl_note[i].addr, __ATOMIC_ACQUIRE);
+    if (a != addr) return 0;
+    *owner = __atomic_load_n(&g_excl_note[i].owner, __ATOMIC_RELAXED);
+    *pc = __atomic_load_n(&g_excl_note[i].pc, __ATOMIC_RELAXED);
+    return 1;
+}
+
 static void lock(void) { plat_mutex_lock(&G); }
 static void unlock(void) { plat_mutex_unlock(&G); }
 
@@ -1236,10 +1268,162 @@ static void dump_host_stack(uint32_t tid) {
 static void dump_host_stack(uint32_t tid) { (void)tid; }
 #endif
 
+// ---- 《健身环大冒险》适配：Guest 内存/对象的安全读取与字符串提取 ----
+// 停帧/挂起诊断会在 Guest 正在运行时读取它的堆对象，任何一次读取都必须先确认宿主可读，
+// 否则会触发访问异常。下面的函数只用于日志，失败时返回 0，不修改 Guest 内存。
+static int dbg_u32(uint64_t a, uint32_t *out) {
+    if (!plat_mem_readable(a, 4)) return 0;
+    *out = __atomic_load_n((const uint32_t *)(uintptr_t)a, __ATOMIC_RELAXED);
+    return 1;
+}
+
+static int dbg_u64(uint64_t a, uint64_t *out) {
+    if (!plat_mem_readable(a, 8)) return 0;
+    *out = __atomic_load_n((const uint64_t *)(uintptr_t)a, __ATOMIC_RELAXED);
+    return 1;
+}
+
+// 从 Guest 地址读一个以 NUL 结尾的可打印 ASCII 字符串。返回长度；0 表示不是字符串。
+// 只接受 0x20..0x7e，避免把二进制对象/UTF-8 误当成名字刷进日志。
+static int dbg_string(uint64_t a, char *out, int cap) {
+    if (!a || cap < 2 || !plat_mem_readable(a, 1)) return 0;
+    int n = 0;
+    while (n < cap - 1 && plat_mem_readable(a + (uint64_t)n, 1)) {
+        char ch = *(const char *)(uintptr_t)(a + (uint64_t)n);
+        if (!ch) break;
+        if ((unsigned char)ch < 0x20 || (unsigned char)ch > 0x7e) return 0;
+        out[n++] = ch;
+    }
+    out[n] = 0;
+    return n >= 2 ? n : 0;   // 单字符/空串可能是误判，不用
+}
+
+// 打印一个 Guest 对象的常见字段。字段偏移来自 gen/main 的 Job/Worker 类：
+//   +0x00 vtable, +0x18 state, +0x1c spinlock, +0x68 worker/job count, +0x70 array,
+//   +0x78 key string, +0x8c/+0x8d mode bytes, +0xf4 index, +0xf8 status,
+//   +0x118 queued task count, +0x120 submit lock, +0x128 current task, +0x130 task key。
+// 只打印这个对象读得通的字段；不是 Job 对象时会显示成一组无关值，但不会崩溃。
+static void dbg_dump_guest_object(const char *tag, uint64_t obj, char *vs, size_t vcap) {
+    if (!plat_mem_readable(obj, 0x18)) return;
+    uint64_t vt = 0;
+    if (!dbg_u64(obj, &vt)) return;
+    // 只对 vtable 落在 Guest 模块地址范围内的对象做展开，避免把普通指针当对象。
+    if (vt - 0x7000000000ull >= 0x40000000ull) return;
+    uint32_t state18 = 0, lock1c = 0, f8 = 0, c118 = 0, lock120 = 0, cnt68 = 0, idxf4 = 0;
+    uint64_t arr70 = 0, task128 = 0, key130 = 0, key78 = 0, item0 = 0, itemvt = 0, itemcb = 0;
+    dbg_u32(obj + 0x18, &state18);
+    dbg_u32(obj + 0x1c, &lock1c);
+    dbg_u32(obj + 0x68, &cnt68);
+    dbg_u64(obj + 0x70, &arr70);
+    dbg_u64(obj + 0x78, &key78);
+    dbg_u32(obj + 0xf4, &idxf4);
+    dbg_u32(obj + 0xf8, &f8);
+    dbg_u32(obj + 0x118, &c118);
+    dbg_u32(obj + 0x120, &lock120);
+    dbg_u64(obj + 0x128, &task128);
+    dbg_u64(obj + 0x130, &key130);
+    char keybuf[96] = "";
+    if (!dbg_string(key78, keybuf, (int)sizeof keybuf)) keybuf[0] = 0;
+    char tk[96] = "";
+    if (!dbg_string(key130, tk, (int)sizeof tk)) tk[0] = 0;
+    rt_log("%s obj=%#llx vt=%s state18=%u lock1c=%#x cnt68=%u arr70=%#llx key78=\"%s\"", tag,
+           (unsigned long long)obj, ldr_describe(vt, vs, vcap), state18, lock1c, cnt68,
+           (unsigned long long)arr70, keybuf);
+    uint8_t m8c = 0, m8d = 0;
+    if (plat_mem_readable(obj + 0x8c, 1)) m8c = *(const uint8_t *)(uintptr_t)(obj + 0x8c);
+    if (plat_mem_readable(obj + 0x8d, 1)) m8d = *(const uint8_t *)(uintptr_t)(obj + 0x8d);
+    rt_log("%s   f4=%u f8=%u lock120=%#x q118=%u task128=%#llx taskkey130=\"%s\" 8c=%u 8d=%u", tag, idxf4, f8,
+           lock120, c118, (unsigned long long)task128, tk, m8c, m8d);
+    // 如果 +0x128 是当前任务，展开任务对象：vtable、+0x78 名字、+0xb0/+0xb8 条目队列，
+    // 以及条目 vtable+0x10 的“业务回调”。下一行日志就能把工作线程真正执行的函数地址打出来。
+    if (task128 && plat_mem_readable(task128, 0xc0)) {
+        uint64_t tvt = 0, tkey = 0, qb = 0;
+        uint32_t qcnt = 0;
+        dbg_u64(task128, &tvt);
+        dbg_u64(task128 + 0x78, &tkey);
+        dbg_u32(task128 + 0xb0, &qcnt);
+        dbg_u64(task128 + 0xb8, &qb);
+        char tks[96] = "";
+        if (!dbg_string(tkey, tks, (int)sizeof tks)) tks[0] = 0;
+        rt_log("%s   task vt=%s key=\"%s\" qcount=%u qbase=%#llx", tag, ldr_describe(tvt, vs, vcap), tks,
+               qcnt, (unsigned long long)qb);
+        if (qb && qcnt && plat_mem_readable(qb, 8) && dbg_u64(qb, &item0) && item0) {
+            dbg_u64(item0, &itemvt);
+            dbg_u64(itemvt + 0x10, &itemcb);
+            rt_log("%s   item0=%#llx itemvt=%s callback+0x10=%s", tag, (unsigned long long)item0,
+                   ldr_describe(itemvt, vs, vcap), ldr_describe(itemcb, vs, vcap));
+        }
+    }
+    // 如果这个对象自己带 +0x70 数组（主线程等待的 Job 常是这种“worker slot”），列出前几项。
+    if (arr70 && cnt68 && plat_mem_readable(arr70, 8ull * (cnt68 < 8 ? cnt68 : 8))) {
+        uint32_t n = cnt68 < 8 ? cnt68 : 8;
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t child = 0, ctask = 0, ckey = 0;
+            uint32_t cf4 = 0, cf8 = 0, cq = 0;
+            if (!dbg_u64(arr70 + 8ull * i, &child) || !child) continue;
+            dbg_u32(child + 0xf4, &cf4);
+            dbg_u32(child + 0xf8, &cf8);
+            dbg_u32(child + 0x118, &cq);
+            dbg_u64(child + 0x128, &ctask);
+            dbg_u64(child + 0x130, &ckey);
+            char cks[96] = "";
+            if (!dbg_string(ckey, cks, (int)sizeof cks)) cks[0] = 0;
+            rt_log("%s   child[%u]=%#llx f4=%u f8=%u q118=%u task=%#llx key=\"%s\"", tag, i,
+                   (unsigned long long)child, cf4, cf8, cq, (unsigned long long)ctask, cks);
+        }
+    }
+}
+
+// 打印 W_ADDRESS 等待地址前后各 8 个 qword，并对其中像字符串指针的值打印字符串。
+// 这是用户要求的“无条件相邻字符串/上下文”：不依赖 Job 对象布局是否被识别。
+static void dbg_dump_wait_context(uint64_t waddr) {
+    const int before = 8, after = 8;
+    for (int row = -before; row <= after; row++) {
+        uint64_t a = waddr + (int64_t)row * 8;
+        if (!plat_mem_readable(a, 8)) continue;
+        uint64_t v = __atomic_load_n((const uint64_t *)(uintptr_t)a, __ATOMIC_RELAXED);
+        rt_log("[HLE_INFO] main-idle: waitctx %+04d @%#llx = %#llx%s", row * 8, (unsigned long long)a,
+               (unsigned long long)v, a == waddr ? "  <-- wait word" : "");
+        // 只对相邻窗口里的 qword 做字符串探测；这是停帧诊断，不在热路径。
+        char s[96];
+        if (dbg_string(v, s, (int)sizeof s))
+            rt_log("[HLE_INFO] main-idle: waitctx %+04d -> \"%s\"", row * 8, s);
+    }
+}
+
+// 自旋锁诊断：在挂起转储里打印本线程最近连续 LDXR 的地址/次数，以及登记的最后加锁者。
+// 只对自旋次数足够大的线程打印，避免普通原子操作噪声。
+static void dbg_dump_excl_spin(const Cpu *c, char *d, size_t dcap) {
+    if (!c || c->ex_spin_n < 1000) return;
+    uint32_t cur = 0;
+    int cur_ok = dbg_u32(c->ex_spin_addr, &cur);
+    rt_log("hang:   exclusive spin: %llu passes at %#llx current=%s%#x last_pc=%s", (unsigned long long)c->ex_spin_n,
+           (unsigned long long)c->ex_spin_addr, cur_ok ? "" : "?", cur, ldr_describe(c->ex_spin_pc, d, dcap));
+    uint64_t owner = 0, opc = 0;
+    if (excl_note_lookup(c->ex_spin_addr, &owner, &opc)) {
+        RtThread *ot = (RtThread *)(uintptr_t)owner;
+        RtThread *found = NULL;
+        for (RtThread *x = g_all; x; x = x->all)
+            if (x == ot) { found = x; break; }
+        if (found)
+            rt_log("hang:   exclusive owner: thread %#x p%d state=%s pc=%s (last_svc=%#x at %s)", found->handle,
+                   found->prio, (unsigned)found->st < S_N ? s_name[found->st] : "?", ldr_describe(opc, d, dcap),
+                   found->last_svc, ldr_describe(found->last_svc_pc, d, dcap));
+        else
+            rt_log("hang:   exclusive owner: host pointer %#llx pc=%s", (unsigned long long)owner,
+                   ldr_describe(opc, d, dcap));
+    } else {
+        rt_log("hang:   exclusive owner: no registration (lock value was not written as a nonzero 1 by stx)");
+    }
+    if (c->ex_lock_addr)
+        rt_log("hang:   last lock written by this thread: addr=%#llx val=%#llx", (unsigned long long)c->ex_lock_addr,
+               (unsigned long long)c->ex_lock_val);
+}
+
 void kern_hang_dump(void) {
     static const char *const wk[] = {"none", "lock", "condvar", "address", "sync"};
     static const char *const st[S_N] = {"off", "run", "core", "host", "sleep", "sync", "condvar", "lock", "address"};
-    char d[128];
+    char d[128], vs[128];
     lock();
     for (RtThread *t = g_all; t; t = t->all) {
         if (t->exited) continue;
@@ -1267,8 +1451,88 @@ void kern_hang_dump(void) {
             if (next <= fp || next - fp > (64u << 20)) break;
             fp = next;
         }
+        // 《健身环大冒险》适配：如果本线程正在自旋（Job 工作线程很常见），打印自旋地址、
+        // 当前锁值以及 x19/x20/x21 里可能指向的 Job/Worker/Task 对象。这样即使 PC 停在
+        // GetTlsValue 之类的叶子函数上，也能从对象字段看出它卡在哪一把锁、哪个任务。
+        dbg_dump_excl_spin(c, d, sizeof d);
+        int active = t->st == S_RUN || t->st == S_CORE || t->cur_core >= 0 || c->ex_spin_n > 1000;
+        if (active) {
+            dbg_dump_guest_object("hang:   x19", c->x[19], vs, sizeof vs);
+            dbg_dump_guest_object("hang:   x20", c->x[20], vs, sizeof vs);
+            dbg_dump_guest_object("hang:   x21", c->x[21], vs, sizeof vs);
+        }
     }
     unlock();
+}
+
+// ---- 《健身环大冒险》适配：Job 完成事件丢失的主动补救 ----
+// 现象（gen/main f_7000f415e0 / f_41630 / f_41990）：
+//   - 主线程把任务放进 worker slot（slot+0x108，计数 slot+0x118）后，调用 f_40e90；
+//   - f_40e90 只在 slot+0x118 != 0 时调用 f_415e0 去 signal slot+0x148 的 LightEvent；
+//   - 工作线程如果先一步把任务从队列取走，slot+0x118 已经减到 0，f_415e0 就跳过 signal；
+//   - 工作线程做完后在 f_41990 把 slot+0xf8 清 0，并 **Clear** slot+0x148 事件；
+//   - 主线程已经用 1 登记在 slot+0x168 上等待，于是永久停住。
+// 这是“生产者检查队列计数”与实际消费顺序的竞态。宿主侧看到的确凿状态是：
+//   slot+0xf8 == 0（worker 空闲）、slot+0x118 == 0（没有排队任务）、事件字 == 1（主线程在等）。
+// 此时补发一次与 nn::os::LightEvent 等价的 1 -> 2 signal，并唤醒等待者。
+// 环境变量 XC3_JOB_RESCUE=0/off 可以关闭这次补发（用于确认 Guest 侧是否还有别的问题）。
+static int job_event_ready(uint64_t addr, uint64_t *job_out) {
+    if (addr <= 0x168) return 0;
+    uint64_t job = addr - 0x168, vt = 0;
+    uint32_t f8 = 0, q118 = 0;
+    if (!dbg_u64(job, &vt) || vt - 0x7000000000ull >= 0x40000000ull) return 0;
+    if (!dbg_u32(job + 0xf8, &f8) || f8 != 0) return 0;     // worker 空闲（f_41990 写 0）
+    if (!dbg_u32(job + 0x118, &q118) || q118 != 0) return 0; // 没有待处理任务
+    if (job_out) *job_out = job;
+    return 1;
+}
+
+static int job_rescue_enabled(void) {
+    const char *env = cfg_get("XC3_JOB_RESCUE");
+    return !(env && (!strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "OFF")));
+}
+
+// 补发 LightEvent signal：持有 G，CAS 1 -> 2，然后按优先级唤醒一个 WaitForAddress 等待者。
+// 返回 1 表示确实补发了；0 表示事件字已经变了（别的线程先处理）。
+static int job_signal_event(uint64_t addr) {
+    lock();
+    uint32_t expect = 1;
+    int ok = __atomic_compare_exchange_n((uint32_t *)(uintptr_t)addr, &expect, 2, 0, __ATOMIC_SEQ_CST,
+                                         __ATOMIC_RELAXED);
+    if (ok) {
+        // f_415e0 的正常路径在 signal 后会把 slot+0xf8 置 1；主线程的 f_41040 之后会扫描
+        // 这个字段来决定哪个 worker 完成了。这里同步写上，避免“事件醒了但找不到完成槽位”。
+        uint64_t job = addr > 0x168 ? addr - 0x168 : 0;
+        if (job && plat_mem_readable(job + 0xf8, 4))
+            __atomic_store_n((uint32_t *)(uintptr_t)(job + 0xf8), 1, __ATOMIC_RELAXED);
+        RtThread *w = pick(W_ADDRESS, addr);
+        if (w) wake(w, 0);
+    }
+    unlock();
+    return ok;
+}
+
+// 每个 SVC 采样周期（以及 1 秒一次的宿主看门狗）检查主线程是否卡在“已经空闲的 Job”上。
+// 最多每 1 秒打印一次 WARN，但每一次都执行补发，避免连续帧都卡 3 秒。
+static void kern_job_poll(void) {
+    RtThread *m = __atomic_load_n(&g_main, __ATOMIC_RELAXED);
+    if (!m) return;
+    uint32_t wk = __atomic_load_n(&m->wkind, __ATOMIC_RELAXED);
+    uint64_t waddr = __atomic_load_n(&m->waddr, __ATOMIC_RELAXED);
+    if (wk != W_ADDRESS || !waddr || !plat_mem_readable(waddr, 4)) return;
+    if (__atomic_load_n((const uint32_t *)(uintptr_t)waddr, __ATOMIC_RELAXED) != 1) return;
+    uint64_t job = 0;
+    if (!job_event_ready(waddr, &job) || !job_rescue_enabled()) return;
+    static uint64_t last_log_ms;
+    uint64_t now = plat_now_ms();
+    int logit = !last_log_ms || now - last_log_ms >= 1000;
+    if (logit) last_log_ms = now;
+    if (job_signal_event(waddr)) {
+        if (logit)
+            rt_log("[HLE_WARN] job-watchdog: job %#llx worker is idle (f8=0, q118=0) but completion event %#llx "
+                   "was never signalled; injected LightEvent signal (XC3_JOB_RESCUE=0 disables)",
+                   (unsigned long long)job, (unsigned long long)waddr);
+    }
 }
 
 // ---- 《健身环大冒险》适配：默认的主线程停帧诊断（不依赖 XC3_HANG_DUMP）
@@ -1284,8 +1548,10 @@ void kern_hang_dump(void) {
 //   - 若主线程自己反复调用 SleepThread / WaitSynchronization 达到 8 次，也立即打印；
 //   - 最多打印 6 次、间隔至少 5 秒，避免加载慢时刷屏。
 //
-// 采样刻意不拿内核全局锁 G：主线程可能正持有 G（或已阻塞），拿锁会让诊断本身卡住。
-// 这些字段只用于日志，允许轻微竞争；标量都用原子读。
+// 采样主体刻意不拿内核全局锁 G：主线程可能正持有 G（或已阻塞），拿锁会让诊断本身卡住。
+// 这些字段只用于日志，允许轻微竞争；标量都用原子读。只有 kern_job_poll 确认“主线程卡在
+// 已空闲 Job”这种候选状态时，job_signal_event 才会短暂拿 G 去唤醒等待者；SVC 入口本身
+// 不持有 G，且 WaitForAddress 阻塞时也已释放 G，因此不会与主线程的等待互相死锁。
 static uint64_t g_idle_start_ms;        // 第一次 SVC 采样的时间（进程启动 3 秒内不诊断）
 static uint64_t g_idle_frames;          // 最近一次观察到的 gfx_stats().frames
 static uint64_t g_idle_since_ms;        // 画面数上次变化的时间（ms）
@@ -1305,6 +1571,9 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
     }
     // 每 32 条 SVC 才读一次时钟和画面计数：音频线程每秒有大量 SVC，不能在这里增加明显开销。
     if (!force && (++g_idle_tick & 31u) != 0) return;
+    // 先做一次轻量的 Job 完成事件检查：主线程若卡在“worker 已经空闲”的 Job 上，
+    // 这里会在几十毫秒内补发 signal，而不是等 3 秒后的停帧诊断。
+    kern_job_poll();
     uint64_t now = plat_now_ms();
     uint64_t start = __atomic_load_n(&g_idle_start_ms, __ATOMIC_RELAXED);
     if (!start) {
@@ -1356,7 +1625,7 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
     uint64_t msvc_pc = m ? __atomic_load_n(&m->last_svc_pc, __ATOMIC_RELAXED) : 0;
 
     static const char *const wk_name[] = {"none", "lock", "condvar", "address", "sync"};
-    char svc_s[160], mpc_s[160], mlr_s[160], trig_s[160];
+    char svc_s[160], mpc_s[160], mlr_s[160], trig_s[160], vs[128];
     const char *trigger = !t ? "host watchdog (idle_watch)" : is_main ? "main" : "background";
     uint32_t t_handle = t ? __atomic_load_n(&t->handle, __ATOMIC_RELAXED) : 0;
     rt_log("[HLE_INFO] main-idle: frames=%llu unchanged for %llu ms; main %#x p%d state=%s core=%d wait=%s obj=%#llx "
@@ -1381,50 +1650,33 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
         uint32_t word = __atomic_load_n((const uint32_t *)(uintptr_t)waddr, __ATOMIC_RELAXED);
         rt_log("[HLE_INFO] main-idle: WaitForAddress word @%#llx = %#x (%s)", (unsigned long long)waddr, word,
                word == 1 ? "waiters, not signalled" : word == 2 ? "SIGNALLED but still blocked" : "other state");
-        // 《健身环大冒险》适配：本作的 Job 完成事件在 Job 对象 +0x168（见 gen/main f_7000f41040 /
-        // f_7000f415e0）。Job 对象 +0x78 保存提交时传入的任务名字字符串指针（f_7000f41520 的 ST64(x2+0x78,x1)），
-        // +0x1c / +0x120 是工作线程与完成处理器用的自旋锁，+0x68/+0x90/+0x118 是队列/完成计数。
-        // 把这些字段直接打进日志，下一次停帧就能看到是哪个 Job、锁是否被占用、队列里还有多少任务。
+        // 《健身环大冒险》适配：无条件打印等待地址前后 8 个 qword 以及其中的字符串指针。
+        // 之前的版本要求 waddr-0x168 的 +0x78 是模块内 key 才展开，结果最新一次日志里
+        // 关键对象字段全被跳过；这里不再做任何“像不像 Job”的前置判断。
+        dbg_dump_wait_context(waddr);
+        // Job 完成事件约定：等待地址 = Job/Worker 对象 +0x168（f_41040 等 job+0x148，
+        // f_35120/f_35170 再 +0x20）。按这个偏移展开对象本身、它的工作线程数组、
+        // 当前任务以及任务条目 vtable+0x10 的业务回调。
         if (waddr > 0x168) {
             uint64_t job = waddr - 0x168;
-            if (plat_mem_readable(job, 0x170)) {
-                uint64_t key = 0, q70 = 0, q98 = 0, q108 = 0;
-                uint32_t lock1c = 0, lock120 = 0, c68 = 0, c90 = 0, c110 = 0, c114 = 0, c118 = 0, f8 = 0;
-                memcpy(&key, (const void *)(uintptr_t)(job + 0x78), 8);
-                memcpy(&q70, (const void *)(uintptr_t)(job + 0x70), 8);
-                memcpy(&q98, (const void *)(uintptr_t)(job + 0x98), 8);
-                memcpy(&q108, (const void *)(uintptr_t)(job + 0x108), 8);
-                memcpy(&lock1c, (const void *)(uintptr_t)(job + 0x1c), 4);
-                memcpy(&lock120, (const void *)(uintptr_t)(job + 0x120), 4);
-                memcpy(&c68, (const void *)(uintptr_t)(job + 0x68), 4);
-                memcpy(&c90, (const void *)(uintptr_t)(job + 0x90), 4);
-                memcpy(&c110, (const void *)(uintptr_t)(job + 0x110), 4);
-                memcpy(&c114, (const void *)(uintptr_t)(job + 0x114), 4);
-                memcpy(&c118, (const void *)(uintptr_t)(job + 0x118), 4);
-                memcpy(&f8, (const void *)(uintptr_t)(job + 0xf8), 4);
-                char text[96];
-                int n = 0;
-                if (key > 0x1000 && plat_mem_readable(key, 1)) {
-                    while (n < (int)sizeof text - 1 && plat_mem_readable(key + (uint64_t)n, 1)) {
-                        char ch = *(const char *)(uintptr_t)(key + (uint64_t)n);
-                        if (!ch) break;
-                        if ((unsigned char)ch < 0x20 || (unsigned char)ch > 0x7e) {
-                            n = 0;   // 不是可打印字符串：只保留 key 地址
-                            break;
-                        }
-                        text[n++] = ch;
-                    }
-                }
-                text[n] = 0;
-                // 只有 key 看起来是 guest 模块内的地址（main/subsdk0/sdk 都落在 0x7000000000..0x7004000000）
-                // 才按 Job 对象解释；否则 waddr-0x168 可能只是别的地址仲裁对象，避免打印误导信息。
-                if (key - 0x7000000000ull < 0x40000000ull)
-                    rt_log("[HLE_INFO] main-idle: job=%#llx key=%#llx \"%s\" lock1c=%#x lock120=%#x count68=%u "
-                           "count90=%u count110=%u pos114=%u count118=%u f8=%u array70=%#llx free98=%#llx "
-                           "list108=%#llx",
-                           (unsigned long long)job, (unsigned long long)key, text, lock1c, lock120, c68, c90, c110,
-                           c114, c118, f8, (unsigned long long)q70, (unsigned long long)q98,
-                           (unsigned long long)q108);
+            dbg_dump_guest_object("[HLE_INFO] main-idle: waitjob", job, vs, sizeof vs);
+            // 救场条件（只在证据充分时触发）：
+            //   - 对象 vtable 在 Guest 模块内（确实是一个 C++ Job/Worker 对象）；
+            //   - 工作线程状态 +0xf8 == 0（f_41990：worker 没有任务，已回到空闲）；
+            //   - 队列计数 +0x118 == 0（该 worker 已经没有排队的任务）；
+            //   - 完成事件字仍为 1（主线程已登记等待，但没有任何线程 signal）。
+            // 这正好对应 f_415e0 的竞态：工作线程先消费掉队列，主线程随后看到 q118==0
+            // 而跳过 signal。补发一次 LightEvent signal 让主线程继续；如果 XC3_JOB_RESCUE=0
+            // 则只打印现场，不做任何 Guest 内存修改。
+            uint64_t rescue_job = 0;
+            if (word == 1 && job_event_ready(waddr, &rescue_job) && job_rescue_enabled()) {
+                rt_log("[HLE_WARN] main-idle: job %#llx is idle (f8=0, q118=0) but %#llx stayed 1; "
+                       "injecting LightEvent signal (set XC3_JOB_RESCUE=0 to disable)",
+                       (unsigned long long)rescue_job, (unsigned long long)waddr);
+                int ok = job_signal_event(waddr);
+                rt_log("[HLE_INFO] main-idle: job rescue %s (word now %#x)",
+                       ok ? "signal injected" : "not needed (word changed)",
+                       __atomic_load_n((const uint32_t *)(uintptr_t)waddr, __ATOMIC_RELAXED));
             }
         }
     }

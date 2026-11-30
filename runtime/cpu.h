@@ -18,9 +18,31 @@ typedef struct __attribute__((aligned(16))) Cpu {
     uint64_t fpcr;           // 320: guest FPCR/FPSR (portable FP/SIMD lowering only; the asm path uses the host's)
     uint64_t fpsr;           // 328
     uint64_t excl_val_hi;    // 336: upper half of a 128-bit exclusive pair (LDXP/LDAXP of two X registers)
-    uint8_t _pad[512 - 344];
+    // ---- 《健身环大冒险》适配：Guest 自旋锁/自旋等待诊断（只读诊断字段，不影响指令语义）----
+    // 游戏的 Job 工作线程会在 Guest 里用 LDXR/STXR 实现自旋锁（例如 gen/main f_7000f40420 的
+    // job+0x1c）。如果锁值被卡在 1/2，宿主侧只能看到工作线程“一直在跑”，却没有 SVC 等待对象。
+    // 这里在每次 LDXR 时记录“同一个地址连续自旋了多少次”，在成功 STXR 非零值时登记最后加锁者；
+    // runtime/kernel.c 的停帧/挂起转储会把这些字段打印出来，直接指出卡住的是哪个地址、谁最后加的锁。
+    uint64_t ex_spin_addr;   // 最近一次连续 LDXR 的 Guest 地址
+    uint64_t ex_spin_n;      // 在该地址上连续 LDXR 的次数（换地址即重新计数）
+    uint64_t ex_spin_pc;     // 第一次进入该自旋时 Cpu->pc 记录的 Guest PC（仅参考）
+    uint64_t ex_lock_addr;   // 本线程最近一次成功写 1（加锁）的地址
+    uint64_t ex_lock_val;    // 本线程最近一次成功写入的非零值（通常为 1）
+    uint8_t _pad[512 - 384];
     __uint128_t v[32];       // 512
 } Cpu;
+
+// 记录“谁最后在某个地址上成功写入了非零锁值”。由 runtime/kernel.c 实现；
+// 生成的 Guest 代码在每个线程成功加锁时调用一次，开销很小，只用于诊断。
+#ifdef __cplusplus
+extern "C" {
+#endif
+// weak：tools/ 下的独立单元测试可能只编译 cpu.h/生成代码而不链接 runtime/kernel.c，
+// 此时允许符号缺失，调用点会先判空。
+void kern_excl_note(uint64_t addr, uint64_t owner, uint64_t pc) __attribute__((weak));
+#ifdef __cplusplus
+}
+#endif
 
 _Static_assert(offsetof(Cpu, sp) == 256, "sp");
 _Static_assert(offsetof(Cpu, pc) == 264, "pc");
@@ -87,6 +109,15 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
 #define EXCL(N, T)                                                                         \
     static inline uint64_t ldx##N(Cpu *c, uint64_t a) {                                    \
         T v = __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_ACQUIRE);                        \
+        /* 诊断：同一地址连续 LDXR 视为一次 Guest 自旋（自旋锁或 LightEvent 轮询）。         \
+         * 只做两次整数比较/加法，不改变 LDXR/STXR 的语义和内存序。 */                     \
+        if (c->ex_spin_addr == a) {                                                        \
+            c->ex_spin_n++;                                                                \
+        } else {                                                                           \
+            c->ex_spin_addr = a;                                                           \
+            c->ex_spin_n = 1;                                                              \
+            c->ex_spin_pc = c->pc;                                                         \
+        }                                                                                  \
         c->excl_addr = a;                                                                  \
         c->excl_val = v;                                                                   \
         return v;                                                                          \
@@ -95,8 +126,16 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
         if (c->excl_addr != a) return 1;                                                   \
         c->excl_addr = ~0ull;                                                              \
         T expected = (T)c->excl_val;                                                       \
-        return !__atomic_compare_exchange_n((T *)(uintptr_t)a, &expected, (T)v, 0,         \
-                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);           \
+        uint32_t failed = !__atomic_compare_exchange_n((T *)(uintptr_t)a, &expected, (T)v, 0, \
+                                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
+        if (!failed && v == 1) {                                                           \
+            /* 成功写入 1：在 Guest 自旋锁里通常就是“拿到了锁”。登记地址/持有者供诊断查询。 \
+             * 只登记 1，避免把 shared_ptr 引用计数等大量普通原子加也带进诊断表。 */        \
+            c->ex_lock_addr = a;                                                           \
+            c->ex_lock_val = v;                                                            \
+            if (kern_excl_note) kern_excl_note(a, (uint64_t)(uintptr_t)c->thread, c->pc);  \
+        }                                                                                  \
+        return failed;                                                                     \
     }                                                                                      \
     static inline uint64_t lda##N(uint64_t a) {                                            \
         return __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_ACQUIRE);                       \
