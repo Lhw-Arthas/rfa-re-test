@@ -434,29 +434,39 @@ static Res resolve(Mod *m, uint32_t si, int jump) {
     return r;
 }
 
-// 《健身环大冒险》适配：hidbus 导入诊断。
+// 《健身环大冒险》适配：hidbus / 控制器颜色导入诊断。
 //
 // 背景：gen/main 里的 lifted 代码只保留 Guest 地址（f_70015xxxxx）与 GOT 常量，
 // 不保留 NSO 的符号名和 rodata 字符串，所以无法在 gen/main 里直接搜索 "hidbus"
-// 来定位游戏初始化/连接 Ring-Con 的入口。而游戏是否、从哪里调用 nn::hidbus，
-// 取决于 main/subsdk0 的导入符号。这里在装载器做重定位时，把名字里含 "hidbus"
-// 的导入连同它的 GOT 槽地址打印出来（每个槽一次）：
-//   - 有输出：下一轮就能用槽地址在 gen/main（或 subsdk0/sdk）里找到对应的
-//     f_700158xxx GOT stub，再搜它的调用者，得到游戏初始化 hidbus 的入口函数，
-//     以及调用前检查的状态机/门控标志；
-//   - 完全无输出：说明 hidbus 客户端代码不是以导入形式存在（静态链接进了某个
-//     模块），则改为在运行时 sm::GetServiceHandle("hidbus") 发生的位置继续定位。
-// 只打印名字含 "hidbus" 的导入，不改变任何绑定结果。
-static void log_hidbus_import(const Mod *m, const char *name, uint64_t slot) {
-    static uint64_t seen[64];
+// 或 "GetNpadControllerColor" 来定位游戏初始化/连接 Ring-Con 的入口。而游戏是否、
+// 从哪里调用这些 API，取决于 main/subsdk0 的导入符号。这里在装载器做重定位时，把
+// 下面两类导入连同 GOT 槽地址和重定位类型打印出来（每个槽一次）：
+//   - 名字含 "hidbus"：Ring-Con 外部设备总线 API（GetBusHandle/Initialize/...）；
+//   - 名字含 "GetNpadControllerColor"：控制器管理器在第 714 帧查询手柄颜色后没有
+//     继续调用 hidbus::GetBusHandle，需要用它的 GOT 槽定位“颜色调用点”所在函数。
+// 拿到槽地址后即可在 gen/main（或 subsdk0/sdk）里找到对应的 f_700158xxx GOT stub，
+// 再搜 stub 的调用者，得到游戏侧的更新函数与门控分支。
+// 重定位类型一并打印：HOST_OBSERVER 只绑定 JUMP_SLOT；若是 GLOB_DAT，则下一轮
+// 改用“加载后替换该 GOT 槽”的观察方式（与 hid_patch_sdk_style_get 相同）。
+// 只打印、不改变任何绑定结果。
+static void log_probe_import(const Mod *m, const char *name, uint64_t slot, uint32_t type) {
+    // sdk 模块对 hidbus 的导入有 40+ 个（每个 sf/cmif 成员一个槽）。上限必须留足，
+    // 否则排在后面重定位的 GetNpadControllerColor 会被容量截断而找不到。
+    static uint64_t seen[256];
     static int nseen;
-    if (!name || !strstr(name, "hidbus")) return;
+    if (!name) return;
+    const char *tag = strstr(name, "hidbus")
+                          ? "hidbus API used by the game"
+                          : strstr(name, "GetNpadControllerColor") ? "controller color query (manager gate probe)" : NULL;
+    if (!tag) return;
     for (int i = 0; i < nseen; i++)
         if (seen[i] == slot) return;
-    if (nseen >= 64) return;
+    if (nseen >= (int)(sizeof seen / sizeof seen[0])) return;
     seen[nseen++] = slot;
-    rt_log("[HLE_INFO] loader: %s imports %s at GOT %#llx (hidbus API used by the game)",
-           m->pub.name, name, (unsigned long long)slot);
+    rt_log("[HLE_INFO] loader: %s imports %s at GOT %#llx (%s; reloc %s)", m->pub.name, name,
+           (unsigned long long)slot, tag,
+           type == R_JUMP_SLOT ? "JUMP_SLOT"
+                               : type == R_GLOB_DAT ? "GLOB_DAT" : type == R_ABS64 ? "ABS64" : "other");
 }
 
 static void relocate_table(Mod *m, const Elf64Rela *r, uint64_t n) {
@@ -478,9 +488,9 @@ static void relocate_table(Mod *m, const Elf64Rela *r, uint64_t n) {
             m->kinds[k]++;
             if (sym_defined(m, si)) m->sym_own++;
             else m->sym_import++;
-            // 《健身环大冒险》适配：记录游戏模块对 nn::hidbus 的导入及 GOT 槽地址
-            // （见 log_hidbus_import 的说明；名字不含 hidbus 时立即返回）。
-            log_hidbus_import(m, sym_name(m, si), base + r[i].off);
+            // 《健身环大冒险》适配：记录游戏模块对 nn::hidbus / GetNpadControllerColor
+            // 的导入、GOT 槽地址与重定位类型（见 log_probe_import 的说明）。
+            log_probe_import(m, sym_name(m, si), base + r[i].off, type);
             Res s = resolve(m, si, type == R_JUMP_SLOT);
             v = s.kind == RES_WEAK ? 0 : s.value + (type == R_JUMP_SLOT ? 0 : (uint64_t)r[i].addend);
         }

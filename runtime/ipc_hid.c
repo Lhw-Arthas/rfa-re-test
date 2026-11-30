@@ -496,6 +496,134 @@ static void ov_sdk_hid_style_get(Cpu *c) {
     ret_x(c, 0);
 }
 
+// ---- 《健身环大冒险》适配：控制器管理器 / hidbus 门控的运行时探针 ----
+//
+// 静态分析的局限：f_700010d350（hidbus::GetBusHandle 包装）与 f_700010d480
+// （hidbus::Initialize 包装）是控制器管理器对象的**虚方法**。它们的地址只出现在游戏
+// NSO 的 rodata 虚表里，而 gen/main 只包含被重编译的代码（没有数据段），所以静态搜索
+// gen/main 只能找到 main_table.c 的函数分派表，找不到“谁构造了这张虚表、谁按槽位调用”。
+// 这里在第一次 GetNpadControllerColor（日志第 714 帧前后那一段）时做两件事：
+//   1) 扫描 main 模块内存中等于这两个函数地址的 8 字节槽（虚表项），打印槽地址和相邻
+//      两个 qword。拿到槽地址后即可在 gen/main 中反查构造该对象的函数；
+//   2) 打印 GetNpadControllerColor 的 Guest 帧链（[fp]=上一层 fp，[fp+8]=返回地址），
+//      直接定位“调完颜色后没有继续调 GetBusHandle”的控制器管理器更新函数，再对照
+//      gen/main 里的分支条件看它为什么被跳过（JoyDual 还是独立 JoyLeft/JoyRight、
+//      是否在等 L+R 确认键等）。
+// 两者都只读 Guest 内存，只在启动阶段各打印一次，不改变任何游戏状态。
+
+// v 是否落在某个已加载模块（main/subsdk0/sdk）的地址范围内。虚表项和相邻槽都应是
+// 模块内的函数指针（RTTI 指针也可能指向模块内的 rodata，同样满足）。
+static int hid_is_guest_ptr(uint64_t v) {
+    if (!v || (v & 3)) return 0;
+    for (int i = 0; i < ldr_count(); i++) {
+        const RtLoaded *m = ldr_module(i);
+        if (m && v >= m->base && v - m->base < m->size) return 1;
+    }
+    return 0;
+}
+
+// 代码字节也可能凑巧拼出 0x700010d350 这样的 8 字节常量。真正的虚表项前后也是
+// 模块内指针（或 0 填充），用这个条件过滤误报。
+static int hid_slot_looks_like_vtable(uint64_t slot, uint64_t lo, uint64_t hi) {
+    uint64_t v = 0;
+    if (slot >= lo + 8 && plat_mem_readable(slot - 8, 8)) {
+        memcpy(&v, (const void *)(uintptr_t)(slot - 8), 8);
+        if (v != 0 && !hid_is_guest_ptr(v)) return 0;
+    }
+    if (slot + 16 <= hi && plat_mem_readable(slot + 8, 8)) {
+        memcpy(&v, (const void *)(uintptr_t)(slot + 8), 8);
+        if (v != 0 && !hid_is_guest_ptr(v)) return 0;
+    }
+    return 1;
+}
+
+// 打印命中槽前后各两个 qword：相邻槽通常就是同一个控制器类的其它虚方法，
+// 据此可以确定虚表基址、槽偏移以及对象类型。
+static void hid_log_neighbor_slots(uint64_t slot) {
+    for (int k = -2; k <= 2; k++) {
+        if (!k) continue;
+        uint64_t s = slot + (int64_t)k * 8, v = 0;
+        if (!plat_mem_readable(s, 8)) continue;
+        memcpy(&v, (const void *)(uintptr_t)s, 8);
+        char d[160];
+        rt_log("[HLE_INFO] hid:   vtable[%+d] @%#llx -> %#llx %s", k, (unsigned long long)s,
+               (unsigned long long)v, ldr_describe(v, d, sizeof d));
+    }
+}
+
+static void hid_scan_controller_vtables(void) {
+    static volatile int32_t done;
+    if (plat_xadd32(&done, 1) != 0) return;   // 只扫描一次（扫描本身约几十 ms）
+    const RtLoaded *main_mod = NULL;
+    for (int i = 0; i < ldr_count(); i++) {
+        const RtLoaded *m = ldr_module(i);
+        if (m && m->name && !strcmp(m->name, "main")) {
+            main_mod = m;
+            break;
+        }
+    }
+    if (!main_mod) {
+        rt_log("[HLE_WARN] hid: main module not found; controller vtable scan skipped");
+        return;
+    }
+    static const uint64_t want[2] = {0x700010d350ull, 0x700010d480ull};
+    static const char *const wname[2] = {"f_700010d350 (hidbus GetBusHandle wrapper)",
+                                         "f_700010d480 (hidbus Initialize wrapper)"};
+    const uint64_t base = main_mod->base, end = base + main_mod->size;
+    int found = 0;
+    uint64_t a = base;
+    while (a + 8 <= end && found < 16) {
+        if (!plat_mem_readable(a, 8)) {   // 未提交页：直接跳到下一页
+            a = (a & ~0xfffull) + 0x1000;
+            continue;
+        }
+        uint64_t page_end = (a & ~0xfffull) + 0x1000;
+        if (page_end > end) page_end = end;
+        for (; a + 8 <= page_end && found < 16; a += 8) {
+            uint64_t v = 0;
+            memcpy(&v, (const void *)(uintptr_t)a, 8);
+            int w = v == want[0] ? 0 : v == want[1] ? 1 : -1;
+            if (w < 0) continue;
+            if (!hid_slot_looks_like_vtable(a, base, end)) continue;
+            found++;
+            rt_log("[HLE_INFO] hid: controller vtable slot #%d @%#llx -> %s", found,
+                   (unsigned long long)a, wname[w]);
+            hid_log_neighbor_slots(a);
+        }
+    }
+    rt_log("[HLE_INFO] hid: controller vtable scan %s (%d slot(s) in main %#llx+%#llx)",
+           found ? "done" : "found no slot", found, (unsigned long long)base,
+           (unsigned long long)main_mod->size);
+}
+
+// 打印 GetNpadControllerColor 的 Guest 帧链：x29 是帧指针，[fp]=上一层 fp，
+// [fp+8]=返回地址。返回地址落在 sdk+0x355e60 附近的是 SDK 包装层，再往外就是
+// 调用它的游戏代码（控制器管理器更新函数）。最新日志里 GetNpadControllerColor
+// 总共只有 8 次调用（第 583-586 行一组、第 714 帧前后一组），这里全部打印。
+static void hid_log_color_caller(Cpu *c) {
+    static volatile int32_t logs;
+    if (plat_xadd32(&logs, 1) >= 8) return;
+    uint64_t fp = __atomic_load_n(&c->x[29], __ATOMIC_RELAXED);
+    uint64_t epc = __atomic_load_n(&c->pc, __ATOMIC_RELAXED);
+    char d0[160];
+    rt_log("[HLE_INFO] hid: GetNpadControllerColor guest call chain (entry pc=%s, fp=%#llx; inner -> outer):",
+           ldr_describe(epc, d0, sizeof d0), (unsigned long long)fp);
+    if (!fp || (fp & 7) || !plat_mem_readable(fp, 16)) return;
+    for (int n = 0; n < 16; n++) {
+        uint64_t next = 0, lr = 0;
+        if ((fp & 7) || !plat_mem_readable(fp, 16)) break;
+        memcpy(&next, (const void *)(uintptr_t)fp, 8);
+        memcpy(&lr, (const void *)(uintptr_t)(fp + 8), 8);
+        if (lr) {
+            char d[160];
+            rt_log("[HLE_INFO] hid:   frame %2d %s", n, ldr_describe(lr, d, sizeof d));
+        }
+        // 帧链必须向高地址单调增长；坏链/环（或超过 16 MB）立即停止。
+        if (next <= fp || next - fp > (16u << 20)) break;
+        fp = next;
+    }
+}
+
 // 《健身环大冒险》适配：颜色 getter 的宿主实现，挂在 sdk 模块 GOT 0x11E4348 上。
 // 崩溃链（已用生成代码核对）：
 //   sdk+0x355e60  nn::hid::GetNpadControllerColor(out, id) 校验 NpadId 后，通过
@@ -512,6 +640,12 @@ static void ov_sdk_hid_color_get(Cpu *c) {
     const uint32_t *idp = (const uint32_t *)arg_p(c, 1);
     uint32_t id = 0xffffffffu;
     if (idp) memcpy(&id, idp, sizeof id);
+
+    // 《健身环大冒险》适配：控制器管理器白盒探针（见文件上方的说明）。
+    // 第一次调用时扫描 main 里的 hidbus 虚表槽；前 6 次调用打印 Guest 帧链，
+    // 用来定位“调完 GetNpadControllerColor 之后没有继续调 hidbus::GetBusHandle”的函数。
+    hid_log_color_caller(c);
+    hid_scan_controller_vtables();
 
     // 先修复共享内存（style_tag + 颜色）：即使还有别的 SDK 代码走真实 getter，
     // 它们看到的也是“已连接、颜色有效”的状态，不会再返回 0x58cca。

@@ -1980,7 +1980,13 @@ static int job_rescue_enabled(void) {
 }
 
 // 补发 LightEvent signal：持有 G，CAS 1 -> 2，然后按优先级唤醒一个 WaitForAddress 等待者。
-// 返回 1 表示确实补发了；0 表示事件字已经变了（别的线程先处理）或 f8=9 的任务仍有执行者。
+// 返回值（调用方必须区分，不能把 -1 当成“已补发”）：
+//   1  = 确实补发了（CAS 1 -> 2 成功；f8=9 时还释放了任务完成事件）；
+//   0  = CAS 失败：事件字已经变了（别的线程先 signal/consume，本次无需补发）；
+//   -1 = 拒绝补发：f8=9 的任务仍有真正的执行者，让 worker 自己推进。
+// 上一版把 -1 和 0 混在一起返回 0，main-idle 因此打印“word changed (word now 0x1)”，
+// 看起来像 CAS 笔误；实际上 CAS 根本没执行，是 task_executor_busy() 把被抢占在
+// IsComplete 里等虚拟核的 worker 误判成了执行者（见 thread_in_task_bookkeeping）。
 static int job_signal_event(uint64_t addr) {
     lock();
     uint64_t job = addr > 0x168 ? addr - 0x168 : 0;
@@ -1992,7 +1998,7 @@ static int job_signal_event(uint64_t addr) {
         uint64_t task = 0;
         if (!dbg_u64(job + 0x128, &task) || (task && !task_finished_no_executor(task))) {
             unlock();
-            return 0;
+            return -1;
         }
         was9 = 1;
     }
@@ -2005,9 +2011,15 @@ static int job_signal_event(uint64_t addr) {
         if (job && plat_mem_readable(job + 0xf8, 4))
             __atomic_store_n((uint32_t *)(uintptr_t)(job + 0xf8), 1, __ATOMIC_RELAXED);
         // f8=9：任务完成事件也补发一次，释放停在 f_7000f403a0 的 worker。
+        // 顺序必须在槽事件 CAS 之后：先让主线程的完成条件成立，再放 worker 去收尾。
         if (was9) job_release_task_of_slot(job);
         RtThread *w = pick(W_ADDRESS, addr);
         if (w) wake(w, 0);
+    } else if (was9) {
+        // 槽事件在这几微秒里被别的线程 signal（主线程会自动被唤醒），但 f8=9 的 worker
+        // 仍然停在任务完成事件上；这里同样要释放它，否则这个 slot 会被永久占住。
+        // job_release_task_of_slot 内部会重新确认“任务没有执行者”，重复调用是安全的。
+        job_release_task_of_slot(job);
     }
     unlock();
     return ok;
@@ -2156,7 +2168,9 @@ void kern_job_poll(void) {
     if (task_event_layout(waddr, NULL)) return;
     uint64_t job = 0;
     if (!job_event_ready(waddr, &job) || !job_rescue_enabled()) return;
-    if (job_signal_event(waddr)) {
+    // 注意：job_signal_event 的 -1（任务仍有真正的执行者）不是错误，下一次 2 ms 轮询会重试；
+    // 只有 > 0（确实 CAS 成功）才记账/打印，避免把“拒绝补发”误当成“已救援”。
+    if (job_signal_event(waddr) > 0) {
         // 只打印前 5 次完整现场；之后静默补发（见 g_job_rescue_logs 的说明）。
         if (plat_xadd32(&g_job_rescue_logs, 1) < 5) {
             // 同时打印该 slot 当前 task 的名字和条目队列状态：如果 qcount 很大或是
@@ -2419,6 +2433,43 @@ static int task_event_layout(uint64_t addr, uint64_t *task_out) {
     return 1;
 }
 
+// 《健身环大冒险》适配：线程是否只是被抢占在任务的“只读收尾判定”里、正在等虚拟核心。
+//
+// 28.5 秒主线程冻结的停帧现场（main-idle / hang: 段）：
+//   工作线程 0x100c 被抢占时 pc=main+0x134f80（f_7000134f80，任务的 IsComplete 判定），
+//   lr=main+0xf403f8（f_7000f403a0 的等待调用点），x20=task、x21=task+0x28；
+//   它已经不在任何虚拟核上（core=-1、排在 g_core_wait，mask=0x2 只允许 core 1，
+//   而 core 1 当时被音频线程 0x1019 占着），wkind==W_NONE。
+// 这段代码只读 task+0x70（progress）并调用任务虚表 +0x10（f_7000f40690，返回
+// task+0xc0 的完成目标），既不写队列/回调状态，也不执行任务回调。它的“工作”已经
+// 全部完成，只是在等一个虚拟核来做最后一次只读比较。把它算作“仍在执行任务”会让
+// task_finished_no_executor() 一直为假，任何补发都被拒绝——这就是那 28.5 秒。
+//
+// 判定条件（三者缺一不可，宁可误判为忙也不误伤回调）：
+//   - 不在虚拟核上（cur_core < 0）：在核上运行说明它随时可能继续推进，交给它自己完成；
+//   - 不在 Guest 等待里（wkind == W_NONE）：排除真正阻塞在锁/事件上的线程；
+//   - Guest pc 是下面三个只读函数之一。间接调用会把目标写进 c->pc（见 rt_dispatch），
+//     所以被抢占在任务回调里的线程 pc 是回调地址，不会被豁免。
+#define GUEST_TASK_WAIT_FN     0x7000f403a0ull   // f_7000f403a0：等待前/返回后的收尾（只读任务状态）
+#define GUEST_TASK_ISCOMPLETE  0x7000134f80ull   // f_7000134f80：任务 IsComplete 判定（读 progress/target）
+#define GUEST_TASK_TARGET_FN   0x7000f40690ull   // f_7000f40690：虚表 +0x10，返回 task+0xc0 完成目标
+
+static int thread_in_task_bookkeeping(RtThread *t) {
+    if (__atomic_load_n(&t->cur_core, __ATOMIC_RELAXED) >= 0) return 0;
+    if (__atomic_load_n(&t->wkind, __ATOMIC_RELAXED) != W_NONE) return 0;
+    Cpu *c = t->cur ? t->cur : t->cpu;
+    if (!c) return 0;
+    uint64_t pc = __atomic_load_n(&c->pc, __ATOMIC_RELAXED);
+    return pc == GUEST_TASK_WAIT_FN || pc == GUEST_TASK_ISCOMPLETE || pc == GUEST_TASK_TARGET_FN;
+}
+
+// 诊断：最近一次 task_executor_busy() 判定为“忙”的线程现场。只在持有 G 的判定路径
+// 写入（纯诊断用，不参与逻辑）；main-idle 拒绝补发时把它打印出来，就能直接看出是
+// 哪个线程、停在哪个 Guest 函数，而不必再等一次 hang 转储。
+static uint32_t g_task_busy_handle;
+static uint64_t g_task_busy_pc;
+static int g_task_busy_core;
+
 // 《健身环大冒险》适配：是否还有线程仍在执行指定的 actor 计算任务。
 //
 // f_7000f40420（批处理）和 f_7000f41630（slot 分发器）都把当前任务对象保存在
@@ -2431,15 +2482,33 @@ static int task_event_layout(uint64_t addr, uint64_t *task_out) {
 // 不算“仍在执行”。调用时持有全局锁 G：g_all / t->cur 的链表结构受 G 保护；寄存器
 // 值用原子读，允许与正在运行的线程轻微竞争（只用于判定，不写 Guest 内存）。
 static int task_executor_busy(uint64_t task, uint64_t addr, RtThread *self) {
+    // 先清空诊断现场：如果本次没有找到执行者（task_finished_no_executor 因为
+    // state/lock/环形计数不满足而失败），日志里的“executor thread”应显示 0，
+    // 而不是上一次判定留下的旧线程。
+    g_task_busy_handle = 0;
+    g_task_busy_pc = 0;
+    g_task_busy_core = -1;
     for (RtThread *t = g_all; t; t = t->all) {
         if (t == self || t->exited) continue;
         if (t->wkind == W_ADDRESS && t->waddr == addr) continue;       // 已睡在完成事件上
-        if (t->wkind == W_LOCK && t->waddr == task + 0x1c) return 1;   // 等任务锁：还在任务里
+        if (t->wkind == W_LOCK && t->waddr == task + 0x1c) {           // 等任务锁：还在任务里
+            g_task_busy_handle = t->handle;
+            g_task_busy_pc = 0;
+            g_task_busy_core = t->cur_core;
+            return 1;
+        }
         Cpu *c = t->cur ? t->cur : t->cpu;
         if (!c) continue;
         uint64_t r20 = __atomic_load_n(&c->x[20], __ATOMIC_RELAXED);
         uint64_t r21 = __atomic_load_n(&c->x[21], __ATOMIC_RELAXED);
-        if (r20 == task || r21 == task || r21 == task + 0x28) return 1;
+        if (r20 != task && r21 != task && r21 != task + 0x28) continue;
+        // 寄存器命中后还要排除“只是被抢占、停在只读收尾判定里等虚拟核”的线程：
+        // 见 thread_in_task_bookkeeping() 的 28.5 秒现场说明。
+        if (thread_in_task_bookkeeping(t)) continue;
+        g_task_busy_handle = t->handle;
+        g_task_busy_pc = __atomic_load_n(&c->pc, __ATOMIC_RELAXED);
+        g_task_busy_core = t->cur_core;
+        return 1;
     }
     return 0;
 }
@@ -2662,7 +2731,7 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
     uint64_t msvc_pc = m ? __atomic_load_n(&m->last_svc_pc, __ATOMIC_RELAXED) : 0;
 
     static const char *const wk_name[] = {"none", "lock", "condvar", "address", "sync"};
-    char svc_s[160], mpc_s[160], mlr_s[160], trig_s[160], vs[128];
+    char svc_s[160], mpc_s[160], mlr_s[160], trig_s[160], vs[128], busy_s[160];
     const char *trigger = !t ? "host watchdog (idle_watch)" : is_main ? "main" : "background";
     uint32_t t_handle = t ? __atomic_load_n(&t->handle, __ATOMIC_RELAXED) : 0;
     rt_log("[HLE_INFO] main-idle: frames=%llu unchanged for %llu ms; main %#x p%d state=%s core=%d wait=%s obj=%#llx "
@@ -2718,9 +2787,28 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
                        "stayed 1; injecting LightEvent signal (set XC3_JOB_RESCUE=0 to disable)",
                        (unsigned long long)rescue_job, (unsigned long long)waddr);
                 int ok = job_signal_event(waddr);
-                rt_log("[HLE_INFO] main-idle: job rescue %s (word now %#x)",
-                       ok ? "signal injected" : "not needed (word changed)",
-                       __atomic_load_n((const uint32_t *)(uintptr_t)waddr, __ATOMIC_RELAXED));
+                uint32_t wnow = __atomic_load_n((const uint32_t *)(uintptr_t)waddr, __ATOMIC_RELAXED);
+                if (ok > 0) {
+                    rt_log("[HLE_INFO] main-idle: job rescue: signal injected (CAS 1 -> 2 succeeded, word now %#x)", wnow);
+                } else if (ok == 0) {
+                    // CAS 真的没执行成功：事件字在这几微秒里被别的线程改了（正常竞态）。
+                    rt_log("[HLE_INFO] main-idle: job rescue skipped: completion word already changed (word now %#x)", wnow);
+                } else {
+                    // -1：f8=9 的任务仍有真正的执行者。上一版误报成 "word changed (word now 0x1)"，
+                    // 掩盖了“CAS 从未执行”；这里把任务字段和判定为忙的线程现场一并打印出来。
+                    uint64_t ttask = 0;
+                    uint32_t st18 = 0, lk1c = 0, c0 = 0, c4 = 0;
+                    if (dbg_u64(rescue_job + 0x128, &ttask) && ttask && plat_mem_readable(ttask, 0xd0)) {
+                        dbg_u32(ttask + 0x18, &st18);
+                        dbg_u32(ttask + 0x1c, &lk1c);
+                        dbg_u32(ttask + 0xc0, &c0);
+                        dbg_u32(ttask + 0xc4, &c4);
+                    }
+                    rt_log("[HLE_WARN] main-idle: job rescue deferred: task %#llx state=%u lock=%u ring c0=%u c4=%u; "
+                           "executor thread %#x core=%d pc=%s; not injecting (worker will finish it)",
+                           (unsigned long long)ttask, st18, lk1c, c0, c4, g_task_busy_handle, g_task_busy_core,
+                           ldr_describe(g_task_busy_pc, busy_s, sizeof busy_s));
+                }
             }
         }
     }
@@ -3505,6 +3593,9 @@ int kern_svc(Cpu *c, uint32_t imm) {
                 // f8==9：worker 停在任务汇总收尾（f_7000f41630 写完 f8=9 后调用
                 // f_7000f403a0 等任务完成事件）。task_executor_busy 遍历 g_all 需要 G，
                 // 在这里做最终确认；任务仍有执行者就落回正常等待，让 worker 自己推进。
+                // 注意：被抢占在只读收尾判定（IsComplete 等）里等虚拟核的 worker 不算
+                // 执行者（见 thread_in_task_bookkeeping 的 28.5 秒现场），否则这里和
+                // job_signal_event 都会永远拒绝补发。
                 uint64_t task = 0;
                 if (!dbg_u64(job + 0x128, &task) || (task && !task_finished_no_executor(task)))
                     ready = 0;
