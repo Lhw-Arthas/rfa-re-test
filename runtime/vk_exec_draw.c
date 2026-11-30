@@ -914,6 +914,23 @@ static VkDescriptorBufferInfo c0_info(VkExec *ex, int st) {
     return (VkDescriptorBufferInfo){B.c0_buf[k], B.c0_off[k], VK_C0_BYTES};
 }
 
+// 《健身环大冒险》诊断：纹理 / uniform 绑定结果计数（声明与说明见 vk_exec.h）。
+// 只在“每次真正解析/命中”时累加，热路径代价是一次 relaxed 原子加；`vk_exec_dbg_stats`
+// 在没有写者时读取，因此不需要加锁。定义放在 ubo_info 之前：C 语言里 static 变量必须先声明后使用。
+static uint64_t dbg_bind_zero, dbg_bind_noslot, dbg_bind_ok, dbg_bind_fail, dbg_bind_noview, dbg_bind_memo;
+static uint64_t dbg_ubo_zero, dbg_c1_zero;
+
+void vk_exec_dbg_stats(VkExecDbgStats *out) {
+    out->zero = __atomic_load_n(&dbg_bind_zero, __ATOMIC_RELAXED);
+    out->noslot = __atomic_load_n(&dbg_bind_noslot, __ATOMIC_RELAXED);
+    out->ok = __atomic_load_n(&dbg_bind_ok, __ATOMIC_RELAXED);
+    out->fail = __atomic_load_n(&dbg_bind_fail, __ATOMIC_RELAXED);
+    out->noview = __atomic_load_n(&dbg_bind_noview, __ATOMIC_RELAXED);
+    out->memo = __atomic_load_n(&dbg_bind_memo, __ATOMIC_RELAXED);
+    out->ubo_zero = __atomic_load_n(&dbg_ubo_zero, __ATOMIC_RELAXED);
+    out->c1_zero = __atomic_load_n(&dbg_c1_zero, __ATOMIC_RELAXED);
+}
+
 // The buffer range limits, read once: the device's properties are a cold cache line on every binding of every draw.
 static struct { uint64_t ubo_max, ubo_align, sbo_max, sbo_align; } LIM;
 
@@ -937,6 +954,11 @@ static VkDescriptorBufferInfo ubo_info(VkExec *ex, int st, int slot) {
             if (c1 < len && bind_range(ex, (uint64_t)(uintptr_t)code + c1, len - c1, align, max, VK_MUSE_UBO, 0, &bi))
                 return bi;
         }
+        // 《健身环大冒险》诊断：c1（编译器常量段，间接跳转的跳转表）没绑上——着色器读到全零。
+        uint64_t k = __atomic_fetch_add(&dbg_c1_zero, 1, __ATOMIC_RELAXED);
+        if (k < 4)
+            rt_log("[HLE_WARN] vk_exec: compiler constants c1 of stage %d (program %llu) are not backed: a zero buffer is bound",
+                   st, (unsigned long long)prog_serial(ex, st));
     } else if (slot >= 3 && slot - 3 < 18) {
         const p_bind_buf *b = &ex->ubo[st][slot - 3];
         if (b->size && vk_usnap_find(b->addr, b->size < max ? b->size : max, align, &bi)) {   // as of the submit call
@@ -944,6 +966,12 @@ static VkDescriptorBufferInfo ubo_info(VkExec *ex, int st, int slot) {
             return bi;
         }
         if (bind_range(ex, b->addr, b->size, align, max, VK_MUSE_UBO, 0, &bi)) return bi;
+        // 《健身环大冒险》诊断：着色器声明的用户 uniform 缓冲（c3 起）没有成功绑定——变换矩阵等
+        // 全部读成 0，顶点会塌缩到原点/画面全黑。
+        uint64_t k = __atomic_fetch_add(&dbg_ubo_zero, 1, __ATOMIC_RELAXED);
+        if (k < 8)
+            rt_log("[HLE_WARN] vk_exec: uniform buffer c%d of stage %d (addr %#llx, size %llu) is not backed: "
+                   "a zero buffer is bound", slot, st, (unsigned long long)b->addr, (unsigned long long)b->size);
     }
     return zero_info(max);
 }
@@ -1214,6 +1242,7 @@ static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage,
     typeof(TD[0]) *m = &TD[(h * 0x9E3779B97F4A7C15ull ^ (uint64_t)r->type << 7 ^ (uint64_t)separate) >> 51];
     if (m->valid && m->h == h && m->type == r->type && m->separate == separate && m->sgen == sg &&
         slot_still(&m->gen, m->tok, h, gen)) {
+        __atomic_fetch_add(&dbg_bind_memo, 1, __ATOMIC_RELAXED);   // 《健身环大冒险》诊断：描述符缓存命中
         if (m->epoch != ep) {   // the slot's first binding in this submission: only its storage check is due
             vk_texture_by_id_locked((int)(h & 0xfffff), NULL, NULL);
             m->epoch = ep;
@@ -1247,7 +1276,23 @@ static void tex_info_full(VkExec *ex, const GfxShaderRes *r, uint64_t h, int sto
         view_t v;
         int hv;
         const VkTexImage *img = vk_texture_by_id_locked((int)(h & 0xfffff), &v, &hv);
-        if (img) view = get_view(ex, img, &v, hv, r->type, storage, r->format), *image = img->image;
+        if (img) {
+            view = get_view(ex, img, &v, hv, r->type, storage, r->format), *image = img->image;
+            // 《健身环大冒险》诊断：句柄解析成功 / 视图不兼容。视图不兼容时上面会静默回落到 dummy
+            // 纹理（画面该处恒为黑色），所以这里除了计数还给前 8 次打印具体句柄、类型和图像尺寸，
+            // 让日志能直接指出“哪张纹理、哪个着色器槽位”没绑上。
+            if (view) {
+                __atomic_fetch_add(&dbg_bind_ok, 1, __ATOMIC_RELAXED);
+            } else {
+                uint64_t k = __atomic_fetch_add(&dbg_bind_noview, 1, __ATOMIC_RELAXED);
+                if (k < 8)
+                    rt_log("[HLE_WARN] vk_exec: texture handle %#llx (type %#x, slot %d) resolved to a %ux%u (samples %u) "
+                           "image but no compatible view: a dummy texture is bound",
+                           (unsigned long long)h, (unsigned)r->type, (int)r->slot, img->width, img->height, img->samples);
+            }
+        } else {
+            __atomic_fetch_add(&dbg_bind_fail, 1, __ATOMIC_RELAXED);
+        }
         if (img && storage) vk_texture_storage_bound_locked(img);
         if (img && !storage && ex->nfbl && in_fbl(ex, img->image)) layout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         if (!storage && !separate) {
@@ -1615,6 +1660,13 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
                     uint64_t h = 0;
                     if (img) h = slot >= 0 && slot < 32 ? ex->img[st][slot] : 0;
                     else h = slot >= 0 && slot < 128 ? ex->tex[st][slot] : 0;
+                    // 《健身环大冒险》诊断：采样纹理（非 storage image）的槽位覆盖情况。r->slot 由着色器
+                    // 的 c2 偏移算出；< 0 说明该偏移落在运行时认识的段之外（可能对应 NVN 版本布局差异），
+                    // 这是句柄永远绑不上、画面全黑的第一嫌疑。
+                    if (!img) {
+                        if (r->slot < 0) __atomic_fetch_add(&dbg_bind_noslot, 1, __ATOMIC_RELAXED);
+                        else if (!h) __atomic_fetch_add(&dbg_bind_zero, 1, __ATOMIC_RELAXED);
+                    }
                     tex_info(ex, r, h, img, r->separate, &o[k].image);
                     o[k].w[2] = (uint32_t)o[k].image.imageLayout;   // zero the tail padding
                 }
@@ -2362,6 +2414,16 @@ static void scene_widen(VkExec *ex) {
 
 static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     if (ex->render_disabled) return 0;
+    // 《健身环大冒险》诊断：NVN 的默认窗口原点是左下（GL，见 docs/maxwell.md §1.15），而运行时的
+    // 视口/剪刀/正面绕序按 XC3 的“左上”实现（record_fixed 的负高度视口）。如果游戏从未调用
+    // nvnDeviceSetWindowOriginMode(UPPER_LEFT)，画面会整体上下镜像（这本身不会全黑，但说明
+    // “原点模式”确实是 RFA 与 XC3 的一处差异，后续要按原点模式翻转）。只在首次绘制时打印一次。
+    static int origin_warned;
+    if (!origin_warned && nvn_window_origin_lower_left()) {
+        origin_warned = 1;
+        rt_log("[HLE_WARN] vk_exec: the game keeps NVN's default LOWER_LEFT window origin; the replay's viewport/scissor "
+               "flip assumes UPPER_LEFT (as XC3 sets): the picture may be mirrored vertically");
+    }
     cb_res(ex);
     dummies_init();
     if (ex->pass_noatt) {   // no attachment: the pass covers this draw's viewport or scissor, reopened when it needs more

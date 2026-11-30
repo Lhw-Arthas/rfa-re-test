@@ -52,8 +52,11 @@ static int nfw;
 
 uint64_t vk_exec_recording_fence(void) { return x_here ? X.fence : 0; }
 
+// 《健身环大冒险》诊断：这张表不再只在 XC3_TRACE=gfx 时记录。第 300/600/900 次 Present 会打印
+// “这次 Present 之前 GPU 写过哪些纹理”，从而直接回答“窗口纹理本帧到底有没有被画过”。
+// 表很小（64 项），每次写入只是一次线性查找；正常帧的写入次数在几十次以内。
 void vk_exec_frame_written(const tex_t *t) {
-    if (!(rt_trace & RT_TRACE_GFX) || !t) return;
+    if (!t) return;
     for (int i = 0; i < nfw; i++)
         if (fw[i].mem == t->mem) { fw[i].n++; return; }
     if (nfw == 64) return;
@@ -176,29 +179,78 @@ static void pt_pass_end(VkExec *ex) {
     vk_completion_add(ex->fence, pt_read, r);
 }
 
+// 《健身环大冒险》诊断：第 300/600/900 次 Present（进入标题/过场以后）打印一行“渲染覆盖”摘要，
+// 即使没有开启 XC3_TRACE=gfx 也会输出。它回答四个问题：
+//   1. 自上次 Present 以来，replay 里到底开过多少 pass、执行/跳过多少 draw（issued/seen 的差值就是被跳过的）；
+//   2. 纹理句柄绑定是否成功（zero/noslot/fail/noview 任何一项持续增长，都会让采样结果变黑）；
+//   3. 本次上屏的窗口纹理在这段时间里有没有被 GPU 写过（written=1/0）；
+//   4. 被写过的纹理清单（mem/尺寸/NVN 格式/写入次数），用来判断“场景渲染进哪张纹理”。
+// 说明：异步 replay 下这些计数最多滞后一帧，对判定“有没有画”没有影响。
+static void sample_frame_log(const tex_t *p, uint64_t frame, const VkExecFrame *f, int hit) {
+    VkExecDbgStats bs;
+    vk_exec_dbg_stats(&bs);
+    // trace 关闭时 vk_exec_frame 不会被清空（flight.c 依赖它一直累加），所以这里保存上一次采样的
+    // 快照、打印增量：第 300 帧是“启动到 300 帧”的总量，第 600 帧是“300→600 帧”的增量。
+    static VkExecFrame prev;
+    VkExecFrame cur = *f;
+    uint64_t passes = cur.passes - (cur.passes >= prev.passes ? prev.passes : 0);
+    uint64_t draws = cur.draws - (cur.draws >= prev.draws ? prev.draws : 0);
+    uint64_t seen = cur.draws_seen - (cur.draws_seen >= prev.draws_seen ? prev.draws_seen : 0);
+    uint64_t clears = cur.clears - (cur.clears >= prev.clears ? prev.clears : 0);
+    uint64_t copies = cur.copies - (cur.copies >= prev.copies ? prev.copies : 0);
+    uint64_t disp = cur.dispatches - (cur.dispatches >= prev.dispatches ? prev.dispatches : 0);
+    prev = cur;
+    rt_log("[HLE_INFO] present: frame=%llu coverage since last sample: passes=%llu draws=%llu/%llu clears=%llu "
+           "copies=%llu dispatches=%llu; tex binds (total): zero=%llu noslot=%llu ok=%llu fail=%llu noview=%llu "
+           "memo=%llu; ubo not backed: c1=%llu user=%llu; depth_minus_w=%d window_origin=%s; presented %p %ux%u/%#x "
+           "written_since_last_present=%d; written targets=%d",
+           (unsigned long long)frame, (unsigned long long)passes, (unsigned long long)draws,
+           (unsigned long long)seen, (unsigned long long)clears, (unsigned long long)copies,
+           (unsigned long long)disp, (unsigned long long)bs.zero, (unsigned long long)bs.noslot,
+           (unsigned long long)bs.ok, (unsigned long long)bs.fail, (unsigned long long)bs.noview,
+           (unsigned long long)bs.memo, (unsigned long long)bs.c1_zero, (unsigned long long)bs.ubo_zero,
+           nvn_depth_minus_w(), nvn_window_origin_lower_left() ? "LOWER_LEFT" : "UPPER_LEFT",
+           p ? (const void *)p->mem : NULL, p ? p->d.width : 0, p ? p->d.height : 0,
+           p ? (uint32_t)p->d.format : 0, hit, nfw);
+    // 前 8 个写入目标单列一行，格式与 XC3_TRACE=gfx 的 targets 列表一致。
+    char list[512] = "";
+    size_t o = 0;
+    for (int i = 0; i < nfw && i < 8; i++)
+        if (o < sizeof list - 48)
+            o += (size_t)snprintf(list + o, sizeof list - o, " %p:%ux%u/%#x*%u", (const void *)fw[i].mem, fw[i].w,
+                                  fw[i].h, fw[i].fmt, fw[i].n);
+    if (nfw > 8) snprintf(list + o, sizeof list - o, " ...");
+    rt_log("[HLE_INFO] present: frame=%llu wrote:%s", (unsigned long long)frame, list);
+}
+
 void vk_exec_frame_log(const tex_t *p, uint64_t frame) {
     pt_log(frame);
-    if (!(rt_trace & RT_TRACE_GFX)) return;
     VkExecFrame *f = &vk_exec_frame;
+    int trace = (rt_trace & RT_TRACE_GFX) != 0;
+    int sample = frame == 300 || frame == 600 || frame == 900;   // 《健身环大冒险》诊断采样帧
     int hit = 0;
     char list[512] = "";
     size_t o = 0;
     for (int i = 0; i < nfw; i++) {
         if (p && fw[i].mem == p->mem) hit = 1;
-        if (o < sizeof list - 48)
+        if ((trace || sample) && o < sizeof list - 48)
             o += (size_t)snprintf(list + o, sizeof list - o, " %p:%ux%u/%#x*%u", (const void *)fw[i].mem, fw[i].w,
                                   fw[i].h, fw[i].fmt, fw[i].n);
     }
-    rt_log("frame %llu: submits %llu passes %llu draws %llu/%llu clears %llu copies %llu dispatches %llu; present %p "
-           "%ux%u/%#x written %d; feedback draws %llu barriers %llu restarts %llu layouts %llu; targets%s",
-           (unsigned long long)frame, (unsigned long long)f->submits,
-           (unsigned long long)f->passes, (unsigned long long)f->draws, (unsigned long long)f->draws_seen,
-           (unsigned long long)f->clears, (unsigned long long)f->copies, (unsigned long long)f->dispatches,
-           p ? (const void *)p->mem : NULL, p ? p->d.width : 0, p ? p->d.height : 0, p ? (uint32_t)p->d.format : 0,
-           hit, (unsigned long long)f->fb_draws, (unsigned long long)f->fb_barriers, (unsigned long long)f->fb_restarts,
-           (unsigned long long)f->fb_layouts, list);
-    memset(f, 0, sizeof *f);
-    nfw = 0;
+    if (trace) {   // XC3_TRACE=gfx：原有的每帧明细
+        rt_log("frame %llu: submits %llu passes %llu draws %llu/%llu clears %llu copies %llu dispatches %llu; present %p "
+               "%ux%u/%#x written %d; feedback draws %llu barriers %llu restarts %llu layouts %llu; targets%s",
+               (unsigned long long)frame, (unsigned long long)f->submits,
+               (unsigned long long)f->passes, (unsigned long long)f->draws, (unsigned long long)f->draws_seen,
+               (unsigned long long)f->clears, (unsigned long long)f->copies, (unsigned long long)f->dispatches,
+               p ? (const void *)p->mem : NULL, p ? p->d.width : 0, p ? p->d.height : 0, p ? (uint32_t)p->d.format : 0,
+               hit, (unsigned long long)f->fb_draws, (unsigned long long)f->fb_barriers, (unsigned long long)f->fb_restarts,
+               (unsigned long long)f->fb_layouts, list);
+        memset(f, 0, sizeof *f);
+    } else if (sample) {
+        sample_frame_log(p, frame, f, hit);
+    }
+    nfw = 0;   // 每次 Present 都清空写入表：表描述的是“两次 Present 之间的写入”
 }
 
 WEAK void vk_exec_op_draw(VkExec *ex, uint32_t op, const void *payload) {

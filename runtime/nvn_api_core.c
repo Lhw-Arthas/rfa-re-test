@@ -46,8 +46,24 @@ uint64_t nvn_new_serial(void) {
 static uint64_t last_fence;
 uint64_t nvn_fence_last(void) { return __atomic_load_n(&last_fence, __ATOMIC_ACQUIRE); }
 
-static int depth_minus_w;
+// 《健身环大冒险》适配：NVN 的深度的默认值是 NEAR_IS_MINUS_W（近平面 = -w，OpenGL 约定），
+// 见 docs/maxwell.md §1.5：“near = -w (GL, NVN default)”。原运行时把这里默认成 0（NEAR_IS_ZERO，
+// D3D/Vulkan 约定），对“启动时显式调用 nvnDeviceSetDepthMode”的游戏（如 XC3）没有影响，
+// 但对依赖 NVN 默认值、从不调用该接口的游戏（《健身环大冒险》的引擎极可能如此）会把裁剪空间
+// 的 z 下限当成 0：
+//   - 近平面到一半深度之间的几何全部被裁掉；
+//   - 如果游戏用反向 Z（近平面 → +w），几乎所有几何都被裁剪；
+//   - 全屏合成四边形若写在 z = -w（GL 的近平面），整个四边形被裁掉——画面全黑但游戏照常运行。
+// 因此默认值与 NVN 文档保持一致；游戏一旦显式调用 SetDepthMode，仍以调用值为准。
+// 注意：此值也在管线缓存键里（vk_pipeline.c 的 minus_w），改动后首次启动会重建相关管线。
+static int depth_minus_w = 1;
 int nvn_depth_minus_w(void) { return __atomic_load_n(&depth_minus_w, __ATOMIC_RELAXED); }
+
+// 《健身环大冒险》诊断：NVN 窗口原点模式，默认 LOWER_LEFT（GL），见 docs/maxwell.md §1.15。
+// 运行时的视口/剪刀/正面绕序目前按 XC3 的 UPPER_LEFT 实现；这里把游戏的选择暴露出来，
+// 让渲染日志能确认《健身环大冒险》到底有没有切换到 UPPER_LEFT。
+static int window_origin_lower_left = 1;
+int nvn_window_origin_lower_left(void) { return __atomic_load_n(&window_origin_lower_left, __ATOMIC_RELAXED); }
 
 void nvn_guest_written(uint64_t addr, uint64_t size) {
     if (size) gfx_backend()->guest_written(addr, size);
@@ -253,6 +269,14 @@ NVN_API(nvnDeviceInstallDebugCallback) {
 NVN_API(nvnDeviceSetWindowOriginMode) {
     uint32_t m = (uint32_t)arg_x(c, 1);
     ((dev_t_ *)arg_p(c, 0))->origin = m;
+    __atomic_store_n(&window_origin_lower_left, m == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT, __ATOMIC_RELAXED);
+    // 《健身环大冒险》诊断：这个调用只发生在初始化阶段，强制打印（前 4 次），不受 XC3_TRACE=gfx 限制。
+    // 如果整份日志里都没有这一行，说明游戏用的是 NVN 默认的 LOWER_LEFT 窗口原点。
+    static volatile int32_t n;
+    if (n < 4) {
+        n++;
+        rt_log("[HLE_INFO] nvn: DeviceSetWindowOriginMode(%s)", m ? "UPPER_LEFT (D3D/Vulkan)" : "LOWER_LEFT (GL, NVN default)");
+    }
     NVN_LOG("window origin %s", m ? "upper left (as D3D and Vulkan)" : "lower left (GL)");
 }
 // void nvnDeviceSetDepthMode(NVNdevice *d, NVNdepthMode mode)
@@ -260,6 +284,12 @@ NVN_API(nvnDeviceSetDepthMode) {
     uint32_t m = (uint32_t)arg_x(c, 1);
     ((dev_t_ *)arg_p(c, 0))->depth_mode = m;
     __atomic_store_n(&depth_minus_w, m == NVN_DEPTH_MODE_NEAR_IS_MINUS_W, __ATOMIC_RELAXED);
+    // 《健身环大冒险》诊断：同上，强制打印前 4 次。没有这一行 = 游戏依赖 NVN 默认的 NEAR_IS_MINUS_W。
+    static volatile int32_t n;
+    if (n < 4) {
+        n++;
+        rt_log("[HLE_INFO] nvn: DeviceSetDepthMode(%s)", m ? "NEAR_IS_ZERO (D3D/Vulkan)" : "NEAR_IS_MINUS_W (GL, NVN default)");
+    }
     NVN_LOG("depth mode %s", m ? "near is 0 (as D3D and Vulkan)" : "near is -w (GL): vertex shaders map z to (z+w)/2");
 }
 // void nvnDeviceFinalizeCommandHandle(NVNdevice *d, NVNcommandHandle h)

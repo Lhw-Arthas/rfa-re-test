@@ -154,6 +154,26 @@ extern VkExecFrame vk_exec_frame;
 void vk_exec_frame_written(const tex_t *t);                    // vk_texture_gpu_written: t rendered or copied into
 uint64_t vk_exec_recording_fence(void);                        // fence of the submission this thread records, else 0
 void vk_exec_frame_log(const tex_t *presented, uint64_t frame);
+
+// 《健身环大冒险》诊断：着色器资源绑定结果的累计计数（vk_exec_draw.c 维护，第 300/600/900 次 Present 打印）。
+// 全黑画面最常见的一种静默失败是：着色器从 c2 常量段读到的纹理句柄/槽位解析失败，运行时回落到
+// dummy 纹理；或者着色器声明的 uniform 缓冲没有绑定成功，运行时回落到全零缓冲——画面全黑但没有任何
+// 错误日志。这组计数把这两种情况直接量化：
+//   纹理：
+//   zero   —— 着色器引用了这个槽位，但命令缓冲里没有句柄（h == 0，通常说明游戏没有 BindTexture）；
+//   noslot —— 句柄非零，但按 c2 偏移算出的槽位不在运行时认识的范围内（NVN 版本布局差异会表现为这里增长）；
+//   ok     —— 非零句柄解析到了真实纹理；
+//   fail   —— 非零句柄解析不到纹理（绑定 dummy）；
+//   noview —— 解析到了纹理，但视图类型/采样数不兼容（仍然绑定 dummy，这是最隐蔽的一类）；
+//   memo   —— 纹理描述符缓存命中（本次没有重新解析）。
+//   uniform：
+//   ubo_zero —— 着色器声明的用户 uniform 缓冲（c3 及以后）没有成功绑定，回落到全零缓冲；
+//   c1_zero  —— 着色器编译器常量段（c1，间接跳转的跳转表）没有成功绑定，回落到全零缓冲。
+typedef struct {
+    uint64_t zero, noslot, ok, fail, noview, memo;
+    uint64_t ubo_zero, c1_zero;
+} VkExecDbgStats;
+void vk_exec_dbg_stats(VkExecDbgStats *out);   // 原子读取累计值（任意线程可调用）
 // Called at each present before the upload batch is flushed: notes the presented image (w x h in fmt), and the scaled
 // scene's result still waiting for the frame (vk_exec_draw.c tup_fixup) goes into it through the upload batch.
 void vk_exec_tup_present(VkImage img, VkFormat fmt, uint32_t w, uint32_t h);

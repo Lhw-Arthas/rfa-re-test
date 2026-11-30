@@ -46,7 +46,8 @@ uint64_t nvn_new_serial(void);                             // next tex_t / prog_
 void nvn_fence_sync_replayed(sync_t *s);                    // the replay reached a CommandBufferFenceSync
 void nvn_replayed_syncs_fence(uint64_t f);                  // the submit replayed since the last call has fence f
 uint64_t nvn_fence_last(void);                             // fence value of the newest submit (0 before the first)
-int nvn_depth_minus_w(void);                               // 1 after DeviceSetDepthMode(NEAR_IS_MINUS_W), else 0
+int nvn_depth_minus_w(void);                               // 1 while the depth mode is NEAR_IS_MINUS_W (NVN default)
+int nvn_window_origin_lower_left(void);                    // 1 while the window origin is LOWER_LEFT (GL, NVN default)
 void nvn_guest_written(uint64_t addr, uint64_t size);      // the host or the game wrote pool storage: back end re-reads
 // XC3_TRACE=perf: MemoryPoolFlushMappedRange [0] and BufferFlushMappedRange [1] calls [0] and bytes [1] by the pool's
 // CPU class (0 CPU_CACHED, 1 CPU_UNCACHED, 2 other) since the previous call.

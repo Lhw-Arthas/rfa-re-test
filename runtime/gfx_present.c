@@ -148,7 +148,15 @@ static volatile int32_t g_present_ok_logs, g_present_skip_logs;
 static VkBuffer g_srcbuf;
 static VmaAllocation g_srcalloc;
 static uint8_t *g_srcptr;
-static int g_src_left = 3, g_src_w, g_src_h, g_src_x, g_src_y;
+static VkDeviceSize g_src_cap;                  // 回读缓冲当前容量：前 3 帧只要 16 KiB，整屏帧会扩到 ~8 MiB
+static int g_src_w, g_src_h, g_src_x, g_src_y;
+// 《健身环大冒险》整屏采样帧：第 300 帧（约 5 秒，已经进入标题/过场画面）、600、900 帧。
+// 目的：排除“前 3 帧本来就是启动黑屏”的误判——如果这些帧仍然是 0 个非零 RGB texel，
+// 才是真的“渲染出来的画面全黑”。
+static int readback_plan(uint32_t frame, int *full) {
+    *full = frame == 300 || frame == 600 || frame == 900;
+    return frame < 3 || *full;
+}
 // Frame generation (vk_fg.c): the frame id the next blit presents (vk_present_frame_id), the one waiting to flip, and
 // what the flip tells the generator: the picture's rectangle and whether a menu covers it.
 static uint64_t g_fg_next, g_flip_fg;
@@ -828,11 +836,16 @@ static int src_texel4(VkFormat f) {
     }
 }
 
-// 64x64 RGBA8 大小（每 texel 按 4 字节回读）的宿主可见缓冲；第一次 Present 时创建。
-static int ensure_srcbuf(void) {
-    if (g_srcbuf) return g_srcptr != NULL;
+// 宿主可见回读缓冲；容量按需增长（前 3 帧 64x64，整屏帧 1920x1080x4）。扩容时销毁旧缓冲。
+// 一旦为整屏采样分配过，就保留到进程结束：只多占 ~8 MiB，省得在第 600/900 帧重复分配。
+static int ensure_srcbuf(VkDeviceSize need) {
     VkCtx *c = vk_ctx();
-    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64u * 64u * 4u,
+    if (g_srcbuf && g_src_cap >= need) return g_srcptr != NULL;
+    if (g_srcbuf) {
+        vmaDestroyBuffer(c->vma, g_srcbuf, g_srcalloc);
+        g_srcbuf = VK_NULL_HANDLE, g_srcalloc = NULL, g_srcptr = NULL, g_src_cap = 0;
+    }
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = need,
                              .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
                                   .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
@@ -843,16 +856,23 @@ static int ensure_srcbuf(void) {
         return 0;
     }
     g_srcptr = info.pMappedData;
+    g_src_cap = need;
     return g_srcptr != NULL;
 }
 
-// 统计回读区域里“RGB 非零”的 texel（alpha 不算：RGBA8 的 alpha 常为 0/255，10-bit 的最高 2 位是 A）。
+// 判断一个 4 字节 texel 里“非零 RGB”要看哪些位：RGBA8/BGRA8 在低 24 位；
+// 10-10-10 和 11-11-10 打包格式的 RGB 在低 30 位（alpha 位不算，避免 A=1 被当成有画面）。
+static uint32_t src_rgb_mask(VkFormat fmt) {
+    return (fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
+            fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || fmt == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)
+               ? 0x3FFFFFFFu
+               : 0x00FFFFFFu;
+}
+
+// 统计回读区域里“RGB 非零”的 texel（前 3 帧的 64x64 中心小块）。
 static void src_readback_note(VkFormat fmt) {
     const uint32_t *px = (const uint32_t *)g_srcptr;
-    uint32_t mask = (fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
-                     fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || fmt == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)
-                        ? 0x3FFFFFFFu   // R10G10B10 在低 30 位
-                        : 0x00FFFFFFu;  // RGBA8/BGRA8 在低 24 位
+    uint32_t mask = src_rgb_mask(fmt);
     uint32_t n = (uint32_t)(g_src_w * g_src_h), col = 0, first = 0, max_rgb = 0;
     for (uint32_t i = 0; i < n; i++) {
         uint32_t v = px[i] & mask;
@@ -865,6 +885,36 @@ static void src_readback_note(VkFormat fmt) {
            "(first=0x%08x max_rgb=0x%08x)%s",
            g_src_w, g_src_h, g_src_x, g_src_y, (int)fmt, col, n, first, max_rgb,
            col ? "" : " -- the source image is black before the present blit");
+}
+
+// 《健身环大冒险》整屏回读：扫描整张 1920x1080 源纹理，统计非零 RGB 的 texel 数、最大值、
+// 第一个非零像素的位置，以及 4x4 网格里每一格的非零计数。网格让“只在角落有文字/动画”的画面
+// 也能一眼看出来（中心全黑、某角有值）。
+static void src_fullframe_note(VkFormat fmt, uint32_t frame) {
+    const uint32_t *px = (const uint32_t *)g_srcptr;
+    uint32_t mask = src_rgb_mask(fmt);
+    uint32_t w = (uint32_t)g_src_w, h = (uint32_t)g_src_h;
+    uint64_t n = (uint64_t)w * h, col = 0;
+    uint32_t max_rgb = 0, first = 0, fx = 0, fy = 0;
+    uint32_t cell[4][4] = {{0}};
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t cy = h > 3 ? y * 4 / h : 0;   // 4x4 网格行（有内容就算一格）
+        const uint32_t *row = px + (uint64_t)y * w;
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t v = row[x] & mask;
+            if (!v) continue;
+            if (!col) first = row[x], fx = x, fy = y;
+            col++;
+            if (v > max_rgb) max_rgb = v;
+            cell[cy][w > 3 ? x * 4 / w : 0]++;
+        }
+    }
+    rt_log("[HLE_INFO] present: frame=%u full-frame non-zero RGB=%llu/%llu max_rgb=%#08x first=(%u,%u) "
+           "grid(4x4, top-left first)=%u %u %u %u | %u %u %u %u | %u %u %u %u | %u %u %u %u%s",
+           frame, (unsigned long long)col, (unsigned long long)n, max_rgb, fx, fy,
+           cell[0][0], cell[0][1], cell[0][2], cell[0][3], cell[1][0], cell[1][1], cell[1][2], cell[1][3],
+           cell[2][0], cell[2][1], cell[2][2], cell[2][3], cell[3][0], cell[3][1], cell[3][2], cell[3][3],
+           col ? "" : " -- the whole source image is black before the present blit");
 }
 
 static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], int defer) {
@@ -1010,25 +1060,30 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     // 《健身环大冒险》适配：全黑上屏诊断——前 3 帧把源图像中心 64x64 回读到宿主内存（只接受
     // 4 字节/texel 的常见颜色格式）。源图是 GENERAL 布局；这里再插一次 ALL_COMMANDS→TRANSFER
     // 的可见性/读权限屏障，HDR 的 compute 读之后也成立。
-    int src_dbg = 0;
-    if (have_src && general && g_src_left > 0 && src_texel4(fmt) && ensure_srcbuf()) {
-        int rw = w < 64 ? w : 64, rh = h < 64 ? h : 64;
-        int rx = (cx + cw / 2) - rw / 2, ry = (cy + ch / 2) - rh / 2;
-        if (rx < 0) rx = 0;
-        if (ry < 0) ry = 0;
-        if (rx + rw > w) rx = w - rw;
-        if (ry + rh > h) ry = h - rh;
-        sync_barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                     VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                     VK_ACCESS_2_TRANSFER_READ_BIT);
-        VkBufferImageCopy bc = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                .imageOffset = {rx, ry, 0}, .imageExtent = {(uint32_t)rw, (uint32_t)rh, 1}};
-        vkCmdCopyImageToBuffer(cb, src, VK_IMAGE_LAYOUT_GENERAL, g_srcbuf, 1, &bc);
-        // 和 blit 之后同样的屏障：后续提交对源纹理的写入必须等待这次诊断读完成。
-        sync_barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
-                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
-        g_src_w = rw, g_src_h = rh, g_src_x = rx, g_src_y = ry;
-        src_dbg = 1;
+    int src_dbg = 0, full_dbg = 0;
+    uint32_t frame_no = g_frame;   // 本次 Present 的帧号（与上面的 present: frame=... 日志一致）
+    if (have_src && general && src_texel4(fmt) && readback_plan(frame_no, &full_dbg)) {
+        int rw = full_dbg ? w : (w < 64 ? w : 64), rh = full_dbg ? h : (h < 64 ? h : 64);
+        int rx = full_dbg ? 0 : (cx + cw / 2) - rw / 2, ry = full_dbg ? 0 : (cy + ch / 2) - rh / 2;
+        if (!full_dbg) {
+            if (rx < 0) rx = 0;
+            if (ry < 0) ry = 0;
+            if (rx + rw > w) rx = w - rw;
+            if (ry + rh > h) ry = h - rh;
+        }
+        if (ensure_srcbuf((VkDeviceSize)rw * (VkDeviceSize)rh * 4)) {
+            sync_barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                         VK_ACCESS_2_TRANSFER_READ_BIT);
+            VkBufferImageCopy bc = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                    .imageOffset = {rx, ry, 0}, .imageExtent = {(uint32_t)rw, (uint32_t)rh, 1}};
+            vkCmdCopyImageToBuffer(cb, src, VK_IMAGE_LAYOUT_GENERAL, g_srcbuf, 1, &bc);
+            // 和 blit 之后同样的屏障：后续提交对源纹理的写入必须等待这次诊断读完成。
+            sync_barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+            g_src_w = rw, g_src_h = rh, g_src_x = rx, g_src_y = ry;
+            src_dbg = full_dbg ? 2 : 1;
+        }
     }
     // 《健身环大冒险》适配：前 5 次 Present 打印实际上屏路径：
     //   path=vkCmdBlitImage  直接用 vkCmdBlitImage 做传输/格式转换（默认 SDR 路径，没有 shader）；
@@ -1133,15 +1188,12 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     }
     g_frame++;
     if (src_dbg && r == VK_SUCCESS) {
-        // 等这次提交完成再读回：命令缓冲里引用了 g_srcbuf，回读完成后立刻释放（只做 3 帧）。
+        // 等这次提交完成再读回（命令缓冲引用着 g_srcbuf）。缓冲保留到进程结束：整屏采样一共只有
+        // 第 300/600/900 三次，重复创建/销毁 8 MiB 缓冲没有意义。
         vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull);
         vmaInvalidateAllocation(c->vma, g_srcalloc, 0, VK_WHOLE_SIZE);
-        src_readback_note(fmt);
-        if (--g_src_left <= 0) {
-            vmaDestroyBuffer(c->vma, g_srcbuf, g_srcalloc);
-            g_srcbuf = VK_NULL_HANDLE;
-            g_srcptr = NULL;
-        }
+        if (src_dbg == 2) src_fullframe_note(fmt, frame_no);
+        else src_readback_note(fmt);
     }
     if (cap) {
         vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull);
