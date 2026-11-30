@@ -2012,7 +2012,7 @@ static void job_release_task_of_slot(uint64_t job) {
 
 // 《健身环大冒险》适配：slot 完成事件的就绪判定。返回：
 //   0 = 未就绪（继续正常等待）；
-//   1 = f8==0（worker 空闲，f_41990 的正常完成形态）；
+//   1 = f8==0 且 slot+0x128==0（worker 空闲且任务指针已清零，f_41990 的完整收尾形态）；
 //   2 = f8==9（worker 在 f_7000f41630 里把 f8 写成 9 后停在 f_7000f403a0 等任务完成事件）。
 // f8==9 的现场（最新日志）：slot 0x1351cf390、task=0x171558ab0("ActorCalcList")、
 // ring c0=c4=5、task+0x1c=0、q118=0，但 worker 永远等不到任务事件，主线程在 slot
@@ -2044,6 +2044,23 @@ static int job_event_ready(uint64_t addr, uint64_t *job_out) {
         }
         if (job_out) *job_out = job;
         return 2;
+    }
+    // 《健身环大冒险》适配：f8 == 0 只表示 worker 把状态字清回了“空闲”。f_7000f41990 的
+    // 收尾顺序是：清 slot+0x128（当前任务指针）→ 写 slot+0xf8 = 0 → signal 完成事件。
+    // 放宽工作线程核心掩码后多核并行，worker 写完 f8=0 到它返回调用者、把输出句柄写完
+    // 之间有一个微秒级窗口；此时若宿主提前替它补发完成信号，主线程会立刻去读还没写完的
+    // 输出（nvn CallCommands 收到过期句柄即由此暴露）。因此这里要求 slot+0x128 == 0
+    // （任务指针已清零）才认为 worker 已彻底退出本帧分发；否则本次不补发，等 worker 收尾
+    // 完成后的下一次 SVC / 看门狗轮询再判定（那时必然满足）。
+    uint64_t cur_task = ~0ull;
+    if (!dbg_u64(job + 0x128, &cur_task) || cur_task != 0) {
+        // 限频记录“f8=0 但任务指针还没清零”的窗口，确认该竞态确实被踩到过。
+        static volatile int32_t pending_logs;
+        if (plat_xadd32(&pending_logs, 1) < 16)
+            rt_log("[HLE_INFO] kernel: job slot %#llx f8=0 but slot+0x128=%#llx is still set; deferring the "
+                   "completion signal until the worker finishes its tail",
+                   (unsigned long long)job, (unsigned long long)cur_task);
+        return 0;
     }
     if (job_out) *job_out = job;
     return 1;

@@ -84,6 +84,7 @@ __attribute__((weak)) void nvn_submit_prepare(const uint64_t *handles, int n) { 
 __attribute__((weak)) void nvn_submit_prepare_async(const uint64_t *handles, uint64_t *out, int n) {
     memcpy(out, handles, sizeof *out * (size_t)n);
 }
+__attribute__((weak)) uint64_t nvn_handle_or_empty(uint64_t handle) { return handle; }   // nvn_api_cmd.c: the checker
 __attribute__((weak)) int gfx_replay_async(void) { return 0; }
 __attribute__((weak)) uint64_t gfx_replayed_submits(void) { return nvn_submit_count(); }
 
@@ -726,8 +727,14 @@ NVN_API(nvnQueueSubmitCommands) {
         plat_mutex_unlock(&submit_lock);
         if (hs != local) free(hs);
     } else {
+        // 《健身环大冒险》适配：同步回放路径同样把失效/空提交句柄换成静态空录制再交给后端，
+        // 避免回放线程走过已释放的录制副本（异步路径由 nvn_submit_prepare_async 完成）。
+        uint64_t local[32], *hs = n <= 32 ? local : malloc(sizeof *hs * (size_t)n);
+        if (!hs) rt_fatal("nvn: out of memory (submit of %d handles)", n);
         nvn_submit_prepare(h, n);
-        f = gfx_backend()->submit(h, n);
+        for (int i = 0; i < n; i++) hs[i] = nvn_handle_or_empty(h[i]);
+        f = gfx_backend()->submit(hs, n);
+        if (hs != local) free(hs);
     }
     if (!gfx_replay_async()) nvn_replayed_syncs_fence(f);   // the replay thread does it (vk_backend.c replay_main)
     uint64_t prev = __atomic_load_n(&last_fence, __ATOMIC_RELAXED);

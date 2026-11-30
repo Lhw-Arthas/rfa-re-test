@@ -248,6 +248,36 @@ uint64_t nvn_handle_bytes(uint64_t handle) {
     return n;
 }
 
+// ---- 《健身环大冒险》适配：失效录制句柄的限频告警与安全占位 ----
+// 放宽工作线程核心掩码后，多核并行会暴露句柄生命周期竞态：工作线程偶尔在
+// AddControlMemory 回收控制内存之后，或者在录制线程还没把句柄写回之前，把过期/空
+// 句柄传给 CallCommands / QueueSubmitCommands（现场：0x1e42d6d1908 不在 copy_live 中）。
+// 旧代码在这里 rt_fatal 直接炸掉整个进程；现在改为限频 [HLE_WARN] 并安全跳过：
+//   - CallCommands/CopyCommands：不内联这份录制，本次调用对它是空操作；
+//   - 提交路径：用下面的静态空录制占位，回放时等于跳过该句柄。
+// 句柄不是低位标志位/版本号匹配问题：handle 就是宿主副本地址（copy_live 按完整指针
+// 哈希），不在表里只能是“被 release_copies 回收”或“从未 EndRecording 注册”。
+#define DEAD_HANDLE_LOGS 32
+static uint64_t g_dead_handles;
+static void dead_handle_warn(const char *what, uint64_t handle) {
+    uint64_t n = __atomic_add_fetch(&g_dead_handles, 1, __ATOMIC_RELAXED);
+    // 前 32 次逐条打印，之后只在 2 的幂次（64/128/...）采样，避免持续刷屏。
+    if (n <= DEAD_HANDLE_LOGS || (n & (n - 1)) == 0)
+        rt_log("[HLE_WARN] nvn: %s: command handle %#llx is not a live recording (released or never recorded); "
+               "skipping it (%llu so far)", what, (unsigned long long)handle, (unsigned long long)n);
+}
+
+// 静态空录制 {OP_BEGIN, OP_END}：提交路径遇到失效句柄时的占位符。回放 walk() 读到
+// OP_BEGIN 后立刻遇到 OP_END，相当于安全跳过这份录制。它不注册进 copy_live，因此永远
+// 不会被 AddControlMemory 回收，也不需要任何锁。
+static const op_hdr g_empty_recording[2] = {{OP_BEGIN, sizeof(op_hdr)}, {OP_END, sizeof(op_hdr)}};
+
+// 提交侧把 handle 换成“live 句柄或静态空录制”。不打印日志：调用方（copy_touch /
+// nvn_submit_prepare_async）已经按限频打印过告警。
+uint64_t nvn_handle_or_empty(uint64_t handle) {
+    return nvn_handle_live(handle) ? handle : (uint64_t)(uintptr_t)g_empty_recording;
+}
+
 // Marks a live copy used by submission now; its size from OP_BEGIN to OP_END inclusive.
 static uint64_t copy_touch(uint64_t handle, uint64_t now, const char *what) {
     plat_mutex_lock_shared(&copy_lock);
@@ -255,8 +285,9 @@ static uint64_t copy_touch(uint64_t handle, uint64_t now, const char *what) {
     uint64_t bytes = 0;
     if (pf) __atomic_store_n(&pf->used_at, now, __ATOMIC_RELAXED), bytes = pf->bytes;
     plat_mutex_unlock_shared(&copy_lock);
-    if (!pf) rt_fatal("nvn: %s: command handle %#llx is not a live recording (released or never recorded)", what,
-                      (unsigned long long)handle);
+    // 《健身环大冒险》适配：句柄已失效（控制内存被重新 AddControlMemory、或录制线程还
+    // 没写回句柄）时只打印限频告警并返回 0，由调用方安全跳过，不再 rt_fatal 炸掉进程。
+    if (!pf) dead_handle_warn(what, handle);
     return bytes;
 }
 
@@ -442,9 +473,14 @@ NVN_API(nvnCommandBufferIsRecording) { ret_x(c, cmd_of(c)->recording != 0); }
 // records and OP_END (flatten_recording checked them), so the records go over as one block; usage grows by the same
 // bytes as record by record.
 static void inline_recording(cmd_t *o, uint64_t handle, const char *what) {
-    if (!handle) rt_fatal("nvn: %s with a null handle", what);
+    // 《健身环大冒险》适配：空句柄只告警并跳过。多核调度下工作线程可能在录制线程把
+    // 句柄写回数组之前读到 NULL，这份录制下一次调用会正常出现，无需让进程崩溃。
+    if (!handle) {
+        dead_handle_warn(what, handle);
+        return;
+    }
     uint64_t bytes = copy_touch(handle, __atomic_load_n(&nsubmits, __ATOMIC_RELAXED), what);
-    if (bytes <= 16) return;
+    if (bytes <= 16) return;   // 0 = 已失效句柄（copy_touch 已告警），16 = 合法空录制
     size_t body = (size_t)bytes - 16;
     cmd_reserve(o, body);
     memcpy(o->cur, (const uint8_t *)(uintptr_t)handle + 8, body);
@@ -1232,8 +1268,12 @@ static int resolve_deferred(const uint8_t *p, int depth) {   // returns the numb
 
 void nvn_submit_prepare(const uint64_t *handles, int n) {
     uint64_t now = __atomic_add_fetch(&nsubmits, 1, __ATOMIC_RELAXED);
-    for (int i = 0; i < n; i++) copy_touch(handles[i], now, "QueueSubmitCommands");
-    for (int i = 0; i < n; i++) resolve_deferred((const uint8_t *)(uintptr_t)handles[i], 0);
+    // 《健身环大冒险》适配：只对仍然 live 的录制解析 deferred bind。失效句柄的副本可能
+    // 已被释放，再按句柄读 op 流会访问违例；copy_touch 已打印限频告警，提交侧随后用
+    // nvn_handle_or_empty() 换成静态空录制。
+    for (int i = 0; i < n; i++)
+        if (copy_touch(handles[i], now, "QueueSubmitCommands"))
+            resolve_deferred((const uint8_t *)(uintptr_t)handles[i], 0);
 }
 
 // Asynchronous replay. A copy a queued submission still reads keeps that submission's deferred binds: when it holds
@@ -1246,9 +1286,12 @@ void nvn_submit_prepare_async(const uint64_t *handles, uint64_t *out, int n) {
     for (int i = 0; i < n; i++) {
         copy_prefix *pf = copy_find(handles[i]);
         if (!pf) {
-            plat_mutex_unlock(&copy_lock);
-            rt_fatal("nvn: QueueSubmitCommands: command handle %#llx is not a live recording (released or never recorded)",
-                     (unsigned long long)handles[i]);
+            // 《健身环大冒险》适配：多核并发下顶层提交句柄也可能在提交前被 AddControlMemory
+            // 回收（或录制线程还没写回）。不再 rt_fatal：用静态空录制占位，回放 walk() 读到
+            // OP_BEGIN 后立刻遇到 OP_END，等于安全跳过这一份录制，本帧少画这些命令但进程继续。
+            out[i] = (uint64_t)(uintptr_t)g_empty_recording;
+            dead_handle_warn("QueueSubmitCommands", handles[i]);
+            continue;
         }
         out[i] = handles[i];
         if (pf->used_at > replayed && pf->used_at != now && pf->deferred != 1) {
