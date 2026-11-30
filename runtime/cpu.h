@@ -40,6 +40,12 @@ extern "C" {
 // weak：tools/ 下的独立单元测试可能只编译 cpu.h/生成代码而不链接 runtime/kernel.c，
 // 此时允许符号缺失，调用点会先判空。
 void kern_excl_note(uint64_t addr, uint64_t owner, uint64_t pc) __attribute__((weak));
+// 《健身环大冒险》适配：Guest 自旋锁让出虚拟核心。
+// 生成的 Job 工作线程在 gen/main f_7000f40420 的 task+0x1c 自旋锁上会连续执行 LDXR；
+// 如果它一直占着宿主核心空转，释放锁的更高优先级线程反而可能拿不到虚拟核心（优先级反转）。
+// cpu.h 的 ldxN 每连续 1024 次访问同一地址调用一次这里；实现见 runtime/kernel.c。
+// weak 的理由同上：单元测试只编译 cpu.h/生成代码时允许符号缺失。
+void kern_excl_spin_wait(Cpu *c, uint64_t addr, uint64_t val) __attribute__((weak));
 #ifdef __cplusplus
 }
 #endif
@@ -118,6 +124,13 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
             c->ex_spin_n = 1;                                                              \
             c->ex_spin_pc = c->pc;                                                         \
         }                                                                                  \
+        /* 《健身环大冒险》适配：每连续 1024 次对同一地址的 LDXR，给 runtime 一次       \
+         * “让出虚拟核心”的机会（实现见 runtime/kernel.c 的 kern_excl_spin_wait）。      \
+         * 生成代码里的 Job 自旋锁（f_7000f40420 的 task+0x1c）就是反复 LDXR 等待的；   \
+         * 自旋者若一直占着核心，持锁的更高优先级线程反而拿不到核心。让出期间别人改内存 */ \
+        /* 会让随后的 STXR CAS 失败，Guest 本来就会重试，因此不改变指令语义。 */          \
+        if ((c->ex_spin_n & 1023u) == 0 && kern_excl_spin_wait)                            \
+            kern_excl_spin_wait(c, a, v);                                                  \
         c->excl_addr = a;                                                                  \
         c->excl_val = v;                                                                   \
         return v;                                                                          \

@@ -619,8 +619,14 @@ static int ap_try(RtThread *w) {
     }
     if (r == AP_SENT && g_ap_log < AP_LOG_N) {
         g_ap_log++;
-        rt_log("kernel: interrupt %#x p%d at exe+%#llx rsp %#llx for %#x p%d", o->handle, o->prio,
-               (unsigned long long)(o->ap_rip - plat_exe_base()), (unsigned long long)rsp, w->handle, w->prio);
+        // 《健身环大冒险》适配：把被中断的 Host RIP 反查成 Guest 函数起点。
+        // 以前只打印 exe+0x...，无法区分工作线程是卡在 f_7000f40420 的自旋锁，
+        // 还是卡在渲染回调里；这一行可以直接给出函数名（例如 main+0xf40420）。
+        char gs[160] = "?";
+        uint64_t gfn = rt_host_fn_guest(o->ap_rip);
+        if (gfn) ldr_describe(gfn, gs, sizeof gs);
+        rt_log("kernel: interrupt %#x p%d at exe+%#llx (~%s) rsp %#llx for %#x p%d", o->handle, o->prio,
+               (unsigned long long)(o->ap_rip - plat_exe_base()), gs, (unsigned long long)rsp, w->handle, w->prio);
     }
     return r;
 }
@@ -990,6 +996,59 @@ static void core_take(RtThread *t) {
     acct(t, S_RUN);
 }
 
+// ---- 《健身环大冒险》适配：虚拟核心账本一致性检查与修复 ----
+// 正常运行时不变量：
+//   - g_core_owner[c] 非空时，owner->cur_core 必须等于 c；
+//   - 只有“没有任何允许它的空闲核心”的线程才会留在 g_core_wait。
+// 停帧现场却可能看到：Job 工作线程 0x100d core=-1、wait=none、宿主栈停在 plat_cond_wait
+// （core_take 的等待），而 core 0/1 看起来空闲。如果这是 core_grant 的唤醒丢失或
+// g_core_owner[] 留下脏记录，线程会永远等一个本该拿到的核心，主线程也就永远等不到
+// RenderDisplay::calcGPU 的完成事件。
+//
+// 每个宿主看门狗周期（以及每次停帧转储）在持有 G 时调用本函数：
+//   1) 清掉 cur_core 与 g_core_owner[c] 不一致的脏记录；
+//   2) 如果某个核心空闲、且有等待者允许该核心，直接 core_grant 补发唤醒。
+// 账本一致时只做几次原子读，开销可忽略；任何修复都打印 [HLE_WARN]，便于确认根因。
+static int g_core_repairs;
+static void core_audit_locked(const char *why) {
+    int fixed = 0;
+    for (int c = 0; c < NCORE; c++) {
+        RtThread *o = g_core_owner[c];
+        if (o) {
+            // 先确认 owner 仍在 g_all 里：极端的退出/释放竞态下 g_core_owner 可能指向
+            // 已释放的线程，直接读 cur_core 会访问已释放内存。正常路径下这个扫描只有
+            // 几十个指针比较，开销可忽略。
+            int alive = 0;
+            for (RtThread *x = g_all; x; x = x->all)
+                if (x == o) { alive = 1; break; }
+            if (!alive) {
+                rt_log("[HLE_WARN] kernel: core %d owner %p is not a live thread; releasing (%s)", c, (void *)o, why);
+                g_core_owner[c] = NULL;
+                fixed++;
+            } else {
+                int cur = __atomic_load_n(&o->cur_core, __ATOMIC_RELAXED);
+                if (cur == c) continue;   // 账本一致：该核心确实被这个线程持有
+                rt_log("[HLE_WARN] kernel: core %d owner thread %#x p%d cur_core=%d (stale); releasing (%s)",
+                       c, o->handle, o->prio, cur, why);
+                g_core_owner[c] = NULL;
+                fixed++;
+            }
+        }
+        // 核心现在空闲：如果有等待者允许它，却还没被 core_grant 唤醒，就是丢失唤醒。
+        // 防御：已经在列表里却已持有核心的线程不再分配第二个核心（正常不会出现）。
+        for (RtThread *w = g_core_wait; w; w = w->cnext) {
+            if (__atomic_load_n(&w->cur_core, __ATOMIC_RELAXED) >= 0) continue;
+            if (!core_allowed(w, c)) continue;
+            rt_log("[HLE_WARN] kernel: core %d is free while thread %#x p%d mask=%#llx waits; granting (%s)",
+                   c, w->handle, w->prio, (unsigned long long)w->mask, why);
+            core_grant(c);
+            fixed++;
+            break;
+        }
+    }
+    if (fixed) __atomic_add_fetch(&g_core_repairs, fixed, __ATOMIC_RELAXED);
+}
+
 static uint32_t block(RtThread *t, int kind, int64_t ns) {
     t->waker = 0;
     if (ns == 0) return block_inner(t, kind, ns);
@@ -1086,6 +1145,56 @@ void rt_spin_gate(Cpu *c, uint64_t head) {
     plat_wait_ns(10000ull);
     kern_core_back(&away);
     sw_last = kern_now_ns();
+}
+
+// ---- 《健身环大冒险》适配：Guest LDXR/STXR 自旋锁的虚拟核心让出 ----
+// cpu.h 的 ldxN 在连续第 1024、2048、… 次访问同一地址时调用这里。生成代码里的
+// Job 自旋锁（gen/main f_7000f40420 的 task+0x1c）就是反复 LDXR 等待锁值变 0；
+// 如果自旋的工作线程（p44）一直占着宿主核心，而释放锁的线程（例如日志里的
+// 0x1012 p32 / 0x101e p43）反而拿不到虚拟核心，就会形成优先级反转，双方永远互等。
+//
+// 策略与 rt_spin_gate 一致：只有当“同一地址已经连续自旋超过 50 µs”且“确实有线程
+// 在等核心”时，才让出虚拟核心、yield 宿主 CPU 并睡 10 µs，保证持锁线程至少能跑
+// 一个宿主时间片。让出不会破坏 LDXR/STXR 语义：期间若别人改了内存，随后的 STXR
+// CAS 会失败，Guest 本来就会重试。
+//
+// 每 1 秒最多打印一条 [HLE_WARN]，带上锁地址、当前值、最后写入者和 Guest PC，
+// 这样即使游戏再次停帧，最后几行日志也能直接指出卡在哪个自旋锁上。
+void kern_excl_spin_wait(Cpu *c, uint64_t addr, uint64_t val) {
+    if (!c) return;
+    RtThread *t = tcur;
+    if (!t || t->cur_core < 0) return;
+    uint64_t now = kern_now_ns();
+    // 同一地址的一次连续自旋单独计时；地址变化即重新开始（普通原子 CAS 不会误触发）。
+    static _Thread_local uint64_t exw_addr, exw_since, exw_log;
+    if (exw_addr != addr) {
+        exw_addr = addr;
+        exw_since = now;
+    }
+    uint64_t held = now - exw_since;
+    if (held >= 1000000000ull && now - exw_log >= 1000000000ull) {
+        exw_log = now;
+        char pc_s[128] = "-";
+        char own_s[160] = "no owner note (never written as 1 by stx)";
+        uint64_t owner = 0, opc = 0;
+        if (excl_note_lookup(addr, &owner, &opc)) {
+            snprintf(own_s, sizeof own_s, "last owner=%#llx pc=%s", (unsigned long long)owner,
+                     ldr_describe(opc, pc_s, sizeof pc_s));
+        }
+        char site_s[128] = "-";
+        ldr_describe(c->ex_spin_pc, site_s, sizeof site_s);
+        rt_log("[HLE_WARN] kernel: guest spin stuck %.1f s at %#llx value=%#llx (thread %#x p%d, %llu passes, "
+               "site=%s); %s", (double)held / 1e9, (unsigned long long)addr, (unsigned long long)val, t->handle,
+               t->prio, (unsigned long long)c->ex_spin_n, site_s, own_s);
+    }
+    // 没有核心等待者时不让出：短时间的锁竞争不应该付出宿主调度开销。
+    if (held < 50000ull || !__atomic_load_n(&g_core_wait, __ATOMIC_RELAXED)) return;
+    t->sp_ho++;
+    t->sp_site = addr;   // 让 sched 报表的“自旋等待”也能看到这把锁
+    int away = kern_core_away();
+    plat_yield();
+    plat_wait_ns(10000ull);
+    kern_core_back(&away);
 }
 
 // A pending preempt request, at an SVC or an indirect call. The core goes over only if a better thread still waits
@@ -1368,6 +1477,22 @@ static void dbg_dump_guest_object(const char *tag, uint64_t obj, char *vs, size_
         if (!dbg_string(tkey, tks, (int)sizeof tks)) tks[0] = 0;
         rt_log("%s   task vt=%s key=\"%s\" qcount=%u qbase=%#llx batch58=%#llx ring c0=%u c4=%u", tag,
                ldr_describe(tvt, vs, vcap), tks, qcnt, (unsigned long long)qb, (unsigned long long)t58, tc0, tc4);
+        // 《健身环大冒险》适配：f_7000f40420 在 task+0x1c 上用 LDXR/STXR 自旋锁保护
+        // 环形队列索引 c0/c4。slot+0xf8==3 表示工作线程刚写 3、正在等这把锁从 1 变 0；
+        // 把锁值、最后写入者和任务状态一起打印，就能区分“锁被泄漏”与“锁已释放但线程
+        // 没被调度”。注意这是 task（+0x128），不是 slot 自己的 +0x1c（上面那行 lock1c）。
+        uint32_t t1c = 0, t18 = 0, t20 = 0, t74 = 0;
+        dbg_u32(task128 + 0x1c, &t1c);
+        dbg_u32(task128 + 0x18, &t18);
+        dbg_u32(task128 + 0x20, &t20);
+        dbg_u32(task128 + 0x74, &t74);
+        uint64_t low = 0, lpc = 0;
+        int lreg = excl_note_lookup(task128 + 0x1c, &low, &lpc);
+        char lpc_s[128] = "-";
+        if (lreg) ldr_describe(lpc, lpc_s, sizeof lpc_s);
+        rt_log("%s   task lock1c=%u (task+0x1c) t18=%u t20=%u t74=%u note_owner=%#llx note_pc=%s%s", tag, t1c, t18,
+               t20, t74, (unsigned long long)(lreg ? low : 0), lpc_s,
+               lreg ? "" : " (no stx note: never written as 1)");
         // 把队列里的每个业务条目及其 vtable+0x10 回调都列出来。主线程如果卡在某一个
         // RenderDisplay 条目里，这一组地址就是下一轮精读的范围；配合 x26（当前索引）
         // 可以直接定位到具体条目。
@@ -1457,11 +1582,51 @@ void kern_hang_dump(void) {
     static const char *const st[S_N] = {"off", "run", "core", "host", "sleep", "sync", "condvar", "lock", "address"};
     char d[128], vs[128];
     lock();
+    // 《健身环大冒险》适配：打印几个关键宿主函数的 exe 偏移。挂起栈里的 exe+0x... 如果和
+    // 这些值相同/接近，就能区分“卡在 Guest 函数”还是“卡在宿主调度/条件变量/锁”。
+    {
+        uintptr_t base = plat_exe_base();
+        rt_log("hang: hostfn kern_checkpoint=exe+%#llx kern_ap_yield=exe+%#llx rt_svc=exe+%#llx "
+               "rt_dispatch=exe+%#llx plat_cond_wait=exe+%#llx kern_excl_spin_wait=exe+%#llx "
+               "core_take=exe+%#llx core_put=exe+%#llx kern_core_away=exe+%#llx kern_core_back=exe+%#llx",
+               (unsigned long long)((uintptr_t)kern_checkpoint - base),
+               (unsigned long long)((uintptr_t)kern_ap_yield - base),
+               (unsigned long long)((uintptr_t)rt_svc - base),
+               (unsigned long long)((uintptr_t)rt_dispatch - base),
+               (unsigned long long)((uintptr_t)plat_cond_wait - base),
+               (unsigned long long)((uintptr_t)kern_excl_spin_wait - base),
+               (unsigned long long)((uintptr_t)core_take - base),
+               (unsigned long long)((uintptr_t)core_put - base),
+               (unsigned long long)((uintptr_t)kern_core_away - base),
+               (unsigned long long)((uintptr_t)kern_core_back - base));
+    }
+    // 先检查虚拟核心账本：如果 0x100d 这类工作线程停在 core_take 的 condvar 上，
+    // 而某个允许它的核心其实空闲/脏记录，这里会在转储前修好并打印 [HLE_WARN]。
+    core_audit_locked("hang dump");
+    rt_log("hang:   ---- virtual cores (NCORE=%d, repairs=%d) ----", NCORE,
+           (int)__atomic_load_n(&g_core_repairs, __ATOMIC_RELAXED));
+    for (int ci = 0; ci < NCORE; ci++) {
+        RtThread *o = g_core_owner[ci];
+        if (o)
+            rt_log("hang:   core %d owner thread %#x p%d mask=%#llx cur_core=%d", ci, o->handle, o->prio,
+                   (unsigned long long)o->mask, o->cur_core);
+        else
+            rt_log("hang:   core %d free", ci);
+    }
+    {
+        int nw = 0;
+        for (RtThread *w = g_core_wait; w && nw < 32; w = w->cnext, nw++)
+            rt_log("hang:   core waiter thread %#x p%d mask=%#llx target=%#x entry=%s", w->handle, w->prio,
+                   (unsigned long long)w->mask, w->target ? w->target->handle : 0,
+                   ldr_describe(w->entry, d, sizeof d));
+        if (!nw) rt_log("hang:   core waiters: (none)");
+    }
     for (RtThread *t = g_all; t; t = t->all) {
         if (t->exited) continue;
         const Cpu *c = t->cur ? t->cur : t->cpu;
-        rt_log("hang: thread %#x p%d core %d %s, state %s, wait %s addr %#llx key %#llx obj %#llx, entry %s", t->handle,
-               t->prio, t->cur_core, t->is_main ? "main" : t == g_render ? "render" : "", st[t->st],
+        rt_log("hang: thread %#x p%d mask=%#llx core %d %s, state %s, wait %s addr %#llx key %#llx obj %#llx, entry %s",
+               t->handle, t->prio, (unsigned long long)t->mask, t->cur_core,
+               t->is_main ? "main" : t == g_render ? "render" : "", st[t->st],
                (unsigned)t->wkind < 5 ? wk[t->wkind] : "?", (unsigned long long)t->waddr, (unsigned long long)t->wkey,
                (unsigned long long)t->wobj, ldr_describe(t->entry, d, sizeof d));
         dump_host_stack(t->tid);
@@ -1491,7 +1656,11 @@ void kern_hang_dump(void) {
         // 当前锁值以及 x19/x20/x21 里可能指向的 Job/Worker/Task 对象。这样即使 PC 停在
         // GetTlsValue 之类的叶子函数上，也能从对象字段看出它卡在哪一把锁、哪个任务。
         dbg_dump_excl_spin(c, d, sizeof d);
-        int active = t->st == S_RUN || t->st == S_CORE || t->cur_core >= 0 || c->ex_spin_n > 1000;
+        // 《健身环大冒险》适配：原条件依赖 t->st，但 t->st 只在 XC3_TRACE=sched 时更新，
+        // 默认构建里所有线程都是 "off"，导致恰好卡在 core_take/宿主等待里的工作线程
+        // （如 0x100d：wait=none、core=-1）对象字段被跳过。W_NONE 的阻塞线程正是
+        // “不在任何 Guest 内核对象上”的核心等待/宿主等待候选，必须展开 x19/x20/x21。
+        int active = t->cur_core >= 0 || c->ex_spin_n > 1000 || t->wkind == W_NONE;
         if (active) {
             dbg_dump_guest_object("hang:   x19", c->x[19], vs, sizeof vs);
             dbg_dump_guest_object("hang:   x20", c->x[20], vs, sizeof vs);
@@ -1571,13 +1740,72 @@ static int job_signal_event(uint64_t addr) {
 
 // 每个 SVC 采样周期（以及 1 秒一次的宿主看门狗）检查主线程是否卡在“已经空闲的 Job”上。
 // 最多每 1 秒打印一次 WARN，但每一次都执行补发，避免连续帧都卡 3 秒。
+// ---- 《健身环大冒险》适配：主线程等待“进行中”Job 的现场采样 ----
+// f_7000f40420 写 slot+0xf8 的顺序：
+//   3 = 刚看到队列非空，准备等 task+0x1c 自旋锁；
+//   4 = 已进入 task+0x1c 临界区并更新环形索引 c0/c4；
+//   5 = 索引更新完毕，准备逐个执行条目回调；
+//   6 = 条目回调执行完。
+// 主线程这时等的是“任务完成事件”，任务确实还没完成，绝不能像 f8=0 那样补发 signal：
+// 提前唤醒会让主线程在 worker 仍操作同一 task 时重置/复用任务对象（f_40250 会清 c0/c4），
+// 造成更隐蔽的数据竞争。这里只做诊断：每秒最多一条 [HLE_WARN]，打印 slot 状态、
+// task+0x1c 锁值/最后写入者、环形索引和任务名。下一次日志就能区分：
+//   - task+0x1c == 1 且最后写入者是别的线程 → 锁泄漏/持有者卡住；
+//   - task+0x1c == 0 → 锁已经释放，worker 只是没被调度（看 hang: core 段）。
+static uint64_t g_inflight_job, g_inflight_since_ms, g_inflight_log_ms;
+
+static void job_inflight_note(uint64_t job, uint32_t f8) {
+    uint64_t now = plat_now_ms();
+    if (g_inflight_job != job) {
+        g_inflight_job = job;
+        g_inflight_since_ms = now;
+        g_inflight_log_ms = 0;
+    }
+    if (now - g_inflight_since_ms < 1000 || now - g_inflight_log_ms < 1000) return;
+    g_inflight_log_ms = now;
+    uint64_t task = 0, key = 0, qbase = 0, low = 0, lpc = 0;
+    uint32_t qcnt = 0, c0 = 0, c4 = 0, t1c = 0, t74 = 0;
+    char kb[96] = "", lpc_s[128] = "(no stx note)";
+    dbg_u64(job + 0x128, &task);
+    if (task) {
+        dbg_u64(task + 0x78, &key);
+        dbg_u32(task + 0xb0, &qcnt);
+        dbg_u64(task + 0xb8, &qbase);
+        dbg_u32(task + 0xc0, &c0);
+        dbg_u32(task + 0xc4, &c4);
+        dbg_u32(task + 0x1c, &t1c);
+        dbg_u32(task + 0x74, &t74);
+        if (!dbg_string(key, kb, (int)sizeof kb)) kb[0] = 0;
+    }
+    int lreg = task && excl_note_lookup(task + 0x1c, &low, &lpc);
+    if (lreg) ldr_describe(lpc, lpc_s, sizeof lpc_s);
+    rt_log("[HLE_WARN] job-watchdog: main waited %llu ms on in-flight job %#llx (worker status f8=%u, not "
+           "completed); task=%#llx key=\"%s\" t74=%u qcount=%u qbase=%#llx ring c0=%u c4=%u task+0x1c=%u "
+           "lock_owner=%#llx lock_pc=%s",
+           (unsigned long long)(now - g_inflight_since_ms), (unsigned long long)job, f8, (unsigned long long)task,
+           kb, t74, qcnt, (unsigned long long)qbase, c0, c4, t1c, (unsigned long long)(lreg ? low : 0), lpc_s);
+}
+
 static void kern_job_poll(void) {
     RtThread *m = __atomic_load_n(&g_main, __ATOMIC_RELAXED);
     if (!m) return;
     uint32_t wk = __atomic_load_n(&m->wkind, __ATOMIC_RELAXED);
     uint64_t waddr = __atomic_load_n(&m->waddr, __ATOMIC_RELAXED);
-    if (wk != W_ADDRESS || !waddr || !plat_mem_readable(waddr, 4)) return;
-    if (__atomic_load_n((const uint32_t *)(uintptr_t)waddr, __ATOMIC_RELAXED) != 1) return;
+    if (wk != W_ADDRESS || !waddr || !plat_mem_readable(waddr, 4)) {
+        g_inflight_job = 0;
+        return;
+    }
+    uint32_t word = __atomic_load_n((const uint32_t *)(uintptr_t)waddr, __ATOMIC_RELAXED);
+    if (word != 1) {   // 主线程已不在这个事件上等待：清掉“进行中”计时
+        g_inflight_job = 0;
+        return;
+    }
+    uint32_t f8 = 0;
+    uint64_t waiting_job = waddr > 0x168 ? waddr - 0x168 : 0;
+    if (waiting_job && dbg_u32(waiting_job + 0xf8, &f8) && f8 >= 3 && f8 <= 6) {
+        job_inflight_note(waiting_job, f8);
+        return;   // 任务仍在 worker 手里，绝不能补发完成事件
+    }
     uint64_t job = 0;
     if (!job_event_ready(waddr, &job) || !job_rescue_enabled()) return;
     static uint64_t last_log_ms;
@@ -1646,6 +1874,14 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
     }
     // 每 32 条 SVC 才读一次时钟和画面计数：音频线程每秒有大量 SVC，不能在这里增加明显开销。
     if (!force && (++g_idle_tick & 31u) != 0) return;
+    // 宿主看门狗每秒一次：核对虚拟核心账本。若 Job 工作线程停在 core_take 的 condvar 上，
+    // 而某个允许它的核心其实空闲（core_grant 丢失唤醒/脏记录），这里会立即补发核心，
+    // 让 RenderDisplay::calcGPU 的 worker 继续推进，并打印 [HLE_WARN]。
+    if (force) {
+        lock();
+        core_audit_locked("watchdog");
+        unlock();
+    }
     // 先做一次轻量的 Job 完成事件检查：主线程若卡在“worker 已经空闲”的 Job 上，
     // 这里会在几十毫秒内补发 signal，而不是等 3 秒后的停帧诊断。
     kern_job_poll();
