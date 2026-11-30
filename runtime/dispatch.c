@@ -191,6 +191,21 @@ uint64_t rt_host_fn_guest(uint64_t rip) {
     return best_guest;
 }
 
+// 《健身环大冒险》适配：与 rt_host_fn_guest 同样的扫描，但返回 Host 起始地址。
+// 两者相减就是“该 RIP 在生成函数内的 Host 偏移”。异步抢占日志用它来区分
+// f_7000f40420 的入口（GetTlsValue thunk，偏移很小）和环形队列自旋锁（偏移较大）。
+uintptr_t rt_host_fn_start(uint64_t rip) {
+    uintptr_t best_host = 0;
+    for (int i = 0; i < g_nmods; i++) {
+        const RtModule *m = g_mods[i];
+        for (uint64_t k = 0; k < m->count; k++) {
+            uintptr_t h = (uintptr_t)m->fns[k];
+            if (h <= rip && h >= best_host) best_host = h;
+        }
+    }
+    return best_host;
+}
+
 __attribute__((noinline, noreturn, cold)) static void dispatch_fail(Cpu *c) {
     char at[64], lr[64];
     uint64_t pc = c->pc;

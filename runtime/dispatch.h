@@ -41,6 +41,12 @@ GuestFn rt_dispatch_lookup(uint64_t pc);
 // 仅用于停帧/挂起诊断（runtime/kernel.c 的 dump_host_stack），不在热路径使用。
 uint64_t rt_host_fn_guest(uint64_t rip);
 
+// 《健身环大冒险》适配：返回包含该 Host RIP 的 lifted 函数的 Host 起始地址。
+// 与 rt_host_fn_guest 配套使用：两者相减得到“在这个生成函数内的 Host 偏移”，
+// 停帧日志里可以据此判断线程停在函数开头（GetTlsValue thunk）还是末尾（条目循环）。
+// 同样只用于诊断，不在热路径使用。
+uintptr_t rt_host_fn_start(uint64_t rip);
+
 // "0x7000001234 (main+0x1234)" for a guest address inside a module, else the bare address. Returns buf.
 const char *rt_guest_name(uint64_t pc, char *buf, int size);
 

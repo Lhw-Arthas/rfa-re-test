@@ -619,14 +619,30 @@ static int ap_try(RtThread *w) {
     }
     if (r == AP_SENT && g_ap_log < AP_LOG_N) {
         g_ap_log++;
-        // 《健身环大冒险》适配：把被中断的 Host RIP 反查成 Guest 函数起点。
-        // 以前只打印 exe+0x...，无法区分工作线程是卡在 f_7000f40420 的自旋锁，
-        // 还是卡在渲染回调里；这一行可以直接给出函数名（例如 main+0xf40420）。
+        // 《健身环大冒险》适配：把被中断的 Host RIP 反查成 Guest 函数起点，并给出
+        // “在生成函数内的 Host 偏移”。以前只有 exe+0x...，无法区分工作线程停在
+        // f_7000f40420 的入口（GetTlsValue thunk）还是环形队列自旋锁。
         char gs[160] = "?";
         uint64_t gfn = rt_host_fn_guest(o->ap_rip);
+        uintptr_t hstart = rt_host_fn_start(o->ap_rip);
         if (gfn) ldr_describe(gfn, gs, sizeof gs);
-        rt_log("kernel: interrupt %#x p%d at exe+%#llx (~%s) rsp %#llx for %#x p%d", o->handle, o->prio,
-               (unsigned long long)(o->ap_rip - plat_exe_base()), gs, (unsigned long long)rsp, w->handle, w->prio);
+        // 如果被中断的是 Job 任务体（x21=task、x20=slot 正是 f_7000f40420 的寄存器布局），
+        // 顺便读取 task+0x1c 自旋锁和 slot+0xf8 状态。这样每条 interrupt 日志都能回答
+        // “worker 被踢下核心时锁到底是 0 还是 1”：
+        //   - task+0x1c=1 → 它正在锁上自旋/持锁，重点查释放路径；
+        //   - task+0x1c=0 → 它不在锁上，而是被调度饿死（core waiter）。
+        const Cpu *oc = o->cur;
+        int t1c = -1, sf8 = -1;
+        if (oc && gfn == 0x7000f40420ull) {   // 只对 Job 任务体 f_7000f40420 解释 x20/x21
+            if (oc->x[21] && plat_mem_readable(oc->x[21] + 0x1c, 4))
+                t1c = (int)__atomic_load_n((const uint32_t *)(uintptr_t)(oc->x[21] + 0x1c), __ATOMIC_RELAXED);
+            if (oc->x[20] && plat_mem_readable(oc->x[20] + 0xf8, 4))
+                sf8 = (int)__atomic_load_n((const uint32_t *)(uintptr_t)(oc->x[20] + 0xf8), __ATOMIC_RELAXED);
+        }
+        rt_log("kernel: interrupt %#x p%d at exe+%#llx (~%s+%#llx) rsp %#llx for %#x p%d; slot f8=%d task+0x1c=%d",
+               o->handle, o->prio, (unsigned long long)(o->ap_rip - plat_exe_base()), gs,
+               (unsigned long long)(hstart ? o->ap_rip - hstart : 0), (unsigned long long)rsp, w->handle, w->prio,
+               sf8, t1c);
     }
     return r;
 }
@@ -2464,7 +2480,16 @@ int kern_svc(Cpu *c, uint32_t imm) {
         }
         exit_now(t);
     }
-    case 0x0B: {   // SleepThread(x0 ns); 0, -1, -2 yield
+    case 0x0B: {   // SleepThread(x0 ns)
+        // 《健身环大冒险》适配：Horizon 的 SleepThread 负数参数是 yield 类型，不是时长：
+        //    0  = YieldWithoutCoreMigration（只在本核同优先级之间轮转，不跨核）
+        //   -1  = YieldWithCoreMigration （同优先级轮转，并允许把线程迁到其它核心）
+        //   -2  = YieldToAnyThread       （把核心让给任意优先级的就绪线程）
+        // 旧实现把所有 ns<=0 都当作“只让给同/更高优先级的等待者”。VfxMgr 卡死现场
+        // （xc3.log：core 1 owner=0x1019 p43，core waiter=0x100c p44，主线程等
+        // VfxMgr::calc 超过 23 秒）正是 p43 空闲 worker 在 core1 上反复调用
+        // YieldToAnyThread：它应该把核心交给 p44 的 Job worker，旧实现却一直占着
+        // core1（p44 比它“更低优先级”，被拒绝），于是 Job worker 永远拿不到核心。
         int64_t ns = (int64_t)x[0];
         RtThread *t = cur(imm);
         if (ns > 0) {
@@ -2485,11 +2510,12 @@ int kern_svc(Cpu *c, uint32_t imm) {
             unlock();
             return 1;
         }
-        // Yield: hand the core to a waiting thread of equal or better priority. With no thread waiting for a core (a
-        // racy look: one missed now is seen at the next yield) the kernel lock is skipped and the thread pauses
-        // YIELD_PAUSE_NS, about what the SVC costs on the Switch. XC3's job wait (main+0x1280e74) yields on every pass
-        // of a poll that takes the job queue's lock; returning at once made it poll ~10 million times a second and
-        // hand that lock's cache line away from the workers it waits for.
+        if (ns != 0 && ns != -1 && ns != -2)   // Horizon：其它负值什么也不做
+            return 1;
+        int to_any = (ns == -2);
+        // Yield：把核心交给一个符合条件的等待者。没有线程等核心时（允许轻微竞争：
+        // 现在漏看的等待者会在下一次 yield 看到）跳过内核锁，只 pause YIELD_PAUSE_NS，
+        // 约等于 Switch 上一次 SVC 的代价，避免轮询循环把 Job 队列缓存行抢走。
         if (!__atomic_load_n(&g_core_wait, __ATOMIC_RELAXED)) {
             uint64_t until = kern_now_ns() + YIELD_PAUSE_NS;
             do plat_pause();
@@ -2497,10 +2523,69 @@ int kern_svc(Cpu *c, uint32_t imm) {
             return 1;
         }
         lock();
-        int give = 0;
         int tp = prio_of(t);
-        for (RtThread *w = g_core_wait; w && !give; w = w->cnext)
-            give = t->cur_core >= 0 && core_allowed(w, t->cur_core) && prio_of(w) <= tp;
+        RtThread *best = NULL;
+        int bestp = 0, lower_waiter = 0;
+        for (RtThread *w = g_core_wait; w; w = w->cnext) {
+            if (!(t->cur_core >= 0 && core_allowed(w, t->cur_core))) continue;
+            int wp = prio_of(w);
+            // YieldToAnyThread 不看优先级；0/-1 只让给同或更高优先级（数值 <=）。
+            if (!to_any && wp > tp) {
+                lower_waiter = 1;   // 有更低优先级的同核等待者被优先级规则挡下
+                continue;
+            }
+            if (!best || wp < bestp || (wp == bestp && w->cseq < best->cseq)) {
+                best = w;
+                bestp = wp;
+            }
+        }
+        int give = best != NULL;
+        // 每条最多打印一次：确认 yield 类型与核心去向。VfxMgr 修复与否就看
+        // “YieldToAnyThread ... gave core 1 to waiter 0x100c p44” 是否出现。
+        static uint64_t ylog_ms;
+        uint64_t nowms = plat_now_ms();
+        int logit = !ylog_ms || nowms - ylog_ms >= 1000;
+        // 公平性兜底：0/-1 的严格优先级规则在“固定核 + 高优先级线程反复 yield”这种
+        // 组合下会让低优先级 Job worker 永久饿死——这正是 VfxMgr::calc 卡 23 秒的
+        // 形态。如果同一线程在同一核心上连续 1000 次拒绝让给更低优先级的等待者，
+        // 强制让出一次（core_grant 仍会挑最高优先级的等待者），给它一个时间片。
+        // 高优先级线程让出后会在 target 的下一个检查点拿回核心，语义损失很小。
+        static _Thread_local uint32_t yno_core, yno_n;
+        if (!give && lower_waiter) {
+            if (yno_core != (uint32_t)t->cur_core) {
+                yno_core = (uint32_t)t->cur_core;
+                yno_n = 0;
+            }
+            if (++yno_n >= 1000) {
+                yno_n = 0;
+                give = 1;
+                best = NULL;   // 由 core_grant 选择等待者
+                if (logit) {
+                    ylog_ms = nowms;
+                    rt_log("[HLE_WARN] kernel: SleepThread(%lld) thread %#x p%d starved a lower-priority waiter on "
+                           "core %d for 1000 yields; forcing one handoff", (long long)ns, t->handle, t->prio,
+                           t->cur_core);
+                }
+            }
+        }
+        if (logit && t->cur_core >= 0 && best) {
+            ylog_ms = nowms;
+            rt_log("[HLE_INFO] kernel: SleepThread(%lld) thread %#x p%d %s core %d to waiter %#x p%d",
+                   (long long)ns, t->handle, t->prio, to_any ? "YieldToAnyThread gives" : "yield gives",
+                   t->cur_core, best->handle, bestp);
+        } else if (logit && !give && t->cur_core >= 0 && !best) {
+            // 也记录“按优先级规则拒绝”的情况：如果这里显示 ns=-1 且等待者是 p44，
+            // 说明游戏用的是 YieldWithCoreMigration 而不是 YieldToAnyThread，
+            // 下一轮就需要按 -1 的跨核语义处理，而不是继续加大让步范围。
+            for (RtThread *w = g_core_wait; w; w = w->cnext)
+                if (core_allowed(w, t->cur_core)) {
+                    ylog_ms = nowms;
+                    rt_log("[HLE_INFO] kernel: SleepThread(%lld) thread %#x p%d keeps core %d; waiter %#x p%d "
+                           "is lower priority", (long long)ns, t->handle, t->prio, t->cur_core, w->handle,
+                           prio_of(w));
+                    break;
+                }
+        }
         if (give) {
             core_put(t);
             core_take(t);
