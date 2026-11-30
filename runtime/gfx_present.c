@@ -139,6 +139,16 @@ static uint32_t g_flip_idx;
 // 《健身环大冒险》适配：Present 诊断。前 5 次成功/跳过打印一行，便于确认
 // nvnQueuePresentTexture 是否真的走到宿主 Swapchain 以及 F1 菜单是否参与绘制。
 static volatile int32_t g_present_ok_logs, g_present_skip_logs;
+// 《健身环大冒险》适配：全黑上屏诊断——前 3 帧把 Present 源图像中心的一小块回读到宿主内存，
+// 统计“RGB 非零”的 texel 数。这样下一次日志可以直接区分：
+//   - gpu_owned=0 且回读全零：没有任何 GPU 写入（Present 读错了 VkImage，见 vk_texture.c 的
+//     vk_texture_present_get）；
+//   - gpu_owned=1 但回读全零：GPU 确实写了，但写的是黑色（游戏侧淡入/绘制问题）；
+//   - 回读有颜色但屏幕仍黑：问题在 blit/格式/交换链这一层。
+static VkBuffer g_srcbuf;
+static VmaAllocation g_srcalloc;
+static uint8_t *g_srcptr;
+static int g_src_left = 3, g_src_w, g_src_h, g_src_x, g_src_y;
 // Frame generation (vk_fg.c): the frame id the next blit presents (vk_present_frame_id), the one waiting to flip, and
 // what the flip tells the generator: the picture's rectangle and whether a menu covers it.
 static uint64_t g_fg_next, g_flip_fg;
@@ -362,6 +372,15 @@ static int create_swapchain(void) {
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
     for (uint32_t i = 0; i < nf && !found; i++)
         if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
+    // 《健身环大冒险》适配：上屏 blit 还要目标格式支持 BLIT_DST；不支持时 blit 会被驱动丢弃，
+    // 窗口只剩 Clear 的黑色。Surface 给出的格式一般都有这一位，这里只在缺失时明确记录。
+    {
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(c->phys, sf.format, &fp);
+        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT))
+            rt_log("[HLE_WARN] gfx: swapchain format %d lacks VK_FORMAT_FEATURE_BLIT_DST_BIT; present blits are invalid",
+                   (int)sf.format);
+    }
     uint32_t count = caps.minImageCount + 1;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;
@@ -773,6 +792,81 @@ static int present_hdr(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat 
     return 1;
 }
 
+// 《健身环大冒险》适配：上屏 blit 的过滤方式按源格式能力选择。
+// Vulkan 规定 VK_FILTER_LINEAR 要求源格式的 optimalTilingFeatures 含
+// VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT（VUID-vkCmdBlitImage-filter-02001）。
+// 10-bit / 浮点格式在老驱动上缺这一位时，整条 vkCmdBlitImage 都是无效命令（无验证层时被
+// 驱动丢弃），Swapchain 会保持 Clear 后的黑色。这里按格式缓存查询结果，不支持线性过滤就
+// 退回 NEAREST；BLIT_SRC 缺失时直接打印警告（那种情况 blit 同样不会执行）。
+static VkFilter present_blit_filter(VkFormat fmt) {
+    static VkFormat cached_fmt;
+    static VkFilter cached = VK_FILTER_LINEAR;
+    if (fmt == cached_fmt) return cached;
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(vk_ctx()->phys, fmt, &fp);
+    VkFormatFeatureFlags ff = fp.optimalTilingFeatures;
+    VkFilter f = (ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    if (!(ff & VK_FORMAT_FEATURE_BLIT_SRC_BIT))
+        rt_log("[HLE_WARN] present: VkFormat %d lacks VK_FORMAT_FEATURE_BLIT_SRC_BIT; the present blit is invalid on "
+               "this driver", (int)fmt);
+    else if (f != VK_FILTER_LINEAR)
+        rt_log("[HLE_WARN] present: VkFormat %d has no linear filter feature; the present blit uses NEAREST", (int)fmt);
+    cached_fmt = fmt, cached = f;
+    return f;
+}
+
+// 《健身环大冒险》适配：源纹理回读只支持常见的 4 字节/texel 颜色格式（窗口纹理是 RGBA8/BGRA8/
+// RGB10A2 之一，正好覆盖）。其他格式只跳过回读，不影响上屏。
+static int src_texel4(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+        return 1;
+    default: return 0;
+    }
+}
+
+// 64x64 RGBA8 大小（每 texel 按 4 字节回读）的宿主可见缓冲；第一次 Present 时创建。
+static int ensure_srcbuf(void) {
+    if (g_srcbuf) return g_srcptr != NULL;
+    VkCtx *c = vk_ctx();
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64u * 64u * 4u,
+                             .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+                                           VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    VmaAllocationInfo info;
+    if (vmaCreateBuffer(c->vma, &bi, &ai, &g_srcbuf, &g_srcalloc, &info) != VK_SUCCESS) {
+        g_srcbuf = VK_NULL_HANDLE;
+        return 0;
+    }
+    g_srcptr = info.pMappedData;
+    return g_srcptr != NULL;
+}
+
+// 统计回读区域里“RGB 非零”的 texel（alpha 不算：RGBA8 的 alpha 常为 0/255，10-bit 的最高 2 位是 A）。
+static void src_readback_note(VkFormat fmt) {
+    const uint32_t *px = (const uint32_t *)g_srcptr;
+    uint32_t mask = (fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
+                     fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || fmt == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)
+                        ? 0x3FFFFFFFu   // R10G10B10 在低 30 位
+                        : 0x00FFFFFFu;  // RGBA8/BGRA8 在低 24 位
+    uint32_t n = (uint32_t)(g_src_w * g_src_h), col = 0, first = 0, max_rgb = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t v = px[i] & mask;
+        if (!v) continue;
+        col++;
+        if (!first) first = px[i];
+        if (v > max_rgb) max_rgb = v;
+    }
+    rt_log("[HLE_INFO] present: src readback %dx%d at %d,%d vk_fmt=%d: %u/%u texels have non-zero RGB "
+           "(first=0x%08x max_rgb=0x%08x)%s",
+           g_src_w, g_src_h, g_src_x, g_src_y, (int)fmt, col, n, first, max_rgb,
+           col ? "" : " -- the source image is black before the present blit");
+}
+
 static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], int defer) {
     // 《健身环大冒险》适配：src == NULL 表示“没有新的游戏帧，只画宿主 UI（ImGui 菜单）”。
     // 这条路径不采样任何游戏纹理，避免游戏停帧后纹理已被释放导致悬空 VkImage；
@@ -882,8 +976,8 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     const int rect[4] = {cx, cy, cw, ch};
     int to[4];   // where the picture goes in the swapchain image: {x, y, w, h}
     gfx_fit_rect(cw, ch, (int)g_sc_ext.width, (int)g_sc_ext.height, to);
-    int fsr = 0, hl = 0;
-    if (hdr && present_hdr(cb, slot, src, fmt, w, h, rect, to, overlay, dst, &fsr, &hl)) {
+    int fsr = 0, hl = 0, used_hdr = 0;
+    if (hdr && (used_hdr = present_hdr(cb, slot, src, fmt, w, h, rect, to, overlay, dst, &fsr, &hl))) {
         overlay = 0;   // drawn into the HDR picture already
     } else {
     // 黑边 Clear；menu-only 没有游戏画面，也必须 Clear 成全黑再叠加菜单。
@@ -907,12 +1001,49 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
             .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{cx, cy, 0}, {cx + cw, cy + ch, 1}},
             .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{to[0], to[1], 0}, {to[0] + to[2], to[1] + to[3], 1}}};
         vkCmdBlitImage(cb, src, general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_LINEAR);
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, present_blit_filter(fmt));
         if (general)   // later submissions that write the source wait for the blit's read
             sync_barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
     }
     }
+    // 《健身环大冒险》适配：全黑上屏诊断——前 3 帧把源图像中心 64x64 回读到宿主内存（只接受
+    // 4 字节/texel 的常见颜色格式）。源图是 GENERAL 布局；这里再插一次 ALL_COMMANDS→TRANSFER
+    // 的可见性/读权限屏障，HDR 的 compute 读之后也成立。
+    int src_dbg = 0;
+    if (have_src && general && g_src_left > 0 && src_texel4(fmt) && ensure_srcbuf()) {
+        int rw = w < 64 ? w : 64, rh = h < 64 ? h : 64;
+        int rx = (cx + cw / 2) - rw / 2, ry = (cy + ch / 2) - rh / 2;
+        if (rx < 0) rx = 0;
+        if (ry < 0) ry = 0;
+        if (rx + rw > w) rx = w - rw;
+        if (ry + rh > h) ry = h - rh;
+        sync_barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                     VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                     VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkBufferImageCopy bc = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                .imageOffset = {rx, ry, 0}, .imageExtent = {(uint32_t)rw, (uint32_t)rh, 1}};
+        vkCmdCopyImageToBuffer(cb, src, VK_IMAGE_LAYOUT_GENERAL, g_srcbuf, 1, &bc);
+        // 和 blit 之后同样的屏障：后续提交对源纹理的写入必须等待这次诊断读完成。
+        sync_barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+        g_src_w = rw, g_src_h = rh, g_src_x = rx, g_src_y = ry;
+        src_dbg = 1;
+    }
+    // 《健身环大冒险》适配：前 5 次 Present 打印实际上屏路径：
+    //   path=vkCmdBlitImage  直接用 vkCmdBlitImage 做传输/格式转换（默认 SDR 路径，没有 shader）；
+    //   path=fsr / hdr       走了对应 compute 上屏路径；
+    //   path=menu-only       这次没有游戏帧（F1 停帧刷新）。
+    // 与 vk_backend.c 的 "present: src nvn_fmt=..." 行配合，可以区分：
+    //   - 源纹理本身就是黑的（nvn_fmt/vk_fmt 与 gpu_owned 已给出）；
+    //   - blit/格式/布局有问题（这里给出 path、源/目标 VkFormat 与源布局）。
+    static volatile int32_t g_present_path_logs;
+    if (plat_xadd32(&g_present_path_logs, 1) < 5)
+        rt_log("[HLE_INFO] present: blit path=%s src=%p src_vk_fmt=%d dst_vk_fmt=%d layout=%s to=%d,%d %dx%d "
+               "fsr=%d hdr=%d overlay=%d",
+               !have_src ? "menu-only (no game image)" : used_hdr ? "hdr" : fsr ? "fsr" : "vkCmdBlitImage",
+               (void *)src, (int)fmt, (int)g_sc_fmt, general ? "GENERAL" : "TRANSFER_SRC_OPTIMAL", to[0], to[1], to[2],
+               to[3], fsr, used_hdr, overlay);
     // DLSS Frame Generation, once it had a HUD-less picture, gets one with every frame: a frame without (a loading
     // screen, a frame the upscaler did not draw) hands it the back buffer itself, which differs from itself nowhere. A
     // frame left untagged made DLSS-G read the last one's freed tag and crash (nvngx_dlssg.dll, an access at 0x48).
@@ -1001,6 +1132,17 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         rt_log("gfx: present submit failed (%d)", (int)r);
     }
     g_frame++;
+    if (src_dbg && r == VK_SUCCESS) {
+        // 等这次提交完成再读回：命令缓冲里引用了 g_srcbuf，回读完成后立刻释放（只做 3 帧）。
+        vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull);
+        vmaInvalidateAllocation(c->vma, g_srcalloc, 0, VK_WHOLE_SIZE);
+        src_readback_note(fmt);
+        if (--g_src_left <= 0) {
+            vmaDestroyBuffer(c->vma, g_srcbuf, g_srcalloc);
+            g_srcbuf = VK_NULL_HANDLE;
+            g_srcptr = NULL;
+        }
+    }
     if (cap) {
         vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull);
         vmaInvalidateAllocation(c->vma, g_cap_alloc, 0, VK_WHOLE_SIZE);

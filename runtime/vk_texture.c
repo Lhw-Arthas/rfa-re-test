@@ -916,6 +916,70 @@ const VkTexImage *vk_texture_get(const tex_t *t) {
     return e ? &e->pub : NULL;
 }
 
+// 《健身环大冒险》适配：Present 专用的纹理解析（声明与说明见 vk.h）。
+// 停帧/黑屏现场的因果链：
+//   1. nvnWindowBuilderSetTextures 交给窗口的 NVNtexture 描述符，和游戏真正作为渲染目标使用的
+//      描述符，可能只在 NVN flags/swizzle（甚至同为 4 字节的格式）上不同——RFA 的引擎就是这样
+//      给交换链纹理和 RT 纹理各建了一个描述符，却指向同一块 NVN 存储；
+//   2. vk_texture 的缓存 key 是整个 nvn_texdesc（make_key），于是同一地址得到两张 VkImage：
+//      GPU 只往渲染目标那张写，Present 解析的是窗口那张；
+//   3. 窗口那张往往在第一次 Present 时才第一次出现（日志里的
+//      "texture ... cannot alias its pool memory; own memory instead"），分配独立内存并按
+//      vk_fix_zero 清成 0；之后每一帧都没人写它，vkCmdBlitImage 自然上屏全黑。
+//      而音频、输入、帧率、FPS 都正常，正是“游戏在跑、画面是空的”这一症状。
+// 处理：直接描述符的图像没有 GPU 内容（gpu_owned==0）且不是 CPU 上传的镜像纹理时，在同一
+// NVN 存储地址的 by_addr 链上找一张 live、已由 GPU 写入、target/samples/宽高/深度一致、texel
+// 块大小兼容的兄弟图像；优先格式完全一致的那张（通道解释相同），否则用同为 4 字节等宽的
+// 那张（vkCmdBlitImage 会在上屏时按兄弟图像的 VkFormat 正确解码）。
+// 只对 Present 生效：ReadTexels/拷贝等仍按调用者的描述符解析，保持原有语义。
+const VkTexImage *vk_texture_present_get(const tex_t *t, const VkTexImage **direct) {
+    if (direct) *direct = NULL;
+    if (!t || !t->mem) return NULL;
+    lock();
+    Tex *e = entry_of(t);
+    if (!e) {
+        unlock();
+        return NULL;
+    }
+    make_fresh(e);   // 与 vk_texture_get 一致：CPU 镜像纹理按存储页的写入重新上传
+    if (direct) *direct = &e->pub;
+    Tex *use = e;
+    // wr_fence != 0：这张图被记录过渲染/拷贝/存储图像绑定，内容可能已经在它自己身上（例如
+    // 游戏用 compute storage image 写窗口纹理），不要改选兄弟图像。
+    if (!e->pub.gpu_owned && !e->pub.mirrored && !e->wr_fence) {
+        // 优先级：形状+格式一致且 GPU 写过 > 形状一致且 GPU 写过 > 形状+格式一致但只做过
+        // storage image 绑定（compute 写窗口纹理时 gpu_owned 仍为 0，只有 wr_fence）> 最后一种的
+        // 任意等宽格式。这样不会为了一个只被采样过的兄弟放弃真正的渲染目标。
+        Tex *shape_gpu = NULL, *any_gpu = NULL, *shape_wf = NULL, *any_wf = NULL;
+        for (Tex *p = nvn_hm_get(&by_addr, &e->key.addr); p; p = p->next_at) {
+            if (p == e || p->released || !(p->pub.aspect & VK_IMAGE_ASPECT_COLOR_BIT)) continue;
+            if (!p->pub.gpu_owned && !p->wr_fence) continue;   // 既没渲染/拷贝，也没绑成 storage image
+            // 用实际 VkImage 的形状比较（描述符里的 depth/levels 对 2D 纹理可能写法不同，但图像必须同形）。
+            if (e->pub.type != p->pub.type || e->pub.samples != p->pub.samples || e->pub.width != p->pub.width ||
+                e->pub.height != p->pub.height || e->pub.depth != p->pub.depth || e->pub.layers != p->pub.layers)
+                continue;
+            const nvn_texdesc *x = &e->key.d, *y = &p->key.d;
+            int xw, xh, yw, yh, xb = nvn_fmt_bpb(x->format, &xw, &xh), yb = nvn_fmt_bpb(y->format, &yw, &yh);
+            if (!xb || xb != yb || xw != yw || xh != yh) continue;   // 上屏 blit 读取的 texel 大小必须一致
+            if (x->format == y->format) {
+                if (p->pub.gpu_owned) { shape_gpu = p; break; }
+                if (!shape_wf) shape_wf = p;
+            } else if (p->pub.gpu_owned) {
+                if (!any_gpu) any_gpu = p;
+            } else if (!any_wf) {
+                any_wf = p;
+            }
+        }
+        if (shape_gpu) use = shape_gpu;
+        else if (any_gpu) use = any_gpu;
+        else if (shape_wf) use = shape_wf;
+        else if (any_wf) use = any_wf;
+    }
+    const VkTexImage *r = &use->pub;
+    unlock();
+    return r;
+}
+
 void vk_texture_gpu_written(const tex_t *t) {
     if (!t || !t->mem) return;
     vk_exec_frame_written(t);

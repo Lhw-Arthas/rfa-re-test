@@ -162,6 +162,21 @@ void vk_present_drain(void) {
     perf_end(PERF_DRAIN, p0);
 }
 
+// 《健身环大冒险》适配：Present 诊断用的 VkFormat 简称（日志里同时给出枚举数字，便于查 Vulkan 头文件）。
+static const char *vk_format_note(VkFormat f, char *b, size_t n) {
+    switch (f) {
+    case VK_FORMAT_R8G8B8A8_UNORM: return "R8G8B8A8_UNORM";
+    case VK_FORMAT_R8G8B8A8_SRGB: return "R8G8B8A8_SRGB";
+    case VK_FORMAT_B8G8R8A8_UNORM: return "B8G8R8A8_UNORM";
+    case VK_FORMAT_B8G8R8A8_SRGB: return "B8G8R8A8_SRGB";
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return "A2B10G10R10_UNORM_PACK32";
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return "A2R10G10B10_UNORM_PACK32";
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return "B10G11R11_UFLOAT_PACK32";
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return "R16G16B16A16_SFLOAT";
+    default: snprintf(b, n, "VkFormat %d", (int)f); return b;
+    }
+}
+
 // The present after the frame count: resolves the image and hands the blit to the present thread. queued: when the game
 // presented; value: the timeline value queued for this present (asynchronous replay), 0 for the next one (synchronous).
 static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uint64_t queued, uint64_t frame,
@@ -172,7 +187,11 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
     vk_mem_census(frame);
     if (vk_dump_armed) vk_dump_present(frame);
     __atomic_store_n(&gfx_counters.validation_errors, (uint64_t)vk_validation_errors_total(), __ATOMIC_RELAXED);
-    const VkTexImage *img = vk_texture_get(t);
+    // 《健身环大冒险》适配：用 Present 专用的解析。窗口纹理描述符与渲染目标描述符不一致时，
+    // 直接描述符的图像可能从未被 GPU 写过；vk_texture_present_get 会改选同一存储地址上
+    // 真正被渲染的兄弟图像（详见 vk_texture.c 的说明），否则上屏就是全黑。
+    const VkTexImage *direct = NULL;
+    const VkTexImage *img = vk_texture_present_get(t, &direct);
     if (!img || !(img->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
         if (plat_inc32(&n_skipped) <= 8)
             rt_log("vk: present of texture %p (format %#x) skipped: no colour image", (const void *)t, t ? t->d.format : 0);
@@ -182,6 +201,27 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
             if (f != value) rt_fatal("vk: skipped present signalled %llu, queued as %llu", (unsigned long long)f, (unsigned long long)value);
         }
         return;
+    }
+    // 《健身环大冒险》适配：前 5 次 Present 打印上屏源的完整状态，直接回答“全黑”出在哪一层：
+    //   - nvn_fmt / vk_fmt：NVN 格式与运行时映射出的 Vulkan 格式；
+    //   - image 与 direct：实际用于 blit 的图像 vs 窗口描述符直接解析出的图像；两者不同说明
+    //     窗口描述符和渲染目标描述符不是同一张 VkImage（本次修复改选了 GPU 真正写入的兄弟图像）；
+    //   - gpu_owned / mirrored / bound：这张图像是否被 GPU 写过、是否 CPU 镜像、是否别名池内存。
+    static volatile int32_t n_src_logs;
+    int32_t src_n = plat_inc32(&n_src_logs);
+    if (src_n <= 5) {
+        char nb[40];
+        rt_log("[HLE_INFO] present: src nvn_fmt=%#x vk_fmt=%d (%s) %ux%u image=%p direct=%p dgpu=%d gpu_owned=%d "
+               "mirrored=%d bound=%d%s",
+               t ? t->d.format : 0, (int)img->format, vk_format_note(img->format, nb, sizeof nb), img->width, img->height,
+               (void *)img->image, (void *)(direct ? direct->image : VK_NULL_HANDLE), direct ? direct->gpu_owned : -1,
+               img->gpu_owned, img->mirrored, img->bound,
+               img != direct ? " [presented descriptor has no GPU render; using the live render-target image at this storage]"
+                             : "");
+        if (img == direct && !img->gpu_owned)
+            rt_log("[HLE_WARN] present: the presented texture was never rendered or copied by the GPU (gpu_owned=0) "
+                   "and no render-target sibling was found at its storage; if the source readback below has colour, "
+                   "the game writes this texture through a storage image instead");
     }
     PresentJob j = {.image = img->image, .format = img->format, .w = (int)img->width, .h = (int)img->height, .frame = frame,
                     .at = at_ns, .queued = queued, .value = value, .fg = fg};

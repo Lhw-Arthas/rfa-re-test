@@ -354,6 +354,12 @@ typedef struct {
                                    // attach it in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (vk_exec.c vk_exec_pass_begin)
 } VkTexImage;
 const VkTexImage *vk_texture_get(const tex_t *t);   // created and made current; NULL for BUFFER or unmapped formats
+// 《健身环大冒险》适配：Present 专用的解析。窗口 Present 的 NVNtexture 描述符可能与游戏渲染时用的
+// 描述符只在 flags/swizzle/等宽格式上不同，两者会各得一张 VkImage；本函数在直接描述符的图像没有
+// GPU 内容时，返回同一存储地址上 live、已由 GPU 写入、形状/块大小兼容的兄弟图像，避免上屏全黑。
+// direct（可选）返回直接描述符对应的图像，仅用于诊断。指针生命周期同 vk_texture_get：调用方必须
+// 在下一次纹理解析/释放前把 image/format/尺寸复制走。
+const VkTexImage *vk_texture_present_get(const tex_t *t, const VkTexImage **direct);
 // A texture slot; a slot whose texture was finalized follows the live texture at the same storage (hle_nvn.c).
 const VkTexImage *vk_texture_by_id(int id, view_t *view, int *has_view);
 // The replay looks up many slots per draw: it takes the texture lock once around them (vk_texture_lock) and uses the

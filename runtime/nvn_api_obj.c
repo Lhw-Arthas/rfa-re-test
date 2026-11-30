@@ -819,9 +819,12 @@ NVN_API(nvnQueuePresentTexture) {
     // 打印日志前先做一次 tex_t* 转换，不能直接写 o->tex[idx]->d。
     const tex_t *t = (const tex_t *)o->tex[idx];
     if (plat_xadd32(&present_logs, 1) < 5)
-        rt_log("[HLE_INFO] nvnQueuePresentTexture: window=%p index=%d presents=%llu tex=%p %ux%u",
+        // 《健身环大冒险》适配：同时打印 NVN 格式。窗口纹理若是 RGB10A2(0x3d) 而 Swapchain 是
+        // B8G8R8A8_UNORM，上屏依赖 vkCmdBlitImage 的格式转换；这里的 fmt 与 vk_backend.c 的
+        // "present: src nvn_fmt=..." 行配对，可确认描述符格式与运行时映射是否一致。
+        rt_log("[HLE_INFO] nvnQueuePresentTexture: window=%p index=%d presents=%llu tex=%p %ux%u nvn_fmt=%#x",
                (void *)o, idx, (unsigned long long)o->presents, (void *)o->tex[idx],
-               t->d.width, t->d.height);
+               t->d.width, t->d.height, t->d.format);
     o->presents++;
     nvn_ui_frame();
     uint64_t period = present_period(o), now = kern_now_ns();
