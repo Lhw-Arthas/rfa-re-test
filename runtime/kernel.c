@@ -67,6 +67,7 @@ struct RtThread {
     uint64_t entry, arg, stack_top;
     int prio, core;
     uint64_t mask;
+    int mask_relaxed;          // 《健身环大冒险》适配：掩码已由 XC3_RELAX_WORKER_MASK 放宽过（日志只打一次）
     int started, exited, closed, cancel, is_main;
     PlatCond cv;
     // current wait
@@ -271,6 +272,8 @@ static RtThread *pick(int kind, uint64_t a) {
     return b;
 }
 
+static void core_offer(RtThread *w);   // 《健身环大冒险》适配：唤醒时立即分配空闲虚拟核心（定义见虚拟核心一节）
+
 static void wake(RtThread *t, uint32_t res) {
     wait_unlink(t);
     t->wkind = W_NONE;
@@ -280,6 +283,11 @@ static void wake(RtThread *t, uint32_t res) {
     if (rt_trace & RT_TRACE_SCHED) t->wake_at = kern_now_ns();
     if (g_crit_on) crit_add(CRIT_WAKE, t->handle, t->waker, 0, 0, t->wake_at);
     plat_cond_signal(&t->cv);
+    // 《健身环大冒险》适配：线程已经“就绪”，但还要等宿主调度器把它切回来才会走 block() ->
+    // core_take() 去抢虚拟核心。此刻若有空闲核心，立即替它占好，避免在宿主唤醒延迟里被
+    // 别的线程（例如音频 p43）抢走。SVC 0x35 (SignalToAddress) 与 SVC 0x11 (SignalEvent)
+    // 的唤醒都经过这里。
+    core_offer(t);
 }
 
 static void wake_sync_waiters(void) {
@@ -353,6 +361,38 @@ static int cores_enabled(void) {
 }
 
 static int core_allowed(const RtThread *t, int c) { return (int)((t->mask >> c) & 1); }
+
+// ---- 《健身环大冒险》适配：放宽工作线程的核心掩码（XC3_RELAX_WORKER_MASK，默认开启） ----
+// 现场日志：Job 工作线程 0x100c（p44）被创建时固定成 mask=0x2（只许 Core 1），与音频
+// 线程 0x1019（p43）在同一核心上抢时间片；同一时刻 Core 0 却完全空闲（"core 0 free"），
+// 主线程在 ActorCalcList 入队任务后仍要等 worker 很久，帧率掉到个位数。
+// 规则：优先级数值 >= 40 的线程（本作 p43/p44/p45）如果掩码只含一个核（0x1/0x2/0x4），
+// 就放宽成 0x7（Core 0/1/2 都可调度）。t->core（理想核）保持不变：core_take 仍会先试
+// 理想核，理想核被占时自动改拿其它空闲核；掩码只会变宽，不会变窄。
+// XC3_RELAX_WORKER_MASK=0 关闭本行为（用于对照旧行为定位问题）。
+static int g_relax_mask = -1;
+static int relax_mask_on(void) {
+    if (g_relax_mask < 0) {
+        const char *e = cfg_value("XC3_RELAX_WORKER_MASK");
+        g_relax_mask = strcmp(e, "0") != 0;   // 未设置时 cfg_value 返回空串，按“开启”处理
+    }
+    return g_relax_mask;
+}
+
+// 持有 G 调用（线程 handle 已分配）。只在“单核掩码 + 低优先级工作线程”时放宽，
+// 每个线程首次放宽打印一条 [HLE_INFO]，方便在日志里确认它是否生效。
+static void relax_worker_mask(RtThread *t) {
+    if (!relax_mask_on() || t->prio < 40) return;
+    uint64_t app = t->mask & ((1ull << NCORE) - 1);
+    if (!app || (app & (app - 1))) return;   // 0 或不止一个核：本来就是多核掩码，不动
+    uint64_t old = t->mask;
+    t->mask = (1ull << NCORE) - 1;           // 0x7：Core 0/1/2
+    if (!t->mask_relaxed) {
+        t->mask_relaxed = 1;
+        rt_log("[HLE_INFO] kernel: relaxed worker thread %#x core mask %#llx -> 0x7", t->handle,
+               (unsigned long long)old);
+    }
+}
 
 // ---- asynchronous preemption (XC3_ASYNC_PREEMPT, on unless 0)
 // Adapted from MacNativeGames games/totk/runtime/threads.c @ 33e8fa8 (8bf0893, PR #488; MIT, Copyright (c) 2026
@@ -866,6 +906,27 @@ static void core_count(void) {
     if (n > g_held_max) g_held_max = n;
 }
 
+// ---- 《健身环大冒险》适配：唤醒时立即分配空闲虚拟核心 ----
+// wake() 把线程从等待队列摘下后，该线程还要等宿主调度器把它切回来，才会在
+// block() -> core_take() 里挑一个虚拟核心。主线程 signal Job 完成事件的现场里，
+// 这段宿主唤醒延迟足够别的线程（例如音频 p43）把刚空闲的核心抢走，被唤醒的
+// worker 只能继续排队，一帧里累积几次就是掉帧。
+// 这里在唤醒的同一时刻、持有 G 锁，直接替被唤醒线程占好一个允许的空闲核心
+// （理想核优先）。SVC 0x35 (SignalToAddress) 和 SVC 0x11 (SignalEvent) 的唤醒
+// 都经过 wake()，所以两者都会立即获得这一行为；core_take() 看到 cur_core >= 0
+// 就直接开始运行，不再重新竞争核心。
+static void core_offer(RtThread *w) {
+    if (w->cur_core >= 0 || !cores_enabled()) return;   // 已持有核心 / 虚拟核心门控关闭
+    int c = w->core >= 0 && w->core < NCORE && core_allowed(w, w->core) && !g_core_owner[w->core] ? w->core : -1;
+    for (int i = 0; c < 0 && i < NCORE; i++)
+        if (core_allowed(w, i) && !g_core_owner[i]) c = i;
+    if (c < 0) return;   // 没有允许它的空闲核心：照旧在 core_take 里排队
+    w->cur_core = c;
+    g_core_owner[c] = w;
+    core_count();
+    if (rt_trace & RT_TRACE_SCHED) w->grant_at = kern_now_ns();
+}
+
 static struct DgRel g_dg_rel;   // XC3_CORE_DIAG: the owner core_put is releasing, for core_grant
 
 static void core_grant(int c) {
@@ -966,7 +1027,21 @@ static void core_kick(void) {
 }
 
 static void core_take(RtThread *t) {
-    if (t->cur_core >= 0) return;
+    if (t->cur_core >= 0) {
+        // 《健身环大冒险》适配：唤醒路径 core_offer() 已经替本线程占好核心，这里不再重新竞争，
+        // 只补上 sched/core-diag 的记账（dg_since 为 0 时 dg_done 什么也不做，授予延迟照常统计）。
+        if (g_diag > 0) dg_done(t);
+        if (t->grant_at) {
+            uint64_t d = kern_now_ns() - t->grant_at;
+            t->lg_ns += d;
+            t->lg_n++;
+            if (d > t->lg_max) t->lg_max = d;
+            t->grant_at = 0;
+        }
+        t->target = NULL;
+        acct(t, S_RUN);
+        return;
+    }
     if (!cores_enabled()) {
         acct(t, S_RUN);
         return;
@@ -3132,6 +3207,7 @@ static void thr_link(RtThread *t) {   // holding G
     t->all = g_all;
     g_all = t;
     g_created++;
+    relax_worker_mask(t);   // 《健身环大冒险》适配：单核 Job 工作线程放宽为 0x7（见其定义）
 }
 
 static void thr_free(RtThread *t) {   // holding G; t has exited and its handle is closed
@@ -3566,6 +3642,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
             if (core >= 0) t->core = core;
             else if (core == -1) t->core = MAIN_CORE;
             if (x[2]) t->mask = x[2];
+            relax_worker_mask(t);   // 《健身环大冒险》适配：单核工作线程放宽到 0x7（见其定义）
             if (t == tcur && t->cur_core >= 0 && !core_allowed(t, t->cur_core)) {   // move off a forbidden core
                 core_put(t);
                 core_take(t);
@@ -3779,6 +3856,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
             uint32_t e = (uint32_t)val;
             if (!cas32(addr, &e, (uint32_t)nv)) r = R_BAD_STATE;
         }
+        // 《健身环大冒险》适配：这里每次 wake() 都会调用 core_offer()，被唤醒的 core=-1
+        // 等待者当场拿到一个允许的空闲虚拟核心，不再等宿主调度之后才去 core_take 竞争。
         if (!r)
             for (int n = 0; cnt <= 0 || n < cnt; n++) {
                 RtThread *w = pick(W_ADDRESS, addr);
@@ -3814,8 +3893,10 @@ int kern_svc(Cpu *c, uint32_t imm) {
         if (!e) {
             r = imm == 0x17 && h_peek(h, O_THREAD) ? R_BAD_STATE : R_BAD_HANDLE;
             if (r == R_BAD_HANDLE) rt_log("kernel: event svc %#x: invalid handle %#x", imm, h);
-        } else if (imm == 0x11) {
+        } else if (imm == 0x11) {   // 《健身环大冒险》适配：本运行时的 SignalEvent 是 SVC 0x11（0x18 是 WaitSynchronization）
             e->signaled = 1;
+            // 唤醒路径 wake() -> core_offer()：被唤醒的等待者若有空闲虚拟核心就立即分配，
+            // 消除“信号已发出、工作线程还没被宿主调度起来”的延迟。
             wake_sync_waiters();
         } else if (imm == 0x17 && !e->signaled) {
             r = R_BAD_STATE;
