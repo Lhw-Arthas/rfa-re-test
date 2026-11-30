@@ -345,16 +345,32 @@ static void state_watch(void *arg) {
     }
 }
 
-// 《健身环大冒险》适配：默认启用的主线程停帧看门狗（不需要设置 XC3_HANG_DUMP）。
-// 第一帧提交后启动，每秒调用一次 kernel.c 的 kern_main_idle_note(NULL,...)：
-//   - 已提交画面数 3 秒没有变化时，打印主线程的等待对象、最后 SVC、Guest PC/LR 与调用链；
-//   - 即使主线程完全阻塞、其他 guest 线程也不进 SVC，也能由这个宿主线程触发采样；
-//   - 打印上限与间隔由 kernel.c 控制（每次停帧最多 6 条、间隔 5 秒）。
+// 《健身环大冒险》适配：默认启用的主线程/Job 看门狗（不需要设置 XC3_HANG_DUMP）。
+// 两层节奏：
+//   1) 每 2 ms 调用一次 kernel.c 的 kern_job_poll()。它只做几次无锁原子读和
+//      plat_mem_readable/dbg_u32 检查（主线程等待类型与地址、事件字、slot+0xf8、
+//      slot+0x118），只有在确认“worker 已经空闲但完成事件仍为 1”时才短暂拿内核
+//      全局锁补发一次 LightEvent signal。上一版只有固定 1 秒的节拍：主线程若比
+//      worker 早几微秒到达 WaitForAddress（这时 slot+0xf8 还是 9，SVC 入口快路径
+//      不命中），worker 随后收尾把 f8 写 0 却不发信号，主线程就必须白等到下一次
+//      看门狗，最多 1000 ms。2 ms 轮询把这个最坏等待压到 2 ms；正常帧里绝大多数
+//      轮询在“主线程不在地址等待”或“事件字不是 1”的第一条分支就返回，CPU 开销
+//      可以忽略。
+//   2) 每 500 次（约 1 秒）仍然调用 kern_main_idle_note(NULL, 0, 0)：保留原来的
+//      停帧诊断、虚拟核心账本核对和 4 秒多等待者死锁看门狗，日志节奏不变。
 static void idle_watch(void *arg) {
     (void)arg;
+    int ticks = 0;
     for (;;) {
-        plat_sleep_ms(1000);
-        kern_main_idle_note(NULL, 0, 0);
+        // 用高分辨率计时器等待 2 ms（Windows 上是 CREATE_WAITABLE_TIMER_HIGH_RESOLUTION，
+        // 最多晚 0.5 ms；不依赖 XC3_TIMER_1MS / timeBeginPeriod(1)）。普通的 Sleep(2)
+        // 在默认 15.6 ms 定时器粒度下可能睡 15 ms 以上，达不到“最坏 2 ms 唤醒”。
+        plat_wait_ns(2ull * 1000000ull);
+        kern_job_poll();
+        if (++ticks >= 500) {   // 约 1 秒：完整诊断仍按原节拍执行
+            ticks = 0;
+            kern_main_idle_note(NULL, 0, 0);
+        }
     }
 }
 

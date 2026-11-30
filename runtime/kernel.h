@@ -34,6 +34,13 @@ void kern_backtrace(const Cpu *c);
 // 由音频线程等周期性 SVC 触发时，读的是主线程的采样状态（主线程完全阻塞时也能看到）。
 void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc);
 
+// 《健身环大冒险》适配：检查主线程是否卡在“worker 已空闲 (slot+0xf8==0、+0x118==0)
+// 但完成事件字仍为 1”的 Job 上，并在确认时补发一次 LightEvent signal。
+// 设计为可在宿主看门狗线程上高频调用：只做几次无锁原子/可读性检查和 Guest 字段读取，
+// 只有真正命中丢失信号时才短暂拿内核全局锁 G。boot.c 的 idle_watch 每 2 ms 调一次，
+// 把“主线程比 worker 早几微秒进入 WaitForAddress”时的最坏等待从 1 秒压到 2 毫秒。
+void kern_job_poll(void);
+
 // ---- probe support
 enum { KERN_WAIT_NONE, KERN_WAIT_LOCK, KERN_WAIT_CONDVAR, KERN_WAIT_ADDRESS, KERN_WAIT_SYNC };
 #define KERN_THREAD_EXITED 100

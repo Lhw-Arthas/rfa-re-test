@@ -2003,7 +2003,10 @@ static void job_inflight_note(uint64_t job, uint32_t f8) {
     }
 }
 
-static void kern_job_poll(void) {
+// 《健身环大冒险》适配：worker slot 完成事件丢失的主动补救（宿主看门狗，每 2 ms 调用）。
+// kernel.h 有对外声明；boot.c 的 idle_watch 以 2 ms 周期调用，命中时才短暂拿 G，
+// 其他情况下只做几次无锁原子读和可读性检查，开销可以忽略。
+void kern_job_poll(void) {
     RtThread *m = __atomic_load_n(&g_main, __ATOMIC_RELAXED);
     if (!m) return;
     uint32_t wk = __atomic_load_n(&m->wkind, __ATOMIC_RELAXED);
