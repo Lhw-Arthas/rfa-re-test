@@ -80,6 +80,21 @@
 #define HID_NPAD_JOY_RIGHT_LIFO 0xD68u
 #define HID_NPAD_DEVICE_TYPE 0x4188u
 #define HID_NPAD_SYSTEM_PROPERTIES 0x4190u
+// NPadSystemProperties（s64）的位定义（pineapple types/npad_types.h）：
+//   bit0..2  is_charging_joy_dual/left/right，bit3..5 is_powered_joy_dual/left/right，
+//   bit11    is_vertical，bit12 is_horizontal，bit13 use_plus，bit14 use_minus，
+//   bit15    use_directional_buttons。
+// yuzu 的 JoyconDual / Handheld 初始化写的是 is_vertical|use_plus|use_minus|
+// use_directional_buttons = 0xE800；旧代码的 0xF000 实际置的是 is_horizontal
+// （横握），与 Ring-Con/腿部固定带所需的双手竖握 JoyDual 不符，现改为 0xE800。
+// 紧随其后：NpadSystemButtonProperties(0x4198, u32)，然后是三组 NpadBatteryLevel
+// （0x419C/0x41A0/0x41A4，u32；Empty=0, Critical=1, Low=2, High=3, Full=4）。
+// 《健身环大冒险》的健身环检测/手柄确认界面可能用它们判断手柄是否可用。
+#define HID_NPAD_SYSTEM_PROPERTIES_VERTICAL 0xE800u
+#define HID_NPAD_BATTERY_DUAL 0x419Cu
+#define HID_NPAD_BATTERY_LEFT 0x41A0u
+#define HID_NPAD_BATTERY_RIGHT 0x41A4u
+#define HID_BATTERY_FULL 4u
 // Lifo<NPadGenericState,17>：头 0x20（timestamp/total/tail/count），随后 17 个
 // AtomicStorage<NPadGenericState>，每个 8 字节 sampling + 0x28 字节状态 = 0x30。
 // 共享内存布局取自 pineapple-src hid/ring_lifo.h 与 npad_types.h。
@@ -201,6 +216,16 @@ static void hid_fill_pad_colors(uint8_t *e) {
     hid_poke_color(e, HID_NPAD_COLOR_JOYCON_RIGHT_BUTTON, HID_JOYCON_BUTTON);
 }
 
+// 《健身环大冒险》适配：把活动手柄条目的三组 NpadBatteryLevel 写成 Full(4)。
+// 真实硬件与 yuzu 的模拟手柄都报告 Full；SDK 初始化把共享内存清零后这里是
+// Empty(0)，部分界面会把它当作“手柄电量耗尽/不可用”。和颜色一样，这只是
+// 初始化状态，不改变输入路径；重复写也不会影响 LIFO 的 sampling_number。
+static void hid_fill_battery(uint8_t *e) {
+    hid_poke32(e, HID_NPAD_BATTERY_DUAL, HID_BATTERY_FULL);
+    hid_poke32(e, HID_NPAD_BATTERY_LEFT, HID_BATTERY_FULL);
+    hid_poke32(e, HID_NPAD_BATTERY_RIGHT, HID_BATTERY_FULL);
+}
+
 // Player1（下标 0）和 Handheld（下标 9）两个条目的颜色都写满：
 // 手柄确认界面会同时探测 Player1 与 Handheld，缺一个都可能再触发 0x58cca 断言。
 // 只写颜色字段，不动 style_tag / LIFO，因此不会把未连接的模式误标成已连接。
@@ -248,11 +273,16 @@ static void hid_fill_active_pad(uint8_t *p) {
 
     if (ov_handheld()) {
         // 掌机模式：游戏查询 NpadIdType::Handheld(0x20)，对应共享内存下标 9。
-        // 该条目的 style_tag 写 Handheld(2)，handheld LIFO 写“已连接”。
+        // 该条目的 style_tag 写 Handheld(2)，handheld LIFO 写“已连接”；DeviceType/
+        // SystemProperties/电池按 pineapple 对 Handheld 的初始化补齐（掌机 = 左右
+        // Joy-Con 都接在机身上，DeviceType 的 handheld_left|handheld_right = 0x0C）。
         uint8_t *e = hid_active_entry(p);
         hid_poke32(e, 0x00, 2);                      // style_tag = Handheld(0x02)
         hid_poke32(e, 0x04, 0);                      // NpadJoyAssignmentMode::Dual
         hid_init_lifo(e + HID_NPAD_HANDHELD_LIFO, 0x01);   // NpadAttribute::Connected
+        hid_poke32(e, HID_NPAD_DEVICE_TYPE, 0x0C);
+        hid_poke64(e, HID_NPAD_SYSTEM_PROPERTIES, HID_NPAD_SYSTEM_PROPERTIES_VERTICAL);
+        hid_fill_battery(e);
         return;
     }
 
@@ -265,9 +295,12 @@ static void hid_fill_active_pad(uint8_t *p) {
     hid_init_lifo(e + HID_NPAD_JOY_LEFT_LIFO, 0x05);
     hid_init_lifo(e + HID_NPAD_JOY_RIGHT_LIFO, 0x11);
     // DeviceType: joycon_left(bit4) | joycon_right(bit5) = 0x30；
-    // SystemProperties: is_vertical/use_plus/use_minus/use_directional_buttons = 0xF000。
+    // SystemProperties: is_vertical(bit11) | use_plus(bit13) | use_minus(bit14) |
+    // use_directional_buttons(bit15) = 0xE800（与 yuzu 的 JoyconDual 初始化一致；
+    // 横握位 is_horizontal 不置位）；电池等级写 Full(4)。
     hid_poke32(e, HID_NPAD_DEVICE_TYPE, 0x30);
-    hid_poke64(e, HID_NPAD_SYSTEM_PROPERTIES, 0xF000);
+    hid_poke64(e, HID_NPAD_SYSTEM_PROPERTIES, HID_NPAD_SYSTEM_PROPERTIES_VERTICAL);
+    hid_fill_battery(e);
 }
 
 // 当前活动条目在整块共享内存中的 style_tag 偏移；用于判断 SDK 是否把共享内存清零。
@@ -372,8 +405,10 @@ static uint8_t *hid_shared(void) {
         memset(p, 0, HID_SHARED_SIZE);
         hid_fill_active_pad(p);
         g_hid.shared = p;
-        rt_log("[HLE_INFO] hid: initialized %s Npad state (docked Player1=JoyDual / handheld=Handheld)",
-               ov_handheld() ? "Handheld" : "Player1 JoyDual");
+        rt_log("[HLE_INFO] hid: initialized %s Npad state (docked Player1=JoyDual / handheld=Handheld; "
+               "system_properties=%#x -> vertical grip, battery=Full(%u))",
+               ov_handheld() ? "Handheld" : "Player1 JoyDual", HID_NPAD_SYSTEM_PROPERTIES_VERTICAL,
+               HID_BATTERY_FULL);
         rt_log("[HLE_INFO] hid: shared memory 0x%x bytes at %#llx (Npad state initialized, guest-visible)",
                HID_SHARED_SIZE, (unsigned long long)(uintptr_t)p);
     }

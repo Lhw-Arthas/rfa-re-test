@@ -555,6 +555,34 @@ static void dispatch(IpcSession *s, uint32_t *m) {
 // 通用服务会话在关闭时释放 strdup 出来的服务名。
 static void free_name(void *p) { free(p); }
 
+// 《健身环大冒险》适配：游戏第一次请求 "hidbus" 服务时打印 Guest 调用链。
+//
+// gen/main 里的 lifted 代码不保留 NSO 符号名，无法静态搜索 hidbus；但这条链会给出
+//   sm::GetServiceHandle <- sdk 的 hidbus 客户端 <- 游戏初始化 hidbus 的入口
+// 每一层的 main+/sdk+ 返回地址。拿到这些地址后即可回到 gen/main 读入口函数的前置
+// 条件（Joy-Con 连接状态 / Npad 样式 / 场景状态机标志），定位“健身环检测界面”的门控。
+//
+// 只打印一次。帧指针链与 kernel.c 的 kern_backtrace 使用同一约定：帧内存 [fp] = 上一帧
+// 的 fp、[fp+8] = 返回地址 LR；每一步都先用 plat_mem_readable 检查再读。
+static void log_hidbus_caller(void) {
+    static volatile int32_t logged;
+    if (plat_xchg32(&logged, 1)) return;
+    const Cpu *c = t_req;
+    rt_log("[HLE_INFO] hidbus: first GetServiceHandle(\"hidbus\"); guest frame chain (inner -> outer):");
+    if (!c) return;
+    uint64_t fp = c->x[29];
+    char d[160];
+    for (int n = 0; n < 20 && fp && !(fp & 7) && plat_mem_readable(fp, 16); n++) {
+        uint64_t next = 0, lr = 0;
+        memcpy(&next, (const void *)(uintptr_t)fp, 8);
+        memcpy(&lr, (const void *)(uintptr_t)(fp + 8), 8);
+        if (!lr) break;
+        rt_log("[HLE_INFO] hidbus:   frame %2d %s", n, ldr_describe(lr, d, sizeof d));
+        if (next <= fp || next - fp > (16u << 20)) break;
+        fp = next;
+    }
+}
+
 // ---- sm: service manager (CMIF, and TIPC as the SDK's sm client speaks it since 12.0.0)
 static void sm_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
     switch (rq->cmd) {
@@ -565,6 +593,9 @@ static void sm_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
         // 无论是否打开 XC3_TRACE，sm: 的服务名都打印：启动阶段数量很少，且这是“游戏接下来要访问哪个服务”
         // 最直接的证据。命令号与结果是 dispatch() 的 [HLE_IPC] 行。
         rt_log("[HLE_IPC] sm::GetServiceHandle(\"%s\")", name);
+        // 《健身环大冒险》适配：Ring-Con 的 hidbus 服务第一次被请求时，把游戏侧调用链
+        // 打印出来（见 log_hidbus_caller），用于定位健身环检测界面的入口函数和门控条件。
+        if (!strcmp(name, "hidbus")) log_hidbus_caller();
         for (unsigned i = 0; i < sizeof services / sizeof *services; i++)
             if (!strcmp(services[i].name, name)) {
                 uint32_t handle = ipc_session_new(services[i].name, services[i].handler, NULL, NULL);

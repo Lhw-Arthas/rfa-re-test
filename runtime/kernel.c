@@ -2125,9 +2125,12 @@ void kern_job_poll(void) {
 // 因为 waddr-0x168 对任务事件来说是无关内存）。任务事件是 auto-clear，留下的 2 会在下一次
 // f_7000f35170(task+0x28) 时被清掉，不影响后续帧。
 // 环境变量 XC3_DEADLOCK_BREAK=0/off 可关闭：只打印现场，不修改 Guest 内存。
-// 注意：task+0x48 布局、全部参与 slot 已入睡且 progress==0 的最常见情况，已经在
-// WaitForAddress 的 SVC 入口由 kern_task_event_all_asleep() 在最后一位执行器入队的
-// 瞬间（0 ms）直接补发；本看门狗只兜底 progress!=0、mask 高位或其它布局的变体。
+// 注意：task+0x48 布局、>=(2) 个执行器已入睡且 progress==0 的情况，已经在
+// WaitForAddress 的 SVC 入口由 kern_task_event_all_asleep() 在 0 ms 直接补发：
+//   - active 标志全 0 的正常路径在“最后一位执行器入队”的瞬间触发；
+//   - 某个 stage 本轮没有条目、worker 未经过 f_7000f403a0 而留下陈旧 active 位的
+//     变体，在第二位执行器入队时触发（额外检查任务锁/认领队列/没有线程仍在任务里）。
+// 本看门狗只兜底 progress!=0、mask 高位或其它布局的变体。
 static uint64_t g_dlb_addr;        // 正在观察的等待地址（0 表示没有）
 static uint64_t g_dlb_sig;         // 现场指纹：等待者集合 + 事件字 + 任务 state/进度
 static uint64_t g_dlb_since;       // 同一现场第一次被看到的时间（毫秒）
@@ -2285,9 +2288,31 @@ static int kern_deadlock_break(uint64_t idle_ms) {
 //     vtable 指针；
 //   - mask 只能是低 8 位的非零值、参与 slot 数 2..8（本作实测 3）；
 //   - state 必须是 1/2（f_403a0 只在 1/2 时等待）、progress 必须为 0（与用户现场一致）；
-//   - 所有参与 stage 的 active 标志必须已经清 0（证明它们都完成了批处理收尾）；
-//   - 等待者数量（不含本线程）+ 1 >= 参与 slot 数。
-// progress != 0、mask 高位、或活跃标志未清的其它变体仍由 4 秒看门狗兜底。
+//   - 正常变体：所有参与 stage 的 active 标志已经清 0（证明它们都完成了批处理收尾），
+//     且等待者数量（不含本线程）+ 1 >= 参与 slot 数。
+//
+// ---- 陈旧 active 标志变体（最新日志里的 0 帧冻结） ----
+// 现场：main-idle 打印 active=0/1/0、mask=0x7、state=1、progress=0、lock1c=0、
+// ring c0=1 c4=1；主线程 0x1001 与 0x100d 已睡在 LightEvent 0x171510390 上，
+// 而第三个执行器（0x100c）已经去执行别的 Job（hang 转储里 pc=main+0x1554a90，
+// x20 指向另一个任务对象，已经不在本任务的调用栈上）。
+//
+// 原因在 gen/main 的 f_7000f41630：某个 stage 本轮没有分到条目时，工作线程在函数
+// 顶部的“队列为空”分支（L_7000f41990）直接返回消息队列，**不经过 f_7000f403a0**，
+// 而清理 active[stage] 的代码只在 f_7000f403a0 里。于是该 stage 的 active 位永远
+// 留 1，旧判据“标志必须全 0”永远不成立，只能等 4 秒看门狗 —— 表现就是每帧冻结
+// 4 秒、声音卡顿。
+//
+// 当 active 未全清时，改用下面的证据链判定“标志只是陈旧，任务里已经没有任何
+// 执行者”（任何一项不成立都保持正常等待）：
+//   1) 至少 2 个参与执行器已经睡在 addr 上（本线程 + 已有等待者 >= 2）；
+//   2) 任务自旋锁 task+0x1c == 0（没有 worker 正在批处理临界区里）；
+//   3) task+0xc0（已入队条目数）<= task+0xc4（已被 worker 认领的条目数）：
+//      不存在“已经排队、但还没被任何执行器取走”的条目；
+//   4) g_all 里没有任何线程仍在该任务的调用栈上（task_executor_busy：任务指针
+//      在 f_7000f40420/f_7000f41630 中保存在 callee-saved 的 x20/x21 里，任务
+//      回调执行期间不会改变；已睡在 addr 上的执行器与本线程除外）。
+// progress != 0、mask 高位或其它布局的变体仍由 4 秒看门狗兜底。
 // 任务完成事件布局判定：waddr-0x48 是任务对象（vtable 在模块内）、任务 +0x28 是
 // 事件包装对象（vtable 也在模块内）。只有这种布局才允许走“全员入睡”的即时补发；
 // worker slot 的完成事件（waddr-0x168）不满足 task+0 的 vtable 检查，由 SVC 0x34
@@ -2301,12 +2326,38 @@ static int task_event_layout(uint64_t addr, uint64_t *task_out) {
     return 1;
 }
 
+// 《健身环大冒险》适配：是否还有线程仍在执行指定的 actor 计算任务。
+//
+// f_7000f40420（批处理）和 f_7000f41630（slot 分发器）都把当前任务对象保存在
+// Guest 的 x21 / x20 里（x21 = task，x20 = 当前 work 项 task），而 ARM64 的
+// x19..x28 是 callee-saved：任务回调执行期间这些寄存器由回调保存，值不会改变。
+// 因此只要某个线程的 Guest 上下文里 x20 或 x21 仍等于 task（或 x21 等于事件包装
+// 对象 task+0x28），它就在该任务的调用栈上——可能在跑回调，也可能在回调里阻塞。
+//
+// 已睡在完成事件 addr 上的执行器（wkind == W_ADDRESS 且 waddr == addr）和本线程
+// 不算“仍在执行”。调用时持有全局锁 G：g_all / t->cur 的链表结构受 G 保护；寄存器
+// 值用原子读，允许与正在运行的线程轻微竞争（只用于判定，不写 Guest 内存）。
+static int task_executor_busy(uint64_t task, uint64_t addr, RtThread *self) {
+    for (RtThread *t = g_all; t; t = t->all) {
+        if (t == self || t->exited) continue;
+        if (t->wkind == W_ADDRESS && t->waddr == addr) continue;       // 已睡在完成事件上
+        if (t->wkind == W_LOCK && t->waddr == task + 0x1c) return 1;   // 等任务锁：还在任务里
+        Cpu *c = t->cur ? t->cur : t->cpu;
+        if (!c) continue;
+        uint64_t r20 = __atomic_load_n(&c->x[20], __ATOMIC_RELAXED);
+        uint64_t r21 = __atomic_load_n(&c->x[21], __ATOMIC_RELAXED);
+        if (r20 == task || r21 == task || r21 == task + 0x28) return 1;
+    }
+    return 0;
+}
+
 static int kern_task_event_all_asleep(uint64_t addr) {
     uint64_t task = 0;
     if (!task_event_layout(addr, &task)) return 0;
 
-    uint32_t mask = 0, state18 = 0, prog = 0;
-    if (!dbg_u32(task + 0x20, &mask) || !dbg_u32(task + 0x18, &state18) || !dbg_u32(task + 0x70, &prog))
+    uint32_t mask = 0, state18 = 0, prog = 0, lock1c = 0;
+    if (!dbg_u32(task + 0x20, &mask) || !dbg_u32(task + 0x18, &state18) || !dbg_u32(task + 0x70, &prog) ||
+        !dbg_u32(task + 0x1c, &lock1c))
         return 0;
     if (mask == 0 || (mask >> 8) != 0) return 0;   // 最多 8 个 slot；超出范围不去猜
     int n = __builtin_popcount(mask);
@@ -2314,19 +2365,47 @@ static int kern_task_event_all_asleep(uint64_t addr) {
     if (state18 != 1 && state18 != 2) return 0;    // f_403a0 只在 state 1/2 时等待
     if (prog != 0) return 0;                       // 与现场一致：批处理一个条目都没处理
 
-    // 每个参与 stage 的 active 标志必须为 0：这是执行器在 f_7000f403a0 进入等待前
-    // 清掉的“本 stage 已完成”标记；全 0 说明三个执行器都已完成批处理收尾。
+    // 读取每个参与 stage 的 active 标志。全 0 = 正常路径（每个执行器都已进入
+    // f_7000f403a0 并清掉自己的位）；非 0 = 可能是“陈旧标志”变体（见函数上方注释）。
+    uint32_t active[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int any_active = 0;
     for (int i = 0; i < 8; i++) {
         if (!((mask >> i) & 1)) continue;
         uint32_t flag = 1;
-        if (!dbg_u32(task + 0x64 + 4ull * (uint32_t)i, &flag) || flag != 0) return 0;
+        if (!dbg_u32(task + 0x64 + 4ull * (uint32_t)i, &flag)) return 0;
+        active[i] = flag;
+        any_active |= flag != 0;
     }
 
     // 统计已经睡在同一事件上的等待者（本线程尚未入队，所以 +1 后与参与数比较）。
     int nw = 0;
     for (RtThread *w = g_wait; w; w = w->next)
         if (w->wkind == W_ADDRESS && w->waddr == addr) nw++;
-    if (nw + 1 < n) return 0;   // 还有参与 slot 没到：继续正常等待
+
+    if (!any_active) {
+        if (nw + 1 < n) return 0;   // 还有参与 slot 没到：继续正常等待
+        return 1;
+    }
+
+    // ---- 陈旧 active 标志变体 ----
+    // 证据链（任何一项不成立都保持正常等待，交给 4 秒看门狗）：
+    //   1) 至少两个执行器已经/即将睡在同一事件上；
+    //   2) 任务自旋锁空闲；
+    //   3) 没有未认领的条目（c0 = 已入队，c4 = 已被 worker 取走）；
+    //   4) 没有任何线程仍在该任务的调用栈上。
+    if (nw + 1 < 2) return 0;
+    if (lock1c != 0) return 0;
+    uint32_t c0 = 0, c4 = 0;
+    if (!dbg_u32(task + 0xc0, &c0) || !dbg_u32(task + 0xc4, &c4)) return 0;
+    if (c4 < c0) return 0;
+    if (task_executor_busy(task, addr, tcur)) return 0;
+    // 只打印前 8 次，说明这次是“陈旧标志”而不是正常全员入睡路径；之后静默。
+    static volatile int32_t stale_logs;
+    if (plat_xadd32(&stale_logs, 1) < 8)
+        rt_log("[HLE_INFO] actor-calc: active flags %u/%u/%u are stale (a stage worker left the task "
+               "without clearing its bit); %d executors asleep, task lock free, ring c0=%u c4=%u; "
+               "completing the task event immediately (no 4 s watchdog wait)",
+               active[0], active[1], active[2], nw + 1, c0, c4);
     return 1;
 }
 
@@ -2413,6 +2492,31 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
         start = now;
     }
     uint64_t frames = gfx_stats().frames;
+    // 《健身环大冒险》适配：启动里程碑采样（每 600 帧一行，最多 6 行）。
+    // 背景：账号选择之后游戏若仍不请求 hidbus、也不显示健身环检测界面，只靠“停帧
+    // 3 秒”的诊断看不到正常出帧时的主线程位置。这里在 600/1200/.../3600 帧时各打印
+    // 一次主线程的 Guest PC/LR 与最后一条 SVC，可直接回到 gen/main 查它停在哪个
+    // 场景状态机（ActorCalcList 等待 / 标题场景 / hidbus 初始化之前的分支）。
+    // 位于 32 条 SVC 的节流之后；用 CAS 保证同一里程碑只打印一次。
+    // 与 main-idle 相同，只读 m->cpu（生命周期稳定），不读可能指向已释放 fiber 的 m->cur。
+    {
+        static uint64_t ms_next = 600;
+        uint64_t target = __atomic_load_n(&ms_next, __ATOMIC_RELAXED);
+        if (frames >= target && target <= 3600 &&
+            __atomic_compare_exchange_n(&ms_next, &target, target + 600, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            RtThread *ms_main = __atomic_load_n(&g_main, __ATOMIC_RELAXED);
+            Cpu *ms_cpu = ms_main ? __atomic_load_n(&ms_main->cpu, __ATOMIC_RELAXED) : NULL;
+            uint64_t ms_pc = ms_cpu ? __atomic_load_n(&ms_cpu->pc, __ATOMIC_RELAXED) : 0;
+            uint64_t ms_lr = ms_cpu ? __atomic_load_n(&ms_cpu->x[30], __ATOMIC_RELAXED) : 0;
+            uint32_t ms_svc = ms_main ? __atomic_load_n(&ms_main->last_svc, __ATOMIC_RELAXED) : 0;
+            uint64_t ms_svc_pc = ms_main ? __atomic_load_n(&ms_main->last_svc_pc, __ATOMIC_RELAXED) : 0;
+            char ms_a[160], ms_b[160], ms_c[160];
+            rt_log("[HLE_INFO] milestone: frame=%llu main pc=%s lr=%s; last SVC=%#x at %s",
+                   (unsigned long long)frames, ldr_describe(ms_pc, ms_a, sizeof ms_a),
+                   ldr_describe(ms_lr, ms_b, sizeof ms_b), ms_svc,
+                   ldr_describe(ms_svc_pc, ms_c, sizeof ms_c));
+        }
+    }
     uint64_t seen = __atomic_load_n(&g_idle_frames, __ATOMIC_RELAXED);
     if (frames != seen) {   // 有新画面：重置停帧计时与本次停帧的诊断次数
         __atomic_store_n(&g_idle_frames, frames, __ATOMIC_RELAXED);
