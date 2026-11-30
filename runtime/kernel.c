@@ -2252,11 +2252,22 @@ static int kern_deadlock_break(uint64_t idle_ms) {
 //   - 所有参与 stage 的 active 标志必须已经清 0（证明它们都完成了批处理收尾）；
 //   - 等待者数量（不含本线程）+ 1 >= 参与 slot 数。
 // progress != 0、mask 高位、或活跃标志未清的其它变体仍由 4 秒看门狗兜底。
-static int kern_task_event_all_asleep(uint64_t addr) {
+// 任务完成事件布局判定：waddr-0x48 是任务对象（vtable 在模块内）、任务 +0x28 是
+// 事件包装对象（vtable 也在模块内）。只有这种布局才允许走“全员入睡”的即时补发；
+// worker slot 的完成事件（waddr-0x168）不满足 task+0 的 vtable 检查，由 SVC 0x34
+// 里下面的 job_event_ready 快路径单独处理，两者互不误判。
+static int task_event_layout(uint64_t addr, uint64_t *task_out) {
     if (addr < 0x48 || !plat_mem_readable(addr, 4)) return 0;
     uint64_t task = addr - 0x48, vt = 0, hvt = 0;
     if (!dbg_u64(task, &vt) || vt - 0x7000000000ull >= 0x40000000ull) return 0;
     if (!dbg_u64(task + 0x28, &hvt) || hvt - 0x7000000000ull >= 0x40000000ull) return 0;
+    if (task_out) *task_out = task;
+    return 1;
+}
+
+static int kern_task_event_all_asleep(uint64_t addr) {
+    uint64_t task = 0;
+    if (!task_event_layout(addr, &task)) return 0;
 
     uint32_t mask = 0, state18 = 0, prog = 0;
     if (!dbg_u32(task + 0x20, &mask) || !dbg_u32(task + 0x18, &state18) || !dbg_u32(task + 0x70, &prog))
@@ -2283,18 +2294,22 @@ static int kern_task_event_all_asleep(uint64_t addr) {
     return 1;
 }
 
-// 即时补发的日志限速：正常运行时可能每帧都会触发一次（60 次/秒），
-// 只在第一次和之后每 2 秒打印一条，避免刷屏。
-static void kern_fastbreak_log(uint64_t addr, int injected, int woke) {
-    static uint64_t last_ms;
-    static uint32_t count;
-    count++;
+// 即时补发的日志限速：正常运行时可能每帧都会触发（60 次/秒），任务事件和 slot 事件
+// 分开计数、各自每 2 秒最多打印一条，避免刷屏。
+typedef struct {
+    uint64_t last_ms;
+    uint32_t count;
+} FastBreakLog;
+static FastBreakLog g_fb_task, g_fb_slot;
+
+static void kern_fastbreak_log(FastBreakLog *st, const char *kind, uint64_t addr, int injected, int woke) {
+    st->count++;
     uint64_t now = plat_now_ms();
-    if (last_ms && now - last_ms < 2000) return;
-    last_ms = now;
-    rt_log("[HLE_INFO] actor-calc fast break #%u: %d task-event waiters were asleep on LightEvent %#llx; "
-           "%s, woke %d (last arrival returned directly), no 4 s wait",
-           count, woke + 1, (unsigned long long)addr,
+    if (st->last_ms && now - st->last_ms < 2000) return;
+    st->last_ms = now;
+    rt_log("[HLE_INFO] %s fast break #%u: %d waiters were asleep on LightEvent %#llx; "
+           "%s, woke %d (last arrival returned directly), no watchdog wait",
+           kind, st->count, woke + 1, (unsigned long long)addr,
            injected ? "injected LightEvent signal (word 1 -> 2)" : "event word changed (already signalled)",
            woke);
 }
@@ -3209,25 +3224,51 @@ int kern_svc(Cpu *c, uint32_t imm) {
                     ok = 0;
                     break;
                 }
-        // 《健身环大冒险》适配：ActorCalcList 任务完成事件的“全员入睡”即时破解。
-        // 判定见 kern_task_event_all_asleep()：当本线程是最后一个到达的参与执行器时，
-        // 任务事件在进程内已不可能再被 signal。这里不进入 block()，直接注入完成信号
-        // （事件字 1 -> 2），唤醒已在等待的其它执行器，本线程也按成功返回 —— 把上一版
-        // 需要 4 秒看门狗才能解除的冻结缩短为 0 毫秒（背景画面的世界更新每帧都会走到
-        // 这个 phase）。XC3_DEADLOCK_BREAK=0 时快路径与看门狗一起关闭。
-        if (ok && type == 2 && val == 1 && dlb_enabled() && kern_task_event_all_asleep(addr)) {
-            uint32_t expect = 1;
-            int injected = __atomic_compare_exchange_n((uint32_t *)(uintptr_t)addr, &expect, 2, 0,
-                                                       __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
-            int woke = 0;
-            for (RtThread *w; (w = pick(W_ADDRESS, addr)) != NULL;) {
-                wake(w, 0);
-                woke++;
+        // 《健身环大冒险》适配：两种“完成信号已经丢失”的 LightEvent 等待，在等待者
+        // 进入 SVC 的瞬间直接补发，不再依赖 1 秒/4 秒看门狗：
+        //   1) ActorCalcList 任务完成事件（waddr-0x48 布局）：所有参与 slot 都已经入睡、
+        //      进度仍为 0，任务事件不可能再被 signal —— 判定见 kern_task_event_all_asleep；
+        //   2) worker slot 完成事件（waddr-0x168 布局）：worker 已空闲 (f8=0) 且没有排队
+        //      任务 (q118=0)，f_415e0 的“先看队列再 signal”竞态已经丢掉本次完成信号 ——
+        //      与看门狗 job_event_ready 使用完全相同的判定，只是提前到本线程入睡之前，
+        //      让 0x1350ce390 / 0x1351cf390 这类 slot 的 1 秒救援变成 0 ms。
+        // 两者布局互斥（任务事件 addr-0x48 是 vtable；slot 事件 addr-0x48 是 slot+0x120
+        // 的锁字），所以先用 task_event_layout 区分，再选择对应的判定。
+        if (ok && type == 2 && val == 1 && dlb_enabled()) {
+            int is_task_event = task_event_layout(addr, NULL);
+            if (is_task_event && kern_task_event_all_asleep(addr)) {
+                uint32_t expect = 1;
+                int injected = __atomic_compare_exchange_n((uint32_t *)(uintptr_t)addr, &expect, 2, 0,
+                                                           __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+                int woke = 0;
+                for (RtThread *w; (w = pick(W_ADDRESS, addr)) != NULL;) {
+                    wake(w, 0);
+                    woke++;
+                }
+                unlock();
+                kern_fastbreak_log(&g_fb_task, "actor-calc", addr, injected, woke);
+                x[0] = R_OK;
+                return 1;
             }
-            unlock();
-            kern_fastbreak_log(addr, injected, woke);
-            x[0] = R_OK;
-            return 1;
+            uint64_t job = 0;
+            if (!is_task_event && job_event_ready(addr, &job)) {
+                uint32_t expect = 1;
+                int injected = __atomic_compare_exchange_n((uint32_t *)(uintptr_t)addr, &expect, 2, 0,
+                                                           __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+                // 与 job_signal_event 一致：只有真的注入成功（CAS 1 -> 2）才把
+                // slot+0xf8 置 1；若事件字已被别的线程改动，则保持 Guest 自己的状态。
+                if (injected && job && plat_mem_readable(job + 0xf8, 4))
+                    __atomic_store_n((uint32_t *)(uintptr_t)(job + 0xf8), 1, __ATOMIC_RELAXED);
+                int woke = 0;
+                for (RtThread *w; (w = pick(W_ADDRESS, addr)) != NULL;) {
+                    wake(w, 0);
+                    woke++;
+                }
+                unlock();
+                kern_fastbreak_log(&g_fb_slot, "job-slot", addr, injected, woke);
+                x[0] = R_OK;
+                return 1;
+            }
         }
         if (!ok) r = R_BAD_STATE;
         else {

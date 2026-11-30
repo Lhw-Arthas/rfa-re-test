@@ -637,18 +637,95 @@ static void ov_registration_permitted(Cpu *c) {
     ret_x(c, 0);
 }
 
+// 《健身环大冒险》适配：nn::account::LoadProfileImage 返回的合法 JPEG 头像。
+//
+// 背景：玩家账号选择界面的“用户卡片”除了昵称，还要从 LoadProfileImage 读取一张 JPEG
+// 头像。gen/main 的 f_700082d710 就是这段逻辑：先为每个用户分配 0x20000 字节缓冲区并
+// memset 0，再以 (out_size, buf, 0x20000, &Uid) 调用本接口；随后把 {buf, out_size}
+// 交给 f_7000f1f270 / f_70014ee9c0 的纹理/解码路径。上一版返回 *out_size = 0，
+// 相当于解码器拿到 0 字节流，UI 的“头像就绪”状态无法完成，前景玩家卡片/主菜单因此
+// 一直不出现（3D 背景仍在渲染）。这里改为返回一张自包含的最小合法 baseline JPEG。
+//
+// 图像内容：64x64、Y/Cb/Cr 三分量、所有采样值 128（纯中灰）、三分量采样因子均为 1x1。
+//   - 量化表 id 0：8-bit、64 个系数全为 1（最高质量）；
+//   - Huffman 表只包含这一条数据流真正用到的两个码字（JPEG 允许自定义最小表）：
+//       DC 表(id 0)：码长 1、码字 0 = category 0（DC 差分 0）
+//       AC 表(id 0)：码长 1、码字 0 = EOB（块结束）
+//   - 每个 8x8 块编码为“0”+“0”两个 bit；8x8 个 MCU × 3 分量 = 192 块 = 384 bit，
+//     正好 48 字节全 0 的熵数据，段内不会出现 0xFF，无需字节填充；
+//   - 各段长度已在行内注释中逐段核对（SOI 2 + APP0 18 + DQT 69 + DHT 40 + SOF0 19
+//     + SOS 14 + 熵数据 48 + EOI 2 = 212 字节）。
+// 解码结果是纯灰头像；游戏会缩放/裁切到卡片尺寸，不会再因为缺失头像而卡住状态机。
+static const unsigned char k_profile_jpeg[] = {
+    // SOI
+    0xff, 0xd8,
+    // APP0 / JFIF 1.1：长度 0x0010 = 16（含 2 字节长度 + 14 字节负载）
+    0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+    // DQT：长度 0x0043 = 67；表信息 0x00（8-bit、id 0）+ 64 个系数（全 1）
+    0xff, 0xdb, 0x00, 0x43, 0x00,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    // DHT：长度 0x0026 = 38；两张表各 1 信息字节 + 16 长度计数 + 1 符号
+    //   DC id 0：bits[1..16] 只有 bits[1]=1（码长 1 上有 1 个码字），符号 0x00（category 0）
+    0xff, 0xc4, 0x00, 0x26,
+    0x00,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00,
+    //   AC id 0：同样 bits[1]=1，符号 0x00（EOB）
+    0x10,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00,
+    // SOF0：长度 0x0011 = 17；8-bit、高 64、宽 64、3 分量，全部 1x1 采样、量化表 0
+    0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x40, 0x00, 0x40, 0x03,
+    0x01, 0x11, 0x00,
+    0x02, 0x11, 0x00,
+    0x03, 0x11, 0x00,
+    // SOS：长度 0x000c = 12；3 分量都使用 DC0/AC0；Ss=0、Se=63、Ah/Al=0
+    0xff, 0xda, 0x00, 0x0c, 0x03,
+    0x01, 0x00,
+    0x02, 0x00,
+    0x03, 0x00,
+    0x00, 0x3f, 0x00,
+    // 熵编码数据：192 个块 × 2 bit（DC0 + EOB）= 384 bit = 48 字节全 0
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    // EOI
+    0xff, 0xd9,
+};
+
 // Result LoadProfileImage(size_t *out_size, void *out, size_t size, const Uid &uid):
-// 玩家账号选择界面会读取用户头像 JPEG。这里返回“没有头像”（*out_size = 0）并成功：
-//   - 空数据是安全的合法结果，游戏会按“无头像”走默认表现；写入截断/伪造的 JPEG
-//     反而可能让游戏内置解码器报错甚至断言；
-//   - out_size 判空（SDK 允许先传 out = NULL、size = 0 查询尺寸）；
-//   - out 缓冲区本轮不写：out_size = 0 时调用方不应读取它。
+//   - *out_size 总是写入真实图像大小（212），调用方可以先用 out = NULL、size = 0 查询；
+//   - out 非空且 size 足够时把上面的合法 JPEG 复制进调用方缓冲区（本作实测传入
+//     0x20000 字节的缓冲区，足够容纳）；
+//   - Uid 忽略：离线运行时只有一个本地用户；
+//   - 打印调用方 Guest 返回地址（c->x[30]），下一轮日志可直接确认是哪段 UI 在取头像。
 static void ov_profile_image(Cpu *c) {
     size_t *out_size = arg_p(c, 0);
-    if (out_size) *out_size = 0;
+    void *out = arg_p(c, 1);
+    size_t size = (size_t)arg_x(c, 2);
+    void *uid = arg_p(c, 3);
+    const size_t n = sizeof k_profile_jpeg;
+    int copied = out && size >= n;
+    if (copied) memcpy(out, k_profile_jpeg, n);
+    if (out_size) *out_size = n;
     static volatile int32_t logs;
-    if (plat_xadd32(&logs, 1) < 4)
-        rt_log("[HLE_INFO] nn::account::LoadProfileImage -> 0-byte image (ResultSuccess)");
+    if (plat_xadd32(&logs, 1) < 8) {
+        char at[128];
+        rt_log("[HLE_INFO] nn::account::LoadProfileImage -> %llu bytes valid JPEG (copied=%d, out=%p, "
+               "size=%llu, out_size=%s, uid=%p, caller=%s)",
+               (unsigned long long)n, copied, out, (unsigned long long)size, out_size ? "set" : "NULL", uid,
+               ldr_describe(c->x[30], at, sizeof at));
+    }
     ret_x(c, 0);
 }
 
