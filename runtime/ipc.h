@@ -56,6 +56,13 @@ void hid_patch_sdk_style_get(void);
 // 诊断：把当前 HID 共享内存里的 Player1 style_tag / JoyDual 连接位打印到日志。
 // ov_diag.c 在 NN_ABORT 时调用，用来确认异常发生时共享内存是否已被 SDK 清零。
 void hid_debug_dump_state(const char *why);
+// 《健身环大冒险》适配：控制器管理器运行时探针（ipc_hid.c），只读诊断：
+//   1) 打印当前 Guest 帧链（定位调用 GetNpadControllerColor 的更新函数）；
+//   2) 首次调用时扫描 main 模块里指向 f_700010d350/f_700010d480（hidbus 包装）
+//      的虚表槽。
+// ov_input.c 的 GetNpadControllerColor HOST_OVERRIDE 是游戏实际命中的入口
+// （主模块导入被 override 后不会再进入 sdk 包装层），所以由那里调用。
+void hid_probe_controller_query(Cpu *c);
 
 // 《健身环大冒险》适配：pl:u 平台共享字体后端（ipc_pl.c）。
 // 共享内存里依次放 6 个 key=0 的 BFTTF 条目（8 字节头 + 明文 TTF），

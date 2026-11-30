@@ -14,6 +14,7 @@
 #include "cfg.h"
 #include "host.h"
 #include "input.h"
+#include "ipc.h"      // hid_probe_controller_query：颜色查询的帧链/虚表探针
 #include "ov.h"
 #include "platform/platform.h"
 
@@ -107,6 +108,11 @@ static void ov_controller_color(Cpu *c) {
     const uint32_t *idp = arg_p(c, 1);
     uint32_t id = 0xffffffffu;
     if (idp) memcpy(&id, idp, sizeof id);
+    // 《健身环大冒险》适配：游戏调用颜色查询时命中的是这个 override（主模块导入被
+    // 直接替换），不会再进 sdk 包装层，因此 ipc_hid.c 低层 getter 里的探针不会执行。
+    // 在这里调用同一组探针：打印 Guest 帧链 + 首次调用时扫描 main 里的 hidbus 虚表槽。
+    // 只读诊断，内部有次数/一次性保护，不改变颜色返回值。
+    hid_probe_controller_query(c);
     if (out) {
         static const uint8_t pair[8] = {0x1E, 0x90, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0xFF};
         memcpy(out, pair, sizeof pair);
@@ -192,6 +198,14 @@ static void ov_disconnect(Cpu *c) {
 static void ov_controller_support(Cpu *c) {
     ControllerSupportResult *out = arg_p(c, 0);
     if (out) *out = (ControllerSupportResult){.players = 1, .selected = pad_id()};
+    // 《健身环大冒险》适配：这个接口就是系统级的“请按 L+R 确认手柄”对话框。
+    // 游戏一旦调用它，说明流程已经走到手柄确认阶段（Ring-Con 检测通常紧随其后）；
+    // 如果日志里完全没有这一行，那么“卡在等 L+R”的假设就不成立，门控在更早的游戏逻辑里。
+    // 只打印前 4 次，避免重复进入时刷屏；直接返回已确认，不让对话框阻塞无人值守运行。
+    static volatile int32_t logs;
+    if (plat_xadd32(&logs, 1) < 4)
+        rt_log("[HLE_INFO] hid: ShowControllerSupport called -> return 1 player (selected=%#x); "
+               "the game reached the controller-confirmation step", pad_id());
     ret_x(c, 0);
 }
 

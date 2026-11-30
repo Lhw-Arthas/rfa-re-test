@@ -571,7 +571,11 @@ static void hid_scan_controller_vtables(void) {
                                          "f_700010d480 (hidbus Initialize wrapper)"};
     const uint64_t base = main_mod->base, end = base + main_mod->size;
     int found = 0;
-    uint64_t a = base;
+    // 虚表里的函数指针必须经 R_AARCH64_RELATIVE 重定位，而 loader 只允许在 data 段
+    // （[base + data_off, base + size)）做重定位；text/rodata 里不可能有指向
+    // f_700010d350 的已重定位指针。从 data_off 开始扫描，跳过几十 MB 的代码段，
+    // 既快（毫秒级）又几乎不会命中指令字节的误报。
+    uint64_t a = main_mod->data_off && main_mod->data_off < main_mod->size ? base + main_mod->data_off : base;
     while (a + 8 <= end && found < 16) {
         if (!plat_mem_readable(a, 8)) {   // 未提交页：直接跳到下一页
             a = (a & ~0xfffull) + 0x1000;
@@ -596,18 +600,19 @@ static void hid_scan_controller_vtables(void) {
            (unsigned long long)main_mod->size);
 }
 
-// 打印 GetNpadControllerColor 的 Guest 帧链：x29 是帧指针，[fp]=上一层 fp，
-// [fp+8]=返回地址。返回地址落在 sdk+0x355e60 附近的是 SDK 包装层，再往外就是
-// 调用它的游戏代码（控制器管理器更新函数）。最新日志里 GetNpadControllerColor
-// 总共只有 8 次调用（第 583-586 行一组、第 714 帧前后一组），这里全部打印。
-static void hid_log_color_caller(Cpu *c) {
-    static volatile int32_t logs;
-    if (plat_xadd32(&logs, 1) >= 8) return;
+// 打印当前 Guest 帧链：x29 是帧指针，[fp]=上一层 fp，[fp+8]=返回地址。
+//   - entry pc：最近一次间接调用的目标（HOST_OVERRIDE/观察者的合成地址）；
+//   - lr (x30)：发起这次调用后的返回地址——导入 stub 是尾调用分发，所以它直接
+//     指向游戏里的调用点（比帧链更直接）；
+//   - frame 0/1/…：每层函数保存的返回地址，由内向外。
+// which 是日志里的调用名（GetNpadControllerColor / hidbus GetBusHandle / ...）。
+static void hid_log_frame_chain(Cpu *c, const char *which) {
     uint64_t fp = __atomic_load_n(&c->x[29], __ATOMIC_RELAXED);
     uint64_t epc = __atomic_load_n(&c->pc, __ATOMIC_RELAXED);
-    char d0[160];
-    rt_log("[HLE_INFO] hid: GetNpadControllerColor guest call chain (entry pc=%s, fp=%#llx; inner -> outer):",
-           ldr_describe(epc, d0, sizeof d0), (unsigned long long)fp);
+    uint64_t elr = __atomic_load_n(&c->x[30], __ATOMIC_RELAXED);
+    char d0[160], d1[160];
+    rt_log("[HLE_INFO] hid: %s guest call chain (entry pc=%s, lr=%s, fp=%#llx; inner -> outer):", which,
+           ldr_describe(epc, d0, sizeof d0), ldr_describe(elr, d1, sizeof d1), (unsigned long long)fp);
     if (!fp || (fp & 7) || !plat_mem_readable(fp, 16)) return;
     for (int n = 0; n < 16; n++) {
         uint64_t next = 0, lr = 0;
@@ -623,6 +628,95 @@ static void hid_log_color_caller(Cpu *c) {
         fp = next;
     }
 }
+
+// GetNpadControllerColor：最新日志里总共只有 8 次调用（第 583-586 行一组、第 714 帧
+// 前后一组），全部打印帧链，用来定位调用颜色的游戏函数。
+static void hid_log_color_caller(Cpu *c) {
+    static volatile int32_t logs;
+    if (plat_xadd32(&logs, 1) >= 8) return;
+    hid_log_frame_chain(c, "GetNpadControllerColor");
+}
+
+// 《健身环大冒险》适配：控制器查询探针的对外入口（声明见 ipc.h）。
+// 游戏实际调用的是主模块导入 _ZN2nn3hid22GetNpadControllerColor...，而 ov_input.c
+// 已经用 HOST_OVERRIDE 把它整个换掉了（见 ov_input.c 的 ov_controller_color），
+// 请求根本到不了 sdk 包装层和下面这个低层 getter。所以两处都调用本函数：
+//   - ov_input.c 的 override：一定会执行，负责打印帧链 + 扫描虚表；
+//   - 本文件的低层 getter：若某个构建没有装 override，仍有探针输出。
+// 内部有计数器/一次性保护，重复调用不会刷屏或重复扫描。
+void hid_probe_controller_query(Cpu *c) {
+    hid_log_color_caller(c);
+    hid_scan_controller_vtables();
+}
+
+// ---- 《健身环大冒险》适配：hidbus 导入调用观察（判断游戏是否真正进入 Ring-Con 连接）----
+//
+// 主模块对 nn::hidbus 的 GetBusHandle / Initialize / Finalize 三个导入都是 JUMP_SLOT
+// （启动日志第 4-6 行），HOST_OBSERVER 会为它们安装观察者：游戏一旦通过控制器管理器
+// 的虚方法（main f_700010d350/f_700010d480/f_700010c690）走到真正的 SDK 调用，
+// 这里就打印参数和 Guest 帧链，然后 rt_original() 执行游戏自己的 sdk 实现，行为不变。
+//   - 有日志：说明连接流程已经启动，帧链 frame 0/1 就是启动它的控制器管理器函数；
+//   - 整局都没有日志：说明游戏根本没走到 hidbus 初始化，门控在更早的游戏状态机里
+//     （结合 hid_scan_controller_vtables 的虚表槽地址继续定位）。
+// 只观察前 16 次调用，避免连接成功后逐帧 SendAndReceive 类的调用刷屏（这里只挂
+// 三个高层导入，SendAndReceive 等低层 API 不观察）。
+static volatile int32_t g_hidbus_obs_logs;
+
+static int hidbus_obs_begin(const char *which, Cpu *c) {
+    int n = plat_xadd32(&g_hidbus_obs_logs, 1);
+    if (n >= 16) return 0;
+    hid_log_frame_chain(c, which);
+    return 1;
+}
+
+// Result GetBusHandle(BusHandle *out, const u32 &npad_id, BusType type)
+//   BusHandle：4 字节位域 {abstracted_pad_id, internal_index, player_number, bus_type_id, is_valid}
+//   BusType  ：0 = LeftJoyRail（左滑轨），1 = RightJoyRail（右滑轨，健身环在右手），2 = InternalBus
+static void obs_hidbus_get_bus_handle(Cpu *c) {
+    int log = hidbus_obs_begin("hidbus GetBusHandle", c);
+    // 所有参数指针必须在 rt_original 之前保存：返回后 x0..x7 已被 guest 实现改掉
+    // （x0 = Result），不再是最初的 out 指针。
+    uint64_t outp = arg_x(c, 0);
+    uint32_t id = 0xffffffffu;
+    uint64_t idp = arg_x(c, 1);
+    if (idp && plat_mem_readable(idp, 4)) memcpy(&id, (const void *)(uintptr_t)idp, 4);
+    if (log)
+        rt_log("[HLE_INFO] hidbus: GetBusHandle(npad_id=%#x, BusType=%llu); "
+               "0=LeftJoyRail, 1=RightJoyRail, 2=InternalBus", id, (unsigned long long)arg_x(c, 2));
+    // 观察者必须原样转发参数：rt_original 用当前 x0..x7 调游戏自己的 sdk 实现。
+    uint64_t r = rt_original(c);
+    if (log) {
+        uint32_t handle = 0;
+        if (outp && plat_mem_readable(outp, 4)) memcpy(&handle, (const void *)(uintptr_t)outp, 4);
+        rt_log("[HLE_INFO] hidbus: GetBusHandle -> result=%#x handle.raw=%#x", (uint32_t)r, handle);
+    }
+}
+
+// Result Initialize(const BusHandle &handle)
+static void obs_hidbus_initialize(Cpu *c) {
+    int log = hidbus_obs_begin("hidbus Initialize", c);
+    uint32_t handle = 0;
+    uint64_t hp = arg_x(c, 0);
+    if (hp && plat_mem_readable(hp, 4)) memcpy(&handle, (const void *)(uintptr_t)hp, 4);
+    if (log) rt_log("[HLE_INFO] hidbus: Initialize(handle.raw=%#x)", handle);
+    uint64_t r = rt_original(c);
+    if (log) rt_log("[HLE_INFO] hidbus: Initialize -> result=%#x", (uint32_t)r);
+}
+
+// Result Finalize(const BusHandle &handle)
+static void obs_hidbus_finalize(Cpu *c) {
+    int log = hidbus_obs_begin("hidbus Finalize", c);
+    uint32_t handle = 0;
+    uint64_t hp = arg_x(c, 0);
+    if (hp && plat_mem_readable(hp, 4)) memcpy(&handle, (const void *)(uintptr_t)hp, 4);
+    if (log) rt_log("[HLE_INFO] hidbus: Finalize(handle.raw=%#x)", handle);
+    uint64_t r = rt_original(c);
+    if (log) rt_log("[HLE_INFO] hidbus: Finalize -> result=%#x", (uint32_t)r);
+}
+
+HOST_OBSERVER("_ZN2nn6hidbus12GetBusHandleEPNS0_9BusHandleERKjNS0_7BusTypeE", obs_hidbus_get_bus_handle);
+HOST_OBSERVER("_ZN2nn6hidbus10InitializeERKNS0_9BusHandleE", obs_hidbus_initialize);
+HOST_OBSERVER("_ZN2nn6hidbus8FinalizeERKNS0_9BusHandleE", obs_hidbus_finalize);
 
 // 《健身环大冒险》适配：颜色 getter 的宿主实现，挂在 sdk 模块 GOT 0x11E4348 上。
 // 崩溃链（已用生成代码核对）：
@@ -642,10 +736,9 @@ static void ov_sdk_hid_color_get(Cpu *c) {
     if (idp) memcpy(&id, idp, sizeof id);
 
     // 《健身环大冒险》适配：控制器管理器白盒探针（见文件上方的说明）。
-    // 第一次调用时扫描 main 里的 hidbus 虚表槽；前 6 次调用打印 Guest 帧链，
+    // 第一次调用时扫描 main 里的 hidbus 虚表槽；前 8 次调用打印 Guest 帧链，
     // 用来定位“调完 GetNpadControllerColor 之后没有继续调 hidbus::GetBusHandle”的函数。
-    hid_log_color_caller(c);
-    hid_scan_controller_vtables();
+    hid_probe_controller_query(c);
 
     // 先修复共享内存（style_tag + 颜色）：即使还有别的 SDK 代码走真实 getter，
     // 它们看到的也是“已连接、颜色有效”的状态，不会再返回 0x58cca。
@@ -700,6 +793,11 @@ void hid_patch_sdk_style_get(void) {
             break;
         }
     }
+    // 《健身环大冒险》适配：装载（含重定位）完成后立即扫描一次 main 里的 hidbus 虚表槽。
+    // 不依赖游戏是否走到 GetNpadControllerColor：即使颜色查询被 ov_input.c 的
+    // HOST_OVERRIDE 截走（它不会再进 sdk 包装层），虚表槽也一定能在启动日志里出现。
+    // hid_scan_controller_vtables 内部有一次性保护，颜色探针再次调用也不会重复扫描。
+    hid_scan_controller_vtables();
     if (!sdk) {
         rt_log("[HLE_WARN] hid: sdk module is not loaded; HID getter GOT slots not patched");
         return;

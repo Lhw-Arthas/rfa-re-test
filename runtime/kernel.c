@@ -2445,14 +2445,101 @@ static int task_event_layout(uint64_t addr, uint64_t *task_out) {
 // 全部完成，只是在等一个虚拟核来做最后一次只读比较。把它算作“仍在执行任务”会让
 // task_finished_no_executor() 一直为假，任何补发都被拒绝——这就是那 28.5 秒。
 //
-// 判定条件（三者缺一不可，宁可误判为忙也不误伤回调）：
+// 判定条件（宁可误判为忙也不误伤回调）：
 //   - 不在虚拟核上（cur_core < 0）：在核上运行说明它随时可能继续推进，交给它自己完成；
 //   - 不在 Guest 等待里（wkind == W_NONE）：排除真正阻塞在锁/事件上的线程；
-//   - Guest pc 是下面三个只读函数之一。间接调用会把目标写进 c->pc（见 rt_dispatch），
-//     所以被抢占在任务回调里的线程 pc 是回调地址，不会被豁免。
+//   - 下面两种收尾现场之一。
+//
+// 现场 A：被抢占在 main 的只读收尾判定里（pc 是函数入口；间接调用会把目标写进
+// c->pc，见 rt_dispatch）。
 #define GUEST_TASK_WAIT_FN     0x7000f403a0ull   // f_7000f403a0：等待前/返回后的收尾（只读任务状态）
 #define GUEST_TASK_ISCOMPLETE  0x7000134f80ull   // f_7000134f80：任务 IsComplete 判定（读 progress/target）
 #define GUEST_TASK_TARGET_FN   0x7000f40690ull   // f_7000f40690：虚表 +0x10，返回 task+0xc0 完成目标
+
+// 现场 B：被抢占在 sdk 的 LightEvent/TLS 小函数里，但**发起调用的返回地址**仍在
+// main 的任务收尾函数体内。11 秒冻结的现场（logs 第 2149/3337/3961 行）：
+//   pc=sdk+0xca690 WaitLightEventImpl 时 lr 已经是函数内部（+0x100），
+//       但 Guest 帧链 frame 0 = main+0xf417c8，仍在 f_7000f41630 内；
+//   pc=sdk+0xca4f0 SignalLightEvent 时 lr=main+0xf419a4，直接在 f_7000f41630 内。
+// 这两个调用的发起者都是 slot 分发器的收尾路径（等任务完成事件 / signal 完成事件），
+// 不是任务回调。任务回调同样可能调用这些 sdk 函数（例如回调里 SignalLightEvent），
+// 那时 lr 和 frame 0 都在回调/f_40420 里，不会落入下面的区间，因此不会被误豁免。
+// 收尾函数区间（右端是 gen/main 中下一个函数的起始地址）：
+#define GUEST_FIN_403A0_LO      0x7000f403a0ull
+#define GUEST_FIN_403A0_HI      0x7000f40420ull   // 下一个函数 f_7000f40420
+#define GUEST_FIN_ISCOMPLETE_LO 0x7000134f80ull
+#define GUEST_FIN_ISCOMPLETE_HI 0x7000134fb0ull   // 下一个函数 f_7000134fb0
+#define GUEST_FIN_TARGET_LO     0x7000f40690ull
+#define GUEST_FIN_TARGET_HI     0x7000f406a0ull   // 下一个函数 f_7000f406a0
+#define GUEST_FIN_41630_LO      0x7000f41630ull
+#define GUEST_FIN_41630_HI      0x7000f419d0ull   // 下一个函数 f_7000f419d0（f_41990 是它的内部标签）
+
+// sdk 模块（装载后查询一次；RFA 1.2.0 基址 0x7002c00000、大小 0x1296000）里，任务
+// 收尾路径会直接调用的四个小函数。偏移来自实测日志：
+//   sdk+0xca690 WaitLightEventImpl, sdk+0xca4f0 SignalLightEvent,
+//   sdk+0xcd5f0 GetTlsValue,        sdk+0xcd2f0 GetCurrentThread。
+// 用 ldr_module("sdk") 动态取基址而不是硬编码：模块布局变化时这里自动失效，
+// 退回到原来的保守行为（只认 main 的只读收尾现场），不会误豁免。
+static uint64_t g_sdk_base, g_sdk_size;
+
+static int guest_sdk_finalize_pc(uint64_t pc) {
+    if (!__atomic_load_n(&g_sdk_base, __ATOMIC_RELAXED)) {
+        uint64_t base = 0, size = 0;
+        for (int i = 0; i < ldr_count(); i++) {
+            const RtLoaded *m = ldr_module(i);
+            if (m && m->name && !strcmp(m->name, "sdk")) {
+                base = m->base;
+                size = m->size;
+                break;
+            }
+        }
+        __atomic_store_n(&g_sdk_size, size, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_sdk_base, base ? base : 1, __ATOMIC_RELAXED);   // 1 = 未找到，只查一次
+    }
+    uint64_t base = __atomic_load_n(&g_sdk_base, __ATOMIC_RELAXED);
+    uint64_t size = __atomic_load_n(&g_sdk_size, __ATOMIC_RELAXED);
+    if (base <= 1 || pc < base || pc - base >= size) return 0;
+    uint64_t off = pc - base;
+    return off == 0xca690ull || off == 0xca4f0ull || off == 0xcd5f0ull || off == 0xcd2f0ull;
+}
+
+static int guest_lr_in_task_finalize(uint64_t lr) {
+    return (lr >= GUEST_FIN_403A0_LO && lr < GUEST_FIN_403A0_HI) ||
+           (lr >= GUEST_FIN_ISCOMPLETE_LO && lr < GUEST_FIN_ISCOMPLETE_HI) ||
+           (lr >= GUEST_FIN_TARGET_LO && lr < GUEST_FIN_TARGET_HI) ||
+           (lr >= GUEST_FIN_41630_LO && lr < GUEST_FIN_41630_HI);
+}
+
+// lr 是否在 sdk 模块内。sdk 地址带用 ldr_module("sdk") 的基址/大小判断（见上）。
+static int guest_addr_in_sdk(uint64_t a) {
+    uint64_t base = __atomic_load_n(&g_sdk_base, __ATOMIC_RELAXED);
+    uint64_t size = __atomic_load_n(&g_sdk_size, __ATOMIC_RELAXED);
+    return base > 1 && a >= base && a - base < size;
+}
+
+// 沿 Guest 帧链（x29: [fp]=上一层 fp，[fp+8]=返回地址）向上找**第一个非 sdk 模块**
+// 的返回地址：它才是这次 sdk 调用的“真正调用者”。
+//   - 是任务收尾函数（f_403a0/f_41630/...）→ 线程确实在收尾，允许豁免；
+//   - 在 main/subsdk0 的其它位置（任务回调、f_40420 批处理）→ 拒绝，绝不误伤回调；
+//   - 帧链坏掉/超过 12 层 → 拒绝（保守）。
+// WaitLightEventImpl 这类函数内部会改写 x30，所以必须看帧链里保存的返回地址。
+static int guest_sdk_callers_in_task_finalize(Cpu *c) {
+    uint64_t fp = __atomic_load_n(&c->x[29], __ATOMIC_RELAXED);
+    for (int n = 0; n < 12; n++) {
+        if (!fp || (fp & 7) || !plat_mem_readable(fp, 16)) return 0;
+        uint64_t next = 0, lr = 0;
+        memcpy(&next, (const void *)(uintptr_t)fp, 8);
+        memcpy(&lr, (const void *)(uintptr_t)(fp + 8), 8);
+        if (lr && !guest_addr_in_sdk(lr)) {
+            // 第一个不属于 sdk 的返回地址：只接受收尾函数内的地址。
+            return guest_lr_in_task_finalize(lr);
+        }
+        // 帧链必须向高地址单调增长；坏链/环（或超过 16 MB）立即停止。
+        if (next <= fp || next - fp > (16u << 20)) return 0;
+        fp = next;
+    }
+    return 0;
+}
 
 static int thread_in_task_bookkeeping(RtThread *t) {
     if (__atomic_load_n(&t->cur_core, __ATOMIC_RELAXED) >= 0) return 0;
@@ -2460,14 +2547,24 @@ static int thread_in_task_bookkeeping(RtThread *t) {
     Cpu *c = t->cur ? t->cur : t->cpu;
     if (!c) return 0;
     uint64_t pc = __atomic_load_n(&c->pc, __ATOMIC_RELAXED);
-    return pc == GUEST_TASK_WAIT_FN || pc == GUEST_TASK_ISCOMPLETE || pc == GUEST_TASK_TARGET_FN;
+    if (pc == GUEST_TASK_WAIT_FN || pc == GUEST_TASK_ISCOMPLETE || pc == GUEST_TASK_TARGET_FN) return 1;
+    if (!guest_sdk_finalize_pc(pc)) return 0;
+    // sdk 辅助函数：只有调用者仍在任务收尾函数体内才算收尾空闲线程（见上面说明）。
+    //   - SignalLightEvent 一般不建栈帧，x30 直接就是 f_41630 里的返回地址；
+    //   - WaitLightEventImpl 内部把 x30 改成自己的返回地址，要沿帧链找调用者。
+    // 不能只看 pc：任务回调同样可以调用这些 sdk 函数，那样会在回调执行到一半时
+    // 提前释放任务事件，引发数据竞争。调用者地址是唯一可靠的区分证据。
+    uint64_t lr = __atomic_load_n(&c->x[30], __ATOMIC_RELAXED);
+    if (guest_lr_in_task_finalize(lr)) return 1;
+    if (lr && !guest_addr_in_sdk(lr)) return 0;   // 直接调用者在 main/subsdk0 的别处：拒绝
+    return guest_sdk_callers_in_task_finalize(c);
 }
 
 // 诊断：最近一次 task_executor_busy() 判定为“忙”的线程现场。只在持有 G 的判定路径
 // 写入（纯诊断用，不参与逻辑）；main-idle 拒绝补发时把它打印出来，就能直接看出是
 // 哪个线程、停在哪个 Guest 函数，而不必再等一次 hang 转储。
 static uint32_t g_task_busy_handle;
-static uint64_t g_task_busy_pc;
+static uint64_t g_task_busy_pc, g_task_busy_lr;
 static int g_task_busy_core;
 
 // 《健身环大冒险》适配：是否还有线程仍在执行指定的 actor 计算任务。
@@ -2487,6 +2584,7 @@ static int task_executor_busy(uint64_t task, uint64_t addr, RtThread *self) {
     // 而不是上一次判定留下的旧线程。
     g_task_busy_handle = 0;
     g_task_busy_pc = 0;
+    g_task_busy_lr = 0;
     g_task_busy_core = -1;
     for (RtThread *t = g_all; t; t = t->all) {
         if (t == self || t->exited) continue;
@@ -2494,6 +2592,7 @@ static int task_executor_busy(uint64_t task, uint64_t addr, RtThread *self) {
         if (t->wkind == W_LOCK && t->waddr == task + 0x1c) {           // 等任务锁：还在任务里
             g_task_busy_handle = t->handle;
             g_task_busy_pc = 0;
+            g_task_busy_lr = 0;
             g_task_busy_core = t->cur_core;
             return 1;
         }
@@ -2507,6 +2606,7 @@ static int task_executor_busy(uint64_t task, uint64_t addr, RtThread *self) {
         if (thread_in_task_bookkeeping(t)) continue;
         g_task_busy_handle = t->handle;
         g_task_busy_pc = __atomic_load_n(&c->pc, __ATOMIC_RELAXED);
+        g_task_busy_lr = __atomic_load_n(&c->x[30], __ATOMIC_RELAXED);
         g_task_busy_core = t->cur_core;
         return 1;
     }
@@ -2731,7 +2831,7 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
     uint64_t msvc_pc = m ? __atomic_load_n(&m->last_svc_pc, __ATOMIC_RELAXED) : 0;
 
     static const char *const wk_name[] = {"none", "lock", "condvar", "address", "sync"};
-    char svc_s[160], mpc_s[160], mlr_s[160], trig_s[160], vs[128], busy_s[160];
+    char svc_s[160], mpc_s[160], mlr_s[160], trig_s[160], vs[128], busy_s[160], busy_lr_s[160];
     const char *trigger = !t ? "host watchdog (idle_watch)" : is_main ? "main" : "background";
     uint32_t t_handle = t ? __atomic_load_n(&t->handle, __ATOMIC_RELAXED) : 0;
     rt_log("[HLE_INFO] main-idle: frames=%llu unchanged for %llu ms; main %#x p%d state=%s core=%d wait=%s obj=%#llx "
@@ -2805,9 +2905,10 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
                         dbg_u32(ttask + 0xc4, &c4);
                     }
                     rt_log("[HLE_WARN] main-idle: job rescue deferred: task %#llx state=%u lock=%u ring c0=%u c4=%u; "
-                           "executor thread %#x core=%d pc=%s; not injecting (worker will finish it)",
+                           "executor thread %#x core=%d pc=%s lr=%s; not injecting (worker will finish it)",
                            (unsigned long long)ttask, st18, lk1c, c0, c4, g_task_busy_handle, g_task_busy_core,
-                           ldr_describe(g_task_busy_pc, busy_s, sizeof busy_s));
+                           ldr_describe(g_task_busy_pc, busy_s, sizeof busy_s),
+                           ldr_describe(g_task_busy_lr, busy_lr_s, sizeof busy_lr_s));
                 }
             }
         }
