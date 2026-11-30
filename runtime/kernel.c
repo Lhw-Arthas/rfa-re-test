@@ -2672,7 +2672,13 @@ static int kern_task_event_all_asleep(uint64_t addr) {
 }
 
 // 即时补发的日志限速：正常运行时可能每帧都会触发（60 次/秒），任务事件和 slot 事件
-// 分开计数、各自每 2 秒最多打印一条，避免刷屏。
+// 分开计数、各自每 5 秒最多打印一条；并且总共只打印前 10 条。
+//
+// 《健身环大冒险》适配（卡顿排查）：0 µs 补发本身是必需的（主线程与 worker 的完成
+// 信号存在微秒级竞态，不补发就会退化成 1~4 秒的停帧），但救援日志是**同步** stderr +
+// 日志文件写入。连接健身环等状态里每帧会命中 3~5 次，长时间运行会持续产生 I/O；
+// 前 10 条足够确认救援在正常工作，之后完全静默，把 I/O 从帧循环里拿掉。
+// 需要完整现场时设置 XC3_JOB_RESCUE=0 关闭补发，用停帧诊断观察 Guest 自己的行为。
 typedef struct {
     uint64_t last_ms;
     uint32_t count;
@@ -2681,8 +2687,9 @@ static FastBreakLog g_fb_task, g_fb_slot;
 
 static void kern_fastbreak_log(FastBreakLog *st, const char *kind, uint64_t addr, int injected, int woke) {
     st->count++;
+    if (st->count > 10) return;   // 前 10 条之后彻底静默（不读时钟、不写日志）
     uint64_t now = plat_now_ms();
-    if (st->last_ms && now - st->last_ms < 2000) return;
+    if (st->last_ms && now - st->last_ms < 5000) return;
     st->last_ms = now;
     rt_log("[HLE_INFO] %s fast break #%u: %d waiters were asleep on LightEvent %#llx; "
            "%s, woke %d (last arrival returned directly), no watchdog wait",
@@ -3401,6 +3408,20 @@ int kern_svc(Cpu *c, uint32_t imm) {
         int64_t ns = (int64_t)x[0];
         RtThread *t = cur(imm);
         if (ns > 0) {
+            // 《健身环大冒险》适配：帧耗时 300~500 ms 时先确认“是不是游戏主线程自己
+            // 在 SleepThread”。连接健身环/联网检查的轮询经常用几百毫秒的休眠；如果
+            // 日志里出现这行，说明卡顿是 Guest 主动节拍，不是内核调度或信号丢失。
+            // 只记录主线程 >=100 ms 的休眠，且最多 8 条，不影响正常帧。
+            if (ns >= 100000000 && t == __atomic_load_n(&g_main, __ATOMIC_RELAXED)) {
+                static volatile int32_t main_sleep_logs;
+                if (plat_xadd32(&main_sleep_logs, 1) < 8) {
+                    uint64_t lr = __atomic_load_n(&c->x[30], __ATOMIC_RELAXED);
+                    char d[160];
+                    rt_log("[HLE_INFO] kernel: main thread SleepThread(%lld ms) at %s; a 300-500 ms frame "
+                           "caused by this is Guest pacing, not a kernel stall",
+                           (long long)(ns / 1000000), ldr_describe(lr, d, sizeof d));
+                }
+            }
             lock();
             core_put(t);
             acct(t, S_SLEEP);

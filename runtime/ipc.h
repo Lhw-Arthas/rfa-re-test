@@ -48,10 +48,12 @@ typedef void (*IpcHandler)(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
 // 它再通过 CreateAppletResource 返回 IAppletResource 子会话。
 void hid_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
 // 在 ldr_load 之后、hostfn_seal 之前调用：把 sdk 模块里三个 HID 低层 getter 的 GOT 槽
-// （GetNpadStyleSet sdk+0x11E4468、GetNpadControllerColor sdk+0x11E4348、左右双色变体
-// sdk+0x11E4350）换成宿主实现。原因见 ipc_hid.c 顶部注释：SDK 会清零客户端映射的
+// （GetNpadJoyAssignment sdk+0x11E4468、GetNpadControllerColor sdk+0x11E4348、左右双色
+// 变体 sdk+0x11E4350）换成宿主实现。原因见 ipc_hid.c 顶部注释：SDK 会清零客户端映射的
 // HID 共享内存，或把颜色属性重置成 NoController，低层 getter 因此返回 0x58cca
 // (ResultNpadNotConnected)，包装层随即 NN_ABORT（本次崩溃点在 sdk+0x355f1c）。
+// 注意 0x11E4468 的符号是 detail::GetNpadJoyAssignment，返回值是 0/1 的分配模式，
+// 不是 GetNpadStyleSet 的样式位；游戏用它轮询左右 Joy-Con 是否已切到 Dual。
 void hid_patch_sdk_style_get(void);
 // 诊断：把当前 HID 共享内存里的 Player1 style_tag / JoyDual 连接位打印到日志。
 // ov_diag.c 在 NN_ABORT 时调用，用来确认异常发生时共享内存是否已被 SDK 清零。

@@ -503,11 +503,11 @@ void rt_boot(void) {
     // Shaders and pipelines recorded in earlier runs are made ready while the modules load; the guest waits for them.
     PlatThread *warm = plat_thread_new(prewarm_main, NULL, "prewarm");
     ldr_load(rt_config()->exefs);
-    // 《健身环大冒险》适配：sdk 的 HID 低层 getter（sdk+0x357290 GetNpadStyleSet、
+    // 《健身环大冒险》适配：sdk 的 HID 低层 getter（sdk+0x357290 GetNpadJoyAssignment、
     // sdk+0x355e60 GetNpadControllerColor、sdk+0x355f20 左右双色变体）会通过 GOT
     // （0x7003DE4468 / 0x7003DE4348 / 0x7003DE4350）调用读共享内存的实现，后者在 SDK
     // 自己清零共享内存后返回 ResultNpadNotConnected(0x58CCA)，包装层随即 NN_ABORT。
-    // 在 hostfn_seal 之前把这些 GOT 槽换成 host 函数（样式与 Joy-Con 颜色）。
+    // 在 hostfn_seal 之前把这些 GOT 槽换成 host 函数（分配模式与 Joy-Con 颜色）。
     // 必须在 ldr_load 之后（GOT 已重定位）、hostfn_seal 之前（hostfn_register 仍可用）。
     hid_patch_sdk_style_get();
     rt_patches_init();
