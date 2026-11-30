@@ -1884,13 +1884,92 @@ void kern_hang_dump(void) {
 //   slot+0xf8 == 0（worker 空闲）、slot+0x118 == 0（没有排队任务）、事件字 == 1（主线程在等）。
 // 此时补发一次与 nn::os::LightEvent 等价的 1 -> 2 signal，并唤醒等待者。
 // 环境变量 XC3_JOB_RESCUE=0/off 可以关闭这次补发（用于确认 Guest 侧是否还有别的问题）。
+// 《健身环大冒险》适配：任务是否已经“没有未认领条目、无锁、且没有任何线程仍在执行它”。
+// 与 kern_task_event_all_asleep 使用同一组任务字段（定义在文件后部，这里先声明）：
+//   - task+0x18 state 必须是 1/2（任务活跃）；
+//   - task+0x1c 自旋锁空闲；
+//   - task+0xc0（已入队条目数）<= task+0xc4（已被 worker 认领数）；
+//   - task+0x28 的事件包装对象存在；
+//   - 没有任何 g_all 线程仍在任务调用栈上，**除了**停在任务完成事件 task+0x48 上的
+//     执行器——它们正是等待这次补发的 worker（f_7000f403a0 的等待帧）。
+// 调用者必须持有 G（task_executor_busy 遍历 g_all 需要 G 保护）。
+static int task_executor_busy(uint64_t task, uint64_t addr, RtThread *self);   // 定义见下
+
+static int task_finished_no_executor(uint64_t task) {
+    if (!task || (task & 7) || !plat_mem_readable(task, 0x140)) return 0;
+    uint64_t vt = 0, hvt = 0;
+    if (!dbg_u64(task, &vt) || vt - 0x7000000000ull >= 0x40000000ull) return 0;
+    if (!dbg_u64(task + 0x28, &hvt) || hvt - 0x7000000000ull >= 0x40000000ull) return 0;
+    uint32_t state = 0, lock = 1, c0 = 0, c4 = 0;
+    if (!dbg_u32(task + 0x18, &state) || (state != 1 && state != 2)) return 0;
+    if (!dbg_u32(task + 0x1c, &lock) || lock != 0) return 0;
+    if (!dbg_u32(task + 0xc0, &c0) || !dbg_u32(task + 0xc4, &c4) || c4 < c0) return 0;
+    if (task_executor_busy(task, task + 0x48, NULL)) return 0;
+    return 1;
+}
+
+// 《健身环大冒险》适配：slot 停在 f8=9 时，worker 正睡在任务完成事件 task+0x48 上。
+// 只伪造 slot 完成会把 worker 永久留在这个 slot 上（slot+0x128 仍指向任务、队列为空），
+// 下一帧排给该 slot 的工作就没人处理。这里在确认任务确实没有执行者后，把任务完成事件
+// 按 1 -> 2 补发一次并唤醒其上的执行器：worker 从 f_7000f403a0 返回后走
+// f_7000f41630 的正常收尾，队列为空时进入 f_7000f41990，清 slot+0x128、把 slot+0xf8
+// 写 0 并 signal slot 自己的完成事件。必须持有 G；补发只在前 8 次打印现场。
+static void job_release_task_of_slot(uint64_t job) {
+    uint64_t task = 0;
+    if (!job || !dbg_u64(job + 0x128, &task) || task == 0) return;
+    if (!task_finished_no_executor(task)) return;
+    uint32_t expect = 1;
+    int released = __atomic_compare_exchange_n((uint32_t *)(uintptr_t)(task + 0x48), &expect, 2, 0,
+                                               __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+    int woke = 0;
+    if (released)
+        for (RtThread *w; (w = pick(W_ADDRESS, task + 0x48)) != NULL;) {
+            wake(w, 0);
+            woke++;
+        }
+    static volatile int32_t logs;
+    if (plat_xadd32(&logs, 1) < 8)
+        rt_log("[HLE_INFO] job-slot: f8=9 worker was waiting on task %#llx (ring fully claimed, no executor); "
+               "%s, woke %d waiter(s) (the worker then finishes slot+0x128/f8 itself)",
+               (unsigned long long)task, released ? "released the task completion event" : "task event already changed",
+               woke);
+}
+
+// 《健身环大冒险》适配：slot 完成事件的就绪判定。返回：
+//   0 = 未就绪（继续正常等待）；
+//   1 = f8==0（worker 空闲，f_41990 的正常完成形态）；
+//   2 = f8==9（worker 在 f_7000f41630 里把 f8 写成 9 后停在 f_7000f403a0 等任务完成事件）。
+// f8==9 的现场（最新日志）：slot 0x1351cf390、task=0x171558ab0("ActorCalcList")、
+// ring c0=c4=5、task+0x1c=0、q118=0，但 worker 永远等不到任务事件，主线程在 slot
+// 完成事件上白等 23 秒。旧代码只认 f8==0，既不补发 slot 事件也不认任务事件。
+// 这里只做 Guest 内存层面的安全确认（无 G）；线程扫描 task_executor_busy 需要 G，
+// 由调用方在 G 之下用 task_finished_no_executor 做最终确认后再补发。
 static int job_event_ready(uint64_t addr, uint64_t *job_out) {
     if (addr <= 0x168) return 0;
     uint64_t job = addr - 0x168, vt = 0;
     uint32_t f8 = 0, q118 = 0;
     if (!dbg_u64(job, &vt) || vt - 0x7000000000ull >= 0x40000000ull) return 0;
-    if (!dbg_u32(job + 0xf8, &f8) || f8 != 0) return 0;     // worker 空闲（f_41990 写 0）
-    if (!dbg_u32(job + 0x118, &q118) || q118 != 0) return 0; // 没有待处理任务
+    if (!dbg_u32(job + 0xf8, &f8)) return 0;
+    if (!dbg_u32(job + 0x118, &q118) || q118 != 0) return 0;   // 队列必须为空
+    if (f8 != 0) {
+        if (f8 != 9) return 0;
+        uint64_t task = 0;
+        if (!dbg_u64(job + 0x128, &task)) return 0;
+        if (task) {
+            if ((task & 7) || !plat_mem_readable(task, 0x140)) return 0;
+            uint64_t tvt = 0, hvt = 0;
+            // 任务对象与事件包装对象的第一个 qword 都是模块内 vtable：排除 slot+0x128
+            // 恰好是普通堆指针的误判（与 task_event_layout 相同的证据）。
+            if (!dbg_u64(task, &tvt) || tvt - 0x7000000000ull >= 0x40000000ull) return 0;
+            if (!dbg_u64(task + 0x28, &hvt) || hvt - 0x7000000000ull >= 0x40000000ull) return 0;
+            uint32_t state = 0, lock = 1, c0 = 0, c4 = 0;
+            if (!dbg_u32(task + 0x18, &state) || (state != 1 && state != 2)) return 0;
+            if (!dbg_u32(task + 0x1c, &lock) || lock != 0) return 0;
+            if (!dbg_u32(task + 0xc0, &c0) || !dbg_u32(task + 0xc4, &c4) || c4 < c0) return 0;
+        }
+        if (job_out) *job_out = job;
+        return 2;
+    }
     if (job_out) *job_out = job;
     return 1;
 }
@@ -1901,18 +1980,32 @@ static int job_rescue_enabled(void) {
 }
 
 // 补发 LightEvent signal：持有 G，CAS 1 -> 2，然后按优先级唤醒一个 WaitForAddress 等待者。
-// 返回 1 表示确实补发了；0 表示事件字已经变了（别的线程先处理）。
+// 返回 1 表示确实补发了；0 表示事件字已经变了（别的线程先处理）或 f8=9 的任务仍有执行者。
 static int job_signal_event(uint64_t addr) {
     lock();
+    uint64_t job = addr > 0x168 ? addr - 0x168 : 0;
+    uint32_t f8 = 0;
+    int was9 = 0;
+    if (job && dbg_u32(job + 0xf8, &f8) && f8 == 9) {
+        // f8=9 的形态必须先确认任务已经没有执行者（需要 G 的线程扫描）；
+        // 任务仍在跑就保持等待，让 worker 自己推进。
+        uint64_t task = 0;
+        if (!dbg_u64(job + 0x128, &task) || (task && !task_finished_no_executor(task))) {
+            unlock();
+            return 0;
+        }
+        was9 = 1;
+    }
     uint32_t expect = 1;
     int ok = __atomic_compare_exchange_n((uint32_t *)(uintptr_t)addr, &expect, 2, 0, __ATOMIC_SEQ_CST,
                                          __ATOMIC_RELAXED);
     if (ok) {
         // f_415e0 的正常路径在 signal 后会把 slot+0xf8 置 1；主线程的 f_41040 之后会扫描
         // 这个字段来决定哪个 worker 完成了。这里同步写上，避免“事件醒了但找不到完成槽位”。
-        uint64_t job = addr > 0x168 ? addr - 0x168 : 0;
         if (job && plat_mem_readable(job + 0xf8, 4))
             __atomic_store_n((uint32_t *)(uintptr_t)(job + 0xf8), 1, __ATOMIC_RELAXED);
+        // f8=9：任务完成事件也补发一次，释放停在 f_7000f403a0 的 worker。
+        if (was9) job_release_task_of_slot(job);
         RtThread *w = pick(W_ADDRESS, addr);
         if (w) wake(w, 0);
     }
@@ -2619,8 +2712,10 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
             // 则只打印现场，不做任何 Guest 内存修改。
             uint64_t rescue_job = 0;
             if (word == 1 && job_event_ready(waddr, &rescue_job) && job_rescue_enabled()) {
-                rt_log("[HLE_WARN] main-idle: job %#llx is idle (f8=0, q118=0) but %#llx stayed 1; "
-                       "injecting LightEvent signal (set XC3_JOB_RESCUE=0 to disable)",
+                // f8=0（worker 空闲）与 f8=9（worker 停在任务汇总收尾）都是“完成信号已丢”的
+                // 形态；后者还会把任务完成事件一起补发，让 worker 走正常收尾。
+                rt_log("[HLE_WARN] main-idle: job %#llx is ready (f8=0 idle or f8=9 task wrap-up, q118=0) but %#llx "
+                       "stayed 1; injecting LightEvent signal (set XC3_JOB_RESCUE=0 to disable)",
                        (unsigned long long)rescue_job, (unsigned long long)waddr);
                 int ok = job_signal_event(waddr);
                 rt_log("[HLE_INFO] main-idle: job rescue %s (word now %#x)",
@@ -3383,7 +3478,9 @@ int kern_svc(Cpu *c, uint32_t imm) {
         //   2) worker slot 完成事件（waddr-0x168 布局）：worker 已空闲 (f8=0) 且没有排队
         //      任务 (q118=0)，f_415e0 的“先看队列再 signal”竞态已经丢掉本次完成信号 ——
         //      与看门狗 job_event_ready 使用完全相同的判定，只是提前到本线程入睡之前，
-        //      让 0x1350ce390 / 0x1351cf390 这类 slot 的 1 秒救援变成 0 ms。
+        //      让 0x1350ce390 / 0x1351cf390 这类 slot 的 1 秒救援变成 0 ms；
+        //      f8=9（worker 停在任务汇总收尾、队列已空、任务无执行者）也按同一路径
+        //      补发，并额外释放任务完成事件让 worker 走正常收尾（见 job_event_ready）。
         // 两者布局互斥（任务事件 addr-0x48 是 vtable；slot 事件 addr-0x48 是 slot+0x120
         // 的锁字），所以先用 task_event_layout 区分，再选择对应的判定。
         if (ok && type == 2 && val == 1 && dlb_enabled()) {
@@ -3403,7 +3500,16 @@ int kern_svc(Cpu *c, uint32_t imm) {
                 return 1;
             }
             uint64_t job = 0;
-            if (!is_task_event && job_event_ready(addr, &job)) {
+            int ready = is_task_event ? 0 : job_event_ready(addr, &job);
+            if (ready == 2) {
+                // f8==9：worker 停在任务汇总收尾（f_7000f41630 写完 f8=9 后调用
+                // f_7000f403a0 等任务完成事件）。task_executor_busy 遍历 g_all 需要 G，
+                // 在这里做最终确认；任务仍有执行者就落回正常等待，让 worker 自己推进。
+                uint64_t task = 0;
+                if (!dbg_u64(job + 0x128, &task) || (task && !task_finished_no_executor(task)))
+                    ready = 0;
+            }
+            if (ready) {
                 uint32_t expect = 1;
                 int injected = __atomic_compare_exchange_n((uint32_t *)(uintptr_t)addr, &expect, 2, 0,
                                                            __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
@@ -3411,6 +3517,10 @@ int kern_svc(Cpu *c, uint32_t imm) {
                 // slot+0xf8 置 1；若事件字已被别的线程改动，则保持 Guest 自己的状态。
                 if (injected && job && plat_mem_readable(job + 0xf8, 4))
                     __atomic_store_n((uint32_t *)(uintptr_t)(job + 0xf8), 1, __ATOMIC_RELAXED);
+                // f8=9：worker 正睡在任务完成事件上。补发该事件，让 worker 从
+                // f_7000f403a0 返回并走 f_7000f41990 的正常收尾（清 slot+0x128、
+                // f8=0、signal slot 自己的完成事件），而不是永久占住这个 slot。
+                if (ready == 2) job_release_task_of_slot(job);
                 int woke = 0;
                 for (RtThread *w; (w = pick(W_ADDRESS, addr)) != NULL;) {
                     wake(w, 0);
