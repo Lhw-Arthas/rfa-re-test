@@ -1575,6 +1575,138 @@ static void dbg_dump_wait_context(uint64_t waddr) {
     }
 }
 
+// ---- 《健身环大冒险》适配：LightEvent 等待现场按“任务完成事件”布局展开 ----
+//
+// 背景（第 946 帧首次出现的死锁）：主线程 0x1001 与两个 Job 工作线程 0x100c/0x100d
+// 同时阻塞在 nn::os::detail::WaitLightEventImpl，等待地址 0x171558af8，事件字 = 1
+// （有等待者、从未 signal）。对照 gen/main 的代码，这个地址不是 worker slot 的完成事件
+// （slot+0x168），而是**任务对象自己的完成事件**：
+//
+//   f_7000f41630(slot)                  // slot 执行器：从 slot+0x108 环形队列取出 task
+//     -> f_7000f403a0(task, stage)      // 清 task+0x64+stage*4，检查 task+0x18 状态
+//        -> f_7000f35120(task+0x28)     // 该包装函数先 +0x20，再 WaitLightEvent
+//           -> WaitLightEventImpl(task+0x48)
+//
+// 所以 waddr-0x48 就是任务对象；waddr-0x20 是任务里内嵌的“事件包装对象”
+// （它的 +0x00 是 main 模块里的 vtable，+0x20 起是 LightEventType）。
+// 任务对象字段（全部来自 gen/main，偏移已在 f_7000f41630/f_7000f403a0/f_7000f402b0 中核对）：
+//   +0x00 vtable                     +0x08/+0x10 任务自己的两个指针
+//   +0x18 u32 state（f_402b0 在 Begin 时写成 1；1/2 表示任务仍在执行，f_403a0 据此决定是否等待）
+//   +0x1c u32 任务自身使用的 LDXR/STXR 自旋锁（本局日志里三个执行器都写过它）
+//   +0x20 u32 worker mask（f_402b0 把 f_40d90 的 mask 写到这里；本局是 7，即 slot 0/1/2 全部参与）
+//   +0x28 事件包装对象：它的 +0x00 是 vtable，+0x20 起是 LightEventType，
+//         即任务的 +0x48（也就是宿主侧的等待地址 waddr）
+//   +0x58 u32 arg[stage]             // f_41630 把它作为 x1 传给任务的 vt+0x8，本局为 1/1/1
+//   +0x64 u32 active[stage]          // f_402b0 按 mask 置 1；f_403a0 进入等待前清掉自己那一位
+//   +0x70 u32 progress               // 三个执行器用 LDXR/STXR 累加（本局停在 0）
+//   +0x74 u32 phase                  // f_402b0 置 6，f_40250 置 5
+//   +0x78 char *key                  // 任务名/键（f_41520 把 "ActorCalcList" 写到这里）
+//   +0x80 u32 条目数 / +0x88 条目数组 // 本局为 3 / task+0xf0（三个 stage 条目）
+//   +0xb0 ... +0xc4                  // 任务条目环（qcount/qbase/c0/c4，若该类使用）
+//
+// 这一段只读 Guest 内存、只用于日志；即使 waddr 不是任务事件也只是打印一些无关字段，
+// 不会崩溃、不会修改任何状态。
+static void dbg_dump_wait_owner(uint64_t waddr) {
+    if (!waddr || !plat_mem_readable(waddr, 8)) return;
+
+    // 事件自身的状态字、auto-clear 标志和名字指针（nn::os::LightEvent 的约定：
+    // 状态 0=空闲，1=有等待者未 signal，2=已 signal；+4 字节非 0 表示 auto-clear）。
+    uint32_t state = 0;
+    dbg_u32(waddr, &state);
+    uint8_t autoclear = 0;
+    if (plat_mem_readable(waddr + 4, 1)) autoclear = *(const uint8_t *)(uintptr_t)(waddr + 4);
+    uint64_t namep = 0;
+    char nm[96] = "";
+    dbg_u64(waddr + 0x30, &namep);
+    if (!dbg_string(namep, nm, (int)sizeof nm)) nm[0] = 0;
+    rt_log("[HLE_INFO] main-idle: waitowner event=%#llx state=%u auto_clear=%u name=\"%s\"",
+           (unsigned long long)waddr, state, (unsigned)autoclear, nm);
+
+    // 任务对象（waddr-0x48）。dbg_dump_guest_object 的字段偏移是 worker slot 的，
+    // 不能直接套在 task 上，所以这里按 task 的真实布局单独打印。
+    if (waddr >= 0x48 && plat_mem_readable(waddr - 0x48, 0xc8)) {
+        uint64_t task = waddr - 0x48, vt = 0;
+        dbg_u64(task, &vt);
+        uint32_t state18 = 0, lock1c = 0, u20 = 0, prog = 0;
+        uint32_t tgt[3] = {0, 0, 0}, clr[3] = {0, 0, 0};
+        uint32_t qcnt = 0, c0 = 0, c4 = 0, cnt80 = 0;
+        uint64_t key = 0, qbase = 0, arr88 = 0;
+        dbg_u32(task + 0x18, &state18);
+        dbg_u32(task + 0x1c, &lock1c);
+        dbg_u32(task + 0x20, &u20);
+        for (int i = 0; i < 3; i++) {
+            dbg_u32(task + 0x58 + 4ull * (uint32_t)i, &tgt[i]);
+            dbg_u32(task + 0x64 + 4ull * (uint32_t)i, &clr[i]);
+        }
+        dbg_u32(task + 0x70, &prog);
+        dbg_u64(task + 0x78, &key);
+        dbg_u32(task + 0x80, &cnt80);
+        dbg_u64(task + 0x88, &arr88);
+        dbg_u32(task + 0xb0, &qcnt);
+        dbg_u64(task + 0xb8, &qbase);
+        dbg_u32(task + 0xc0, &c0);
+        dbg_u32(task + 0xc4, &c4);
+        char kb[96] = "";
+        if (!dbg_string(key, kb, (int)sizeof kb)) kb[0] = 0;
+        // 虚表各槽：+0 是第一个虚函数，f_40d90/f_40e90 调它；+8/+0x10/+0x18 是
+        // f_7000f41630/f_7000f403a0 调用的“跑一批/取目标进度/是否完成”。每槽用独立
+        // 缓冲区，避免 ldr_describe 复用同一块内存导致四个值显示成同一个字符串。
+        char b0[128], b1[128], b2[128], b3[128], b4[128];
+        uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        dbg_u64(vt + 0x0, &s0);
+        dbg_u64(vt + 0x8, &s1);
+        dbg_u64(vt + 0x10, &s2);
+        dbg_u64(vt + 0x18, &s3);
+        rt_log("[HLE_INFO] main-idle: waitowner task=%#llx vt=%s +0=%s +8=%s +10=%s +18=%s",
+               (unsigned long long)task, ldr_describe(vt, b0, sizeof b0), ldr_describe(s0, b1, sizeof b1),
+               ldr_describe(s1, b2, sizeof b2), ldr_describe(s2, b3, sizeof b3),
+               ldr_describe(s3, b4, sizeof b4));
+        rt_log("[HLE_INFO] main-idle: waitowner task state18=%u lock1c=%u mask20=%#x progress=%u key=\"%s\"",
+               state18, lock1c, u20, prog, kb);
+        rt_log("[HLE_INFO] main-idle: waitowner task arg=%u/%u/%u active=%u/%u/%u ring qcount=%u qbase=%#llx c0=%u c4=%u",
+               tgt[0], tgt[1], tgt[2], clr[0], clr[1], clr[2], qcnt, (unsigned long long)qbase, c0, c4);
+        // task+0x80 是条目数、task+0x88 是条目数组（本局日志里是 3 / task+0xf0）。
+        // 把每个条目的指针和第一个 qword（通常是 vtable）打出来：下一轮就能确定
+        // “3 个 stage 各自对应的对象类”，以及它们是否为空/未初始化。
+        rt_log("[HLE_INFO] main-idle: waitowner task list count80=%u arr88=%#llx", cnt80, (unsigned long long)arr88);
+        if (arr88 && cnt80 && cnt80 <= 8 && plat_mem_readable(arr88, 8ull * cnt80)) {
+            for (uint32_t i = 0; i < cnt80; i++) {
+                uint64_t e = 0, evt = 0;
+                char eb[128];
+                if (!dbg_u64(arr88 + 8ull * i, &e) || !e) continue;
+                dbg_u64(e, &evt);
+                rt_log("[HLE_INFO] main-idle: waitowner task list[%u]=%#llx first=%s", i, (unsigned long long)e,
+                       ldr_describe(evt, eb, sizeof eb));
+            }
+        }
+    } else {
+        rt_log("[HLE_INFO] main-idle: waitowner task=%#llx unreadable (not a task+0x48 event?)",
+               (unsigned long long)(waddr - 0x48));
+    }
+
+    // 事件包装对象（waddr-0x20）：它的 vtable 槽就是“任务完成事件”这类同步对象的成员函数，
+    // 下一轮日志可以直接把这些地址拿到 gen/main 里精读。
+    if (waddr >= 0x20 && plat_mem_readable(waddr - 0x20, 0x20)) {
+        uint64_t holder = waddr - 0x20, hvt = 0;
+        dbg_u64(holder, &hvt);
+        if (hvt - 0x7000000000ull < 0x40000000ull) {
+            char b0[128], b1[128], b2[128], b3[128], b4[128];
+            uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            dbg_u64(hvt + 0x0, &s0);
+            dbg_u64(hvt + 0x8, &s1);
+            dbg_u64(hvt + 0x10, &s2);
+            dbg_u64(hvt + 0x18, &s3);
+            rt_log("[HLE_INFO] main-idle: waitowner holder=%#llx vt=%s +0=%s +8=%s +10=%s +18=%s",
+                   (unsigned long long)holder, ldr_describe(hvt, b0, sizeof b0), ldr_describe(s0, b1, sizeof b1),
+                   ldr_describe(s1, b2, sizeof b2), ldr_describe(s2, b3, sizeof b3),
+                   ldr_describe(s3, b4, sizeof b4));
+        } else {
+            rt_log("[HLE_INFO] main-idle: waitowner holder=%#llx first=%#llx (not a module vtable)",
+                   (unsigned long long)holder, (unsigned long long)hvt);
+        }
+    }
+}
+
 // 自旋锁诊断：在挂起转储里打印本线程最近连续 LDXR 的地址/次数，以及登记的最后加锁者。
 // 只对自旋次数足够大的线程打印，避免普通原子操作噪声。
 static void dbg_dump_excl_spin(const Cpu *c, char *d, size_t dcap) {
@@ -1923,6 +2055,164 @@ static void kern_job_poll(void) {
     }
 }
 
+// ---- 《健身环大冒险》适配：多等待者 LightEvent 死锁的自动破解 ----
+//
+// 与上面的 job_event_ready 不同，这里处理的是**任务对象自己的完成事件**（task+0x48）。第 946 帧
+// 的现场是：
+//   - 主线程 0x1001 在 f_7000f41040（Job::WaitAll）里调用 slot[0] 的 vt+0x98，
+//     进入 f_7000f41630 执行 ActorCalcList 任务的 stage 0；
+//   - 工作线程 0x100c/0x100d 在各自的 f_7000f360a0 工作循环里调用同一个 vt+0x88/0x98，
+//     执行**同一个任务对象**的 stage 1/2（三个 slot 的 +0xf4 分别是 0/1/2）；
+//   - 三个线程都跑完自己的批处理，进入 f_7000f403a0：任务 state(+0x18)=1/2 且
+//     任务虚表 +0x18 返回“未完成”，于是都在 f_7000f35120(task+0x28) 上等待任务事件；
+//   - 任务完成只可能由这三个执行器在“progress(+0x70) 达到 target(+0x58+stage*4)”时
+//     调用 f_7000f35160 发出。三个执行器全部睡下后，进程里再也不存在能发信号的线程
+//     （其余线程都在 ReceiveMessageQueue / 音频休眠），事件字永远停在 1。
+// 这和游戏自身的 Clear/Signal 竞态有关（f_7000f41630 每个执行器开头都会
+// f_7000f35170 Clear 任务事件；另一个执行器在 Clear 与等待之间发出的 signal 会被清掉），
+// 我们比 Switch 更快的调度正好踩中了它。现有 job_event_ready 只认 slot+0x168 的事件布局、
+// 且要求 slot+0xf8==0，任务事件（task+0x48、slot+0xf8==9）完全不在它的识别范围内。
+//
+// 破解判定（宁可慢，也不误伤）：
+//   1) 画面已经 3 秒没有变化（调用方只在 idle_ms >= 3000 时调用）；
+//   2) 同一地址上有 >= 2 个 W_ADDRESS 等待者，且事件字 == 1（有等待者、未 signal）；
+//   3) 该地址符合任务事件布局：waddr-0x48（任务对象）或 waddr-0x20（事件包装对象）的
+//      第一个 qword 是 main/subsdk 模块内的 vtable 指针；普通 futex 不满足，交给别处处理；
+//   4) 这个“等待者集合 + 事件字 + 任务 state/进度”的现场连续 **4 秒**完全不变。
+//      Job 完成事件正常在毫秒级解决；连续 4 秒无人推进只可能是死锁。即使用户在加载慢的
+//      硬盘上等待 I/O，执行 I/O 的工作线程也会运行、任务进度会变，计时会自动重置。
+// 动作：CAS 事件字 1 -> 2（等价于一次 LightEvent signal），并按优先级唤醒该地址上的
+// **全部**等待者。三个执行器从 f_7000f403a0 返回后各自把 slot 状态写成 0xa/2，环形队列
+// 已空时再走 f_7000f41990：清 slot+0x128、slot+0xf8=0 并 signal slot 的完成事件
+// (slot+0x168)，f_7000f41040 等待 slot[1]/slot[2] 的那一步才能继续。
+// 这里**不修改**任务/worker 的任何字段（不能套用 job_signal_event 的 job+0xf8=1，
+// 因为 waddr-0x168 对任务事件来说是无关内存）。任务事件是 auto-clear，留下的 2 会在下一次
+// f_7000f35170(task+0x28) 时被清掉，不影响后续帧。
+// 环境变量 XC3_DEADLOCK_BREAK=0/off 可关闭：只打印现场，不修改 Guest 内存。
+static uint64_t g_dlb_addr;        // 正在观察的等待地址（0 表示没有）
+static uint64_t g_dlb_sig;         // 现场指纹：等待者集合 + 事件字 + 任务 state/进度
+static uint64_t g_dlb_since;       // 同一现场第一次被看到的时间（毫秒）
+static uint64_t g_dlb_log_ms;      // “开始观察”日志的限速时间
+static uint64_t g_dlb_last_ms;     // 上次补发时间（两次补发至少间隔 5 秒）
+static int g_dlb_breaks;           // 已补发次数（日志编号）
+
+static int dlb_enabled(void) {
+    const char *env = cfg_get("XC3_DEADLOCK_BREAK");
+    return !(env && (!strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "OFF")));
+}
+
+// 由宿主看门狗（每秒一次）调用。返回 1 表示本次真的注入了完成信号。
+static int kern_deadlock_break(uint64_t idle_ms) {
+    if (idle_ms < 3000 || !dlb_enabled()) return 0;
+    uint64_t now = plat_now_ms();
+    if (g_dlb_last_ms && now - g_dlb_last_ms < 5000) return 0;
+
+    lock();
+    // 1) 找等待人数最多的 W_ADDRESS 组（只统计事件字仍为 1 的地址）。
+    uint64_t addr = 0;
+    int nbest = 0;
+    for (RtThread *t = g_wait; t; t = t->next) {
+        if (t->wkind != W_ADDRESS || !t->waddr) continue;
+        int n = 0;
+        for (RtThread *u = g_wait; u; u = u->next)
+            if (u->wkind == W_ADDRESS && u->waddr == t->waddr) n++;
+        if (n > nbest) {
+            nbest = n;
+            addr = t->waddr;
+        }
+    }
+    if (nbest < 2 || !addr || !plat_mem_readable(addr, 4)) {
+        g_dlb_addr = 0;
+        unlock();
+        return 0;
+    }
+    uint32_t word = __atomic_load_n((const uint32_t *)(uintptr_t)addr, __ATOMIC_RELAXED);
+    if (word != 1) {
+        g_dlb_addr = 0;
+        unlock();
+        return 0;
+    }
+
+    // 2) 只接管“任务完成事件”的两种布局；其它等待地址（例如普通 futex 或 slot 事件）
+    //    不在这里处理，避免误伤。
+    uint64_t task = addr >= 0x48 ? addr - 0x48 : 0;
+    uint64_t holder = addr >= 0x20 ? addr - 0x20 : 0;
+    uint64_t tvt = 0, hvt = 0;
+    int is_task = task && dbg_u64(task, &tvt) && tvt - 0x7000000000ull < 0x40000000ull;
+    int is_holder = holder && dbg_u64(holder, &hvt) && hvt - 0x7000000000ull < 0x40000000ull;
+    if (!is_task && !is_holder) {
+        g_dlb_addr = 0;
+        unlock();
+        return 0;
+    }
+
+    // 3) 现场指纹：等待者句柄集合 + 事件字 + 任务 state/进度。
+    //    任何一项变化都说明系统还在推进（有人 signal、有人醒来、任务进度变了），
+    //    4 秒计时重新开始。
+    uint64_t sig = (uint64_t)nbest * 0x9E3779B97F4A7C15ull ^ (uint64_t)word;
+    uint64_t handles = 0;
+    for (RtThread *t = g_wait; t; t = t->next)
+        if (t->wkind == W_ADDRESS && t->waddr == addr) {
+            sig ^= 0xBF58476D1CE4E5B9ull * ((uint64_t)t->handle + 1);
+            handles |= 1ull << (t->handle & 63);
+        }
+    if (is_task) {
+        uint32_t s18 = 0, prog = 0;
+        dbg_u32(task + 0x18, &s18);
+        dbg_u32(task + 0x70, &prog);
+        sig ^= ((uint64_t)s18 << 32) | prog;
+    }
+    if (addr != g_dlb_addr || sig != g_dlb_sig) {
+        g_dlb_addr = addr;
+        g_dlb_sig = sig;
+        g_dlb_since = now;
+        if (!g_dlb_log_ms || now - g_dlb_log_ms >= 2000) {
+            g_dlb_log_ms = now;
+            rt_log("[HLE_INFO] deadlock-watch: %d threads wait on LightEvent %#llx (word=1, handles=%#llx, task=%s); "
+                   "if nothing changes for 4 s the completion signal will be injected",
+                   nbest, (unsigned long long)addr, (unsigned long long)handles,
+                   is_task ? "task+0x48 layout" : "event wrapper");
+        }
+        unlock();
+        return 0;
+    }
+    if (now - g_dlb_since < 4000) {   // 现场稳定但还没到 4 秒：继续观察
+        unlock();
+        return 0;
+    }
+
+    // 4) 达到破解条件：先打印任务现场，再 CAS 1 -> 2 并唤醒该地址上的全部等待者。
+    g_dlb_last_ms = now;
+    g_dlb_addr = 0;
+    int no = ++g_dlb_breaks;
+    rt_log("[HLE_WARN] deadlock-break #%d: %d threads waited %llu ms on LightEvent %#llx without a signal "
+           "(word=1, task=%#llx, %s); injecting the completion signal and waking all "
+           "(XC3_DEADLOCK_BREAK=0 disables)",
+           no, nbest, (unsigned long long)(now - g_dlb_since), (unsigned long long)addr,
+           (unsigned long long)(is_task ? task : 0), is_task ? "task+0x48 layout" : "event wrapper");
+    dbg_dump_wait_owner(addr);
+    uint32_t expect = 1;
+    int ok = __atomic_compare_exchange_n((uint32_t *)(uintptr_t)addr, &expect, 2, 0, __ATOMIC_SEQ_CST,
+                                         __ATOMIC_RELAXED);
+    int woke = 0;
+    char pc[160];
+    for (RtThread *w; (w = pick(W_ADDRESS, addr)) != NULL;) {
+        rt_log("[HLE_INFO] deadlock-break: waking thread %#x p%d%s, last SVC %#x at %s", w->handle, w->prio,
+               __atomic_load_n(&w->is_main, __ATOMIC_RELAXED) ? " (main)" : "", w->last_svc,
+               ldr_describe(w->last_svc_pc, pc, sizeof pc));
+        wake(w, 0);
+        woke++;
+    }
+    unlock();
+    // 读出最终事件字：CAS 成功时应为 2；若 CAS 失败（期间别人先 signal 了）则保持原值。
+    uint32_t after = plat_mem_readable(addr, 4)
+                         ? __atomic_load_n((const uint32_t *)(uintptr_t)addr, __ATOMIC_RELAXED)
+                         : 0;
+    rt_log("[HLE_INFO] deadlock-break #%d: %s (event word now %#x), woke %d of %d waiters", no,
+           ok ? "signal injected" : "not needed (word changed)", after, woke, nbest);
+    return ok;
+}
+
 // ---- 《健身环大冒险》适配：默认的主线程停帧诊断（不依赖 XC3_HANG_DUMP）
 //
 // 背景：游戏提交第 13 帧（启动 Logo/UI 全屏四边形）后可能停住；日志里主线程 0x100c 不再
@@ -1937,9 +2227,12 @@ static void kern_job_poll(void) {
 //   - 最多打印 6 次、间隔至少 5 秒，避免加载慢时刷屏。
 //
 // 采样主体刻意不拿内核全局锁 G：主线程可能正持有 G（或已阻塞），拿锁会让诊断本身卡住。
-// 这些字段只用于日志，允许轻微竞争；标量都用原子读。只有 kern_job_poll 确认“主线程卡在
-// 已空闲 Job”这种候选状态时，job_signal_event 才会短暂拿 G 去唤醒等待者；SVC 入口本身
-// 不持有 G，且 WaitForAddress 阻塞时也已释放 G，因此不会与主线程的等待互相死锁。
+// 这些字段只用于日志，允许轻微竞争；标量都用原子读。只有两个例外，且都发生在宿主看门狗
+// （c == NULL，idle_watch 线程，不在任何 guest SVC 内）路径：
+//   - core_audit_locked 修复虚拟核心账本；
+//   - kern_deadlock_break 在“多等待者任务事件连续 4 秒无人 signal”时补发完成信号。
+// 两者都只短暂拿 G，SVC 入口本身不持有 G，且 WaitForAddress 阻塞时也已释放 G，
+// 因此不会与主线程的等待互相死锁。
 static uint64_t g_idle_start_ms;        // 第一次 SVC 采样的时间（进程启动 3 秒内不诊断）
 static uint64_t g_idle_frames;          // 最近一次观察到的 gfx_stats().frames
 static uint64_t g_idle_since_ms;        // 画面数上次变化的时间（ms）
@@ -1983,12 +2276,20 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
         __atomic_store_n(&g_idle_since_ms, now, __ATOMIC_RELAXED);
         __atomic_store_n(&g_idle_main_calls, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_idle_dumps, 0, __ATOMIC_RELAXED);
+        // 《健身环大冒险》适配：画面在推进，说明系统是活的；作废此前的死锁现场观察，
+        // 下一次真正停帧时必须重新连续稳定 4 秒才会补发完成信号。
+        g_dlb_addr = 0;
+        g_dlb_since = 0;
         return;
     }
     // 还没提交过任何画面（仍在早期加载）时不诊断；进程启动 3 秒内也不诊断。本次问题是 frame 13 之后。
     if (!frames || now - start < 3000) return;
     uint64_t since = __atomic_load_n(&g_idle_since_ms, __ATOMIC_RELAXED);
     if (!since || now - since < 3000) return;
+    // 《健身环大冒险》适配：宿主看门狗（每秒一次）在这里检查“多等待者任务事件死锁”。
+    // 只在 force（c == NULL，idle_watch 宿主线程）路径做，每个 SVC 采样不做扫描；
+    // 第 946 帧的 ActorCalcList 死锁就是靠这个函数在 4 秒稳定后补发完成信号的。
+    if (force) kern_deadlock_break(now - since);
     int is_main = t && __atomic_load_n(&t->is_main, __ATOMIC_RELAXED);
     if (is_main && (imm == 0x0B || imm == 0x18))
         __atomic_add_fetch(&g_idle_main_calls, 1, __ATOMIC_RELAXED);
@@ -2050,6 +2351,11 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
         // 之前的版本要求 waddr-0x168 的 +0x78 是模块内 key 才展开，结果最新一次日志里
         // 关键对象字段全被跳过；这里不再做任何“像不像 Job”的前置判断。
         dbg_dump_wait_context(waddr);
+        // 《健身环大冒险》适配：任务完成事件（waddr = task+0x48）的专用展开。
+        // 第 946 帧的 ActorCalcList 死锁就属于这种布局：主线程与 0x100c/0x100d 三个执行器
+        // 都睡在同一个任务对象的事件上，事件字停在 1。这里无条件打印任务虚表/状态/进度，
+        // 即使 XC3_DEADLOCK_BREAK=0 也能从日志定位到具体任务类。
+        dbg_dump_wait_owner(waddr);
         // Job 完成事件约定：等待地址 = Job/Worker 对象 +0x168（f_41040 等 job+0x148，
         // f_35120/f_35170 再 +0x20）。按这个偏移展开对象本身、它的工作线程数组、
         // 当前任务以及任务条目 vtable+0x10 的业务回调。
