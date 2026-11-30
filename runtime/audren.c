@@ -371,6 +371,14 @@ static void render_thread(void *p) {
         }
         plat_mutex_unlock(&r->lock);
         kern_event_signal(r->event);
+        // 《健身环大冒险》适配：前 3 个音频帧打印信号时间，确认宿主 audren 渲染线程确实在推进，
+        // 游戏端等待 QuerySystemEvent 事件时不会因为“宿主没信号”而卡死。
+        {
+            static volatile int32_t sig_logs;
+            if (r->elapsed_frames <= 3 && plat_xadd32(&sig_logs, 1) < 3)
+                rt_log("[HLE_INFO] audren: renderer event signalled at frame %llu (state %d)",
+                       (unsigned long long)r->elapsed_frames, r->state);
+        }
         next += frame_ns;
         uint64_t now = kern_now_ns();
         if (next > now) plat_wait_ns(next - now);
@@ -411,6 +419,11 @@ static void renderer_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *r
         r->state = 0;
         audio_mixer_set_running(r, 1);
         plat_mutex_unlock(&r->lock);
+        {
+            static volatile int32_t start_logs;
+            if (plat_xadd32(&start_logs, 1) < 2)
+                rt_log("[HLE_INFO] audren: IAudioRenderer::Start -> running");
+        }
         return;
     case 6:   // Stop
         plat_mutex_lock(&r->lock);
@@ -418,7 +431,16 @@ static void renderer_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *r
         audio_mixer_set_running(r, 0);
         plat_mutex_unlock(&r->lock);
         return;
-    case 7: rs->copy[rs->ncopy++] = kern_event_readable(r->event); return;   // QuerySystemEvent
+    case 7: {   // QuerySystemEvent -> OutCopyHandle<KReadableEvent>
+        uint32_t eh = kern_event_readable(r->event);
+        rs->copy[rs->ncopy++] = eh;
+        // 《健身环大冒险》适配：音频线程通常 Wait 在这个事件上；打印句柄确认客户端确实拿到了
+        // 与宿主渲染线程同一个 Event 对象的可读句柄（每帧 kern_event_signal 会唤醒它）。
+        static volatile int32_t ev_logs;
+        if (plat_xadd32(&ev_logs, 1) < 4)
+            rt_log("[HLE_INFO] audren: QuerySystemEvent -> copy handle=%#x (renderer event)", eh);
+        return;
+    }
     case 8: r->time_limit = IPC_ARG(rq, uint32_t, 0); return;                // SetRenderingTimeLimit
     case 9: { uint32_t v = r->time_limit ? r->time_limit : 100; IPC_OUT(rs, v); return; }   // GetRenderingTimeLimit
     default: ipc_unimplemented(s, rq);

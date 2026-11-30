@@ -1006,6 +1006,11 @@ void kern_core_back(int *away) {
 static int g_spin_on = -1;
 static uint64_t g_spin_handoff_ns;
 static _Thread_local uint64_t sw_head, sw_t0, sw_last;
+// 《健身环大冒险》适配：观察“某个 guest 自旋锁/轮询循环是否长时间不退出”。如果工作线程
+// 一直在同一个循环头打转，这里会打印循环的 guest 地址（main+offset），可直接对照 gen 源码。
+// 每个等待最多 5 条、每秒最多 1 条，避免刷屏。
+static _Thread_local uint64_t sw_log_at;
+static _Thread_local int sw_logs;
 
 void rt_spin_gate(Cpu *c, uint64_t head) {
     (void)c;
@@ -1023,14 +1028,30 @@ void rt_spin_gate(Cpu *c, uint64_t head) {
     if (head != sw_head || now - sw_last > SPIN_GAP_NS) {   // a new wait
         sw_head = head;
         sw_t0 = now;
+        sw_logs = 0;
+        sw_log_at = 0;
     }
     sw_last = now;
+    if (now - sw_t0 >= 1000000000ull && now - sw_log_at >= 1000000000ull && sw_logs < 5) {
+        sw_log_at = now;
+        sw_logs++;
+        char d[160];
+        rt_log("[HLE_WARN] kernel: spin wait stuck %.1f s at %s (thread %#x p%d, %llu passes)",
+               (double)(now - sw_t0) / 1e9, ldr_describe(head, d, sizeof d), t->handle, t->prio,
+               (unsigned long long)t->sp_n);
+    }
     if (!g_spin_on || t->cur_core < 0 || now - sw_t0 < g_spin_handoff_ns ||
         !__atomic_load_n(&g_core_wait, __ATOMIC_RELAXED))   // a racy look: a waiter missed now is seen at the next pass
         return;
     t->sp_ho++;
     int away = kern_core_away();
     plat_yield();
+    // 《健身环大冒险》适配：光 yield 后，长自旋的 p44 线程可能立刻又拿回宿主 CPU，
+    // 使等待核心的更高优先级线程（日志中的 0x1012 p32 / 0x101e p43）只被插一下就继续等，
+    // 而自旋锁的持有者可能正是这些线程。这里在移交虚拟核心后额外睡 10 µs，保证 waiter
+    // 至少获得一个实际的宿主时间片去释放锁/推进任务；只在“已有核心等待者且本线程已自旋
+    // 超过 50 µs”的分支执行，不影响普通短自旋。
+    plat_wait_ns(10000ull);
     kern_core_back(&away);
     sw_last = kern_now_ns();
 }
@@ -1360,6 +1381,52 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
         uint32_t word = __atomic_load_n((const uint32_t *)(uintptr_t)waddr, __ATOMIC_RELAXED);
         rt_log("[HLE_INFO] main-idle: WaitForAddress word @%#llx = %#x (%s)", (unsigned long long)waddr, word,
                word == 1 ? "waiters, not signalled" : word == 2 ? "SIGNALLED but still blocked" : "other state");
+        // 《健身环大冒险》适配：本作的 Job 完成事件在 Job 对象 +0x168（见 gen/main f_7000f41040 /
+        // f_7000f415e0）。Job 对象 +0x78 保存提交时传入的任务名字字符串指针（f_7000f41520 的 ST64(x2+0x78,x1)），
+        // +0x1c / +0x120 是工作线程与完成处理器用的自旋锁，+0x68/+0x90/+0x118 是队列/完成计数。
+        // 把这些字段直接打进日志，下一次停帧就能看到是哪个 Job、锁是否被占用、队列里还有多少任务。
+        if (waddr > 0x168) {
+            uint64_t job = waddr - 0x168;
+            if (plat_mem_readable(job, 0x170)) {
+                uint64_t key = 0, q70 = 0, q98 = 0, q108 = 0;
+                uint32_t lock1c = 0, lock120 = 0, c68 = 0, c90 = 0, c110 = 0, c114 = 0, c118 = 0, f8 = 0;
+                memcpy(&key, (const void *)(uintptr_t)(job + 0x78), 8);
+                memcpy(&q70, (const void *)(uintptr_t)(job + 0x70), 8);
+                memcpy(&q98, (const void *)(uintptr_t)(job + 0x98), 8);
+                memcpy(&q108, (const void *)(uintptr_t)(job + 0x108), 8);
+                memcpy(&lock1c, (const void *)(uintptr_t)(job + 0x1c), 4);
+                memcpy(&lock120, (const void *)(uintptr_t)(job + 0x120), 4);
+                memcpy(&c68, (const void *)(uintptr_t)(job + 0x68), 4);
+                memcpy(&c90, (const void *)(uintptr_t)(job + 0x90), 4);
+                memcpy(&c110, (const void *)(uintptr_t)(job + 0x110), 4);
+                memcpy(&c114, (const void *)(uintptr_t)(job + 0x114), 4);
+                memcpy(&c118, (const void *)(uintptr_t)(job + 0x118), 4);
+                memcpy(&f8, (const void *)(uintptr_t)(job + 0xf8), 4);
+                char text[96];
+                int n = 0;
+                if (key > 0x1000 && plat_mem_readable(key, 1)) {
+                    while (n < (int)sizeof text - 1 && plat_mem_readable(key + (uint64_t)n, 1)) {
+                        char ch = *(const char *)(uintptr_t)(key + (uint64_t)n);
+                        if (!ch) break;
+                        if ((unsigned char)ch < 0x20 || (unsigned char)ch > 0x7e) {
+                            n = 0;   // 不是可打印字符串：只保留 key 地址
+                            break;
+                        }
+                        text[n++] = ch;
+                    }
+                }
+                text[n] = 0;
+                // 只有 key 看起来是 guest 模块内的地址（main/subsdk0/sdk 都落在 0x7000000000..0x7004000000）
+                // 才按 Job 对象解释；否则 waddr-0x168 可能只是别的地址仲裁对象，避免打印误导信息。
+                if (key - 0x7000000000ull < 0x40000000ull)
+                    rt_log("[HLE_INFO] main-idle: job=%#llx key=%#llx \"%s\" lock1c=%#x lock120=%#x count68=%u "
+                           "count90=%u count110=%u pos114=%u count118=%u f8=%u array70=%#llx free98=%#llx "
+                           "list108=%#llx",
+                           (unsigned long long)job, (unsigned long long)key, text, lock1c, lock120, c68, c90, c110,
+                           c114, c118, f8, (unsigned long long)q70, (unsigned long long)q98,
+                           (unsigned long long)q108);
+            }
+        }
     }
     // 第一次停帧时再给一份全部 guest 线程的快照（hang: 行）。这样即使真正卡住的是
     // 游戏自建线程（例如日志里的 0x100c）而不是进程主线程，也能一眼看到它的等待对象、
