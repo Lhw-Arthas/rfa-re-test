@@ -2089,6 +2089,9 @@ static void kern_job_poll(void) {
 // 因为 waddr-0x168 对任务事件来说是无关内存）。任务事件是 auto-clear，留下的 2 会在下一次
 // f_7000f35170(task+0x28) 时被清掉，不影响后续帧。
 // 环境变量 XC3_DEADLOCK_BREAK=0/off 可关闭：只打印现场，不修改 Guest 内存。
+// 注意：task+0x48 布局、全部参与 slot 已入睡且 progress==0 的最常见情况，已经在
+// WaitForAddress 的 SVC 入口由 kern_task_event_all_asleep() 在最后一位执行器入队的
+// 瞬间（0 ms）直接补发；本看门狗只兜底 progress!=0、mask 高位或其它布局的变体。
 static uint64_t g_dlb_addr;        // 正在观察的等待地址（0 表示没有）
 static uint64_t g_dlb_sig;         // 现场指纹：等待者集合 + 事件字 + 任务 state/进度
 static uint64_t g_dlb_since;       // 同一现场第一次被看到的时间（毫秒）
@@ -2097,8 +2100,16 @@ static uint64_t g_dlb_last_ms;     // 上次补发时间（两次补发至少间
 static int g_dlb_breaks;           // 已补发次数（日志编号）
 
 static int dlb_enabled(void) {
-    const char *env = cfg_get("XC3_DEADLOCK_BREAK");
-    return !(env && (!strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "OFF")));
+    // 该开关现在会被 WaitForAddress 的快路径按 LightEvent 等待频繁查询（正常情况下可到
+    // 每帧上百次），所以第一次读取 config 后缓存结果；环境变量/ini 在进程启动后不再变化。
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *env = cfg_get("XC3_DEADLOCK_BREAK");
+        v = !(env && (!strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "OFF")));
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v;
 }
 
 // 由宿主看门狗（每秒一次）调用。返回 1 表示本次真的注入了完成信号。
@@ -2211,6 +2222,81 @@ static int kern_deadlock_break(uint64_t idle_ms) {
     rt_log("[HLE_INFO] deadlock-break #%d: %s (event word now %#x), woke %d of %d waiters", no,
            ok ? "signal injected" : "not needed (word changed)", after, woke, nbest);
     return ok;
+}
+
+// ---- 《健身环大冒险》适配：ActorCalcList 任务事件“全员已入睡”的即时判定 ----
+//
+// 第 946 帧之后，背景画面的世界更新（gen/main 的 f_7000056490，调用链见
+// f_70006c1600 -> f_7000056490 -> f_700125a1a0 -> f_70012596c0）会按 phase 逐个提交
+// “ActorCalcList” 任务。实测死锁的 phase 任务满足：
+//   - task+0x20 worker mask = 7：slot 0/1/2 三个执行器参与（slot 的 +0xf4 = 0/1/2）；
+//   - task+0x18 state = 1；task+0x70 progress = 0；
+//   - task+0x64/+0x68/+0x6c 的 per-stage active 标志全部为 0（每个执行器在
+//     f_7000f403a0 里、进入等待之前把自己那一位清 0）；
+//   - 三个执行器全部阻塞在 task+0x48 的 LightEvent 上，事件字 = 1。
+//
+// 任务完成信号只可能由这些执行器自己在 f_7000f41630 里、当 progress >= 目标时
+// 调用 f_7000f35160 发出。三个执行器全部入睡后，进程里已经**绝对不可能**再出现
+// 任何 signal 者 —— 这是确定性死锁，不需要像看门狗那样等 4 秒。
+//
+// 本函数在 WaitForAddress(type=2, value=1) 的 SVC 入口、持有 G 时调用。它统计当前
+// 已经睡在该地址上的 W_ADDRESS 等待者，加上**本线程**（马上也要睡）正好达到
+// popcount(mask) 时返回 1，调用方立即注入 1 -> 2 并唤醒全部等待者，让三个执行器
+// 立刻从 f_7000f403a0 返回、各自 signal 自己的 slot 事件，恢复每帧 60 次世界更新。
+//
+// 为避免误伤，任何一项布局证据不成立都返回 0（保持正常的阻塞等待）：
+//   - waddr-0x48（任务）和 waddr-0x20（事件包装对象）的第一个 qword 都必须是模块内
+//     vtable 指针；
+//   - mask 只能是低 8 位的非零值、参与 slot 数 2..8（本作实测 3）；
+//   - state 必须是 1/2（f_403a0 只在 1/2 时等待）、progress 必须为 0（与用户现场一致）；
+//   - 所有参与 stage 的 active 标志必须已经清 0（证明它们都完成了批处理收尾）；
+//   - 等待者数量（不含本线程）+ 1 >= 参与 slot 数。
+// progress != 0、mask 高位、或活跃标志未清的其它变体仍由 4 秒看门狗兜底。
+static int kern_task_event_all_asleep(uint64_t addr) {
+    if (addr < 0x48 || !plat_mem_readable(addr, 4)) return 0;
+    uint64_t task = addr - 0x48, vt = 0, hvt = 0;
+    if (!dbg_u64(task, &vt) || vt - 0x7000000000ull >= 0x40000000ull) return 0;
+    if (!dbg_u64(task + 0x28, &hvt) || hvt - 0x7000000000ull >= 0x40000000ull) return 0;
+
+    uint32_t mask = 0, state18 = 0, prog = 0;
+    if (!dbg_u32(task + 0x20, &mask) || !dbg_u32(task + 0x18, &state18) || !dbg_u32(task + 0x70, &prog))
+        return 0;
+    if (mask == 0 || (mask >> 8) != 0) return 0;   // 最多 8 个 slot；超出范围不去猜
+    int n = __builtin_popcount(mask);
+    if (n < 2 || n > 8) return 0;
+    if (state18 != 1 && state18 != 2) return 0;    // f_403a0 只在 state 1/2 时等待
+    if (prog != 0) return 0;                       // 与现场一致：批处理一个条目都没处理
+
+    // 每个参与 stage 的 active 标志必须为 0：这是执行器在 f_7000f403a0 进入等待前
+    // 清掉的“本 stage 已完成”标记；全 0 说明三个执行器都已完成批处理收尾。
+    for (int i = 0; i < 8; i++) {
+        if (!((mask >> i) & 1)) continue;
+        uint32_t flag = 1;
+        if (!dbg_u32(task + 0x64 + 4ull * (uint32_t)i, &flag) || flag != 0) return 0;
+    }
+
+    // 统计已经睡在同一事件上的等待者（本线程尚未入队，所以 +1 后与参与数比较）。
+    int nw = 0;
+    for (RtThread *w = g_wait; w; w = w->next)
+        if (w->wkind == W_ADDRESS && w->waddr == addr) nw++;
+    if (nw + 1 < n) return 0;   // 还有参与 slot 没到：继续正常等待
+    return 1;
+}
+
+// 即时补发的日志限速：正常运行时可能每帧都会触发一次（60 次/秒），
+// 只在第一次和之后每 2 秒打印一条，避免刷屏。
+static void kern_fastbreak_log(uint64_t addr, int injected, int woke) {
+    static uint64_t last_ms;
+    static uint32_t count;
+    count++;
+    uint64_t now = plat_now_ms();
+    if (last_ms && now - last_ms < 2000) return;
+    last_ms = now;
+    rt_log("[HLE_INFO] actor-calc fast break #%u: %d task-event waiters were asleep on LightEvent %#llx; "
+           "%s, woke %d (last arrival returned directly), no 4 s wait",
+           count, woke + 1, (unsigned long long)addr,
+           injected ? "injected LightEvent signal (word 1 -> 2)" : "event word changed (already signalled)",
+           woke);
 }
 
 // ---- 《健身环大冒险》适配：默认的主线程停帧诊断（不依赖 XC3_HANG_DUMP）
@@ -3123,6 +3209,26 @@ int kern_svc(Cpu *c, uint32_t imm) {
                     ok = 0;
                     break;
                 }
+        // 《健身环大冒险》适配：ActorCalcList 任务完成事件的“全员入睡”即时破解。
+        // 判定见 kern_task_event_all_asleep()：当本线程是最后一个到达的参与执行器时，
+        // 任务事件在进程内已不可能再被 signal。这里不进入 block()，直接注入完成信号
+        // （事件字 1 -> 2），唤醒已在等待的其它执行器，本线程也按成功返回 —— 把上一版
+        // 需要 4 秒看门狗才能解除的冻结缩短为 0 毫秒（背景画面的世界更新每帧都会走到
+        // 这个 phase）。XC3_DEADLOCK_BREAK=0 时快路径与看门狗一起关闭。
+        if (ok && type == 2 && val == 1 && dlb_enabled() && kern_task_event_all_asleep(addr)) {
+            uint32_t expect = 1;
+            int injected = __atomic_compare_exchange_n((uint32_t *)(uintptr_t)addr, &expect, 2, 0,
+                                                       __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+            int woke = 0;
+            for (RtThread *w; (w = pick(W_ADDRESS, addr)) != NULL;) {
+                wake(w, 0);
+                woke++;
+            }
+            unlock();
+            kern_fastbreak_log(addr, injected, woke);
+            x[0] = R_OK;
+            return 1;
+        }
         if (!ok) r = R_BAD_STATE;
         else {
             t->waddr = addr;
