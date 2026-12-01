@@ -364,31 +364,50 @@ static int cores_enabled(void) {
 static int core_allowed(const RtThread *t, int c) { return (int)((t->mask >> c) & 1); }
 
 // ---- 《健身环大冒险》适配：精准放宽纯 Job 工作线程的核心掩码（默认开启） ----
-// 现场日志：Job 工作线程 0x100c（p44）被创建时固定成 mask=0x2（只许 Core 1），与音频
-// 线程 0x1019（p43）在同一核心上抢时间片；同一时刻 Core 0 却完全空闲（"core 0 free"），
-// 主线程在 ActorCalcList 入队任务后仍要等 worker 很久，帧率掉到个位数。
+// 现场日志：Job 工作线程 0x100c（p44）创建时固定成 mask=0x2（只许 Core 1），0x100d
+// 固定成 mask=0x4（只许 Core 2），与音频线程 0x1019（p43）在同一核心上抢时间片；
+// 同一时刻 Core 0 却完全空闲（"core 0 free"），主线程在 ActorCalcList 入队任务后仍要
+// 等 worker 很久，帧率掉到个位数。
 // 决定性实验（2026-12-01）：全局 XC3_RELAX_WORKER_MASK=1 把所有 p40+ 单核线程都放宽，
 // 虽然能打破停帧，但连带放宽了音频（p43）与资产/渲染录制线程，导致画面闪烁和
-// main+0xfe9c10 的并发竞争。因此这里改为按“线程入口地址”精准识别：
-//   - 只有入口为 main+0xf35360（Guest 地址 0x7000f35360）的纯 Job 工作线程
-//     （0x100c 与 0x100d，共同服务 t20 mask=7 的 ActorCalcList 任务）放宽为 0x7，
-//     允许在空闲的 Core 0/1/2 之间自由调度；
+// main+0xfe9c10 的并发竞争。因此这里只放宽 0x100c 与 0x100d 这一对纯 Job 工作线程
+// （共同服务 t20 mask=7 的 ActorCalcList 任务）：
+//   - 运行日志证实：它们由 SDK 统一线程跳板创建，t->entry == sdk+0xd42c0，并不是游戏
+//     函数 main+0xf35360，所以按入口地址识别会全部漏掉。改为按“句柄 + 原始优先级”：
+//     t->prio == 44（JOB_WORKER_PRIO）且 t->handle 为 0x100c / 0x100d。
+//   - 兼容判定：若句柄分配顺序变化，t->arg 指向本作两个 Job slot 对象
+//     （0x1350ce390 / 0x1351cf390）附近时也认定是纯 Job 工作线程。
 //   - 其他所有线程（渲染录制、音频 p43、资产解析等）严格保持原始掩码不变。
 // 该放宽不再受 XC3_RELAX_WORKER_MASK 控制（配置项保留兼容，本函数不再读取它）。
 // t->core（理想核）保持不变：core_take 仍会先试理想核，理想核被占时自动改拿其它
 // 空闲核；掩码只会变宽，不会变窄。每个线程首次放宽打印一条 [HLE_INFO]。
-#define JOB_WORKER_ENTRY 0x7000f35360ull   // main+0xf35360：纯 Job 工作线程 0x100c/0x100d 的入口
+#define JOB_WORKER_PRIO 44                 // 本作 Job worker 的原始优先级（日志里的 p44，与 MAIN_PRIO 相同）
+#define JOB_WORKER_HANDLE_A 0x100cu        // 纯 Job 工作线程 0x100c（对应 Job slot 0x1350ce390）
+#define JOB_WORKER_HANDLE_B 0x100du        // 纯 Job 工作线程 0x100d（对应 Job slot 0x1351cf390）
+#define JOB_SLOT_A 0x1350ce390ull          // 观察到的 Job slot 对象 A（仅作句柄变化的兼容兜底）
+#define JOB_SLOT_B 0x1351cf390ull          // 观察到的 Job slot 对象 B（仅作句柄变化的兼容兜底）
+#define JOB_SLOT_WINDOW 0x1000ull          // “附近布局”的判定窗口（4 KiB）
 
-// 持有 G 调用（线程 handle 已分配；CreateThread 会先写 t->entry 再 thr_link）。
+// 持有 G 调用。t->handle 在 thr_link 里由 h_new() 分配，早于 relax_worker_mask；
+// SetThreadCoreMask 路径上 handle 也已就绪。
+static int is_pure_job_worker(const RtThread *t) {
+    if (t->prio != JOB_WORKER_PRIO) return 0;   // 只认 p44：音频 p43、资产线程不会被误放宽
+    if (t->handle == JOB_WORKER_HANDLE_A || t->handle == JOB_WORKER_HANDLE_B) return 1;
+    uint64_t a = t->arg;                        // 兜底：arg 落在两个 Job slot 对象附近（前后 4 KiB 内）
+    uint64_t da = a >= JOB_SLOT_A ? a - JOB_SLOT_A : JOB_SLOT_A - a;
+    uint64_t db = a >= JOB_SLOT_B ? a - JOB_SLOT_B : JOB_SLOT_B - a;
+    return da < JOB_SLOT_WINDOW || db < JOB_SLOT_WINDOW;
+}
+
 static void relax_worker_mask(RtThread *t) {
-    if (t->entry != JOB_WORKER_ENTRY) return;   // 非纯 Job 工作线程：一律不动，维持原始掩码
+    if (!is_pure_job_worker(t)) return;         // 其他线程：一律不动，维持原始掩码
     uint64_t app = t->mask & ((1ull << NCORE) - 1);
     if (app == ((1ull << NCORE) - 1)) return;   // 已经是 0x7：无需放宽
     uint64_t old = t->mask;
     t->mask = (1ull << NCORE) - 1;              // 0x7：Core 0/1/2
     if (!t->mask_relaxed) {
         t->mask_relaxed = 1;
-        rt_log("[HLE_INFO] kernel: relaxed pure job-worker thread %#x (entry=main+0xf35360) core mask 0x%llx -> 0x7",
+        rt_log("[HLE_INFO] kernel: relaxed pure job-worker thread %#x core mask 0x%llx -> 0x7",
                t->handle, (unsigned long long)old);
     }
 }
@@ -397,8 +416,8 @@ static void relax_worker_mask(RtThread *t) {
 // 背景（2026-12-01 决定性实验）：全局 XC3_RELAX_WORKER_MASK=1 能打破第 825 帧的
 // Job 死锁（Job worker 被单核掩码 0x2/0x4 钉死，抢不到空闲核心），但永久放宽所有
 // p40+ 单核线程会在启动界面产生可见闪烁，并触发 main+0xfe9c10 的并发空指针竞争
-// （多个 worker 同时访问 NVN 录制/资源）。因此除纯 Job 工作线程（入口
-// main+0xf35360，创建时由 relax_worker_mask 永久放宽为 0x7）外，默认路径保持每个
+// （多个 worker 同时访问 NVN 录制/资源）。因此除纯 Job 工作线程（句柄
+// 0x100c/0x100d，创建时由 relax_worker_mask 永久放宽为 0x7）外，默认路径保持每个
 // 线程的原始掩码不变；只有 job-wake 救援确认“slot 已投递、worker 未被唤醒
 // （f8=1/q118>=1 且任务环 c4<c0）持续 >= 2 ms”时，才在唤醒现场对那一个 p44 worker
 // 临时放宽：
@@ -2096,7 +2115,7 @@ static int job_event_ready(uint64_t addr, uint64_t *job_out) {
     // 大冒险》实际收尾时并不会清零 0x128（该字段保留上一次任务指针），于是 f8 已经为 0
     // 仍被判定为“未就绪”，看门狗 job-slot 救援被永久阻断，主线程在 slot 完成事件上白等。
     // 现恢复旧行为：f8==0 即视为 worker 空闲，允许补发完成信号。
-    // 画面闪烁 / dead_handle 已通过“只放宽纯 Job 工作线程（入口 main+0xf35360）的
+    // 画面闪烁 / dead_handle 已通过“只放宽纯 Job 工作线程（0x100c/0x100d）的
     // 核心掩码为 0x7”解决，不再依赖这里的 0x128 窗口检查。
     if (job_out) *job_out = job;
     return 1;
@@ -2302,7 +2321,7 @@ static void job_inflight_note(uint64_t job, uint32_t f8) {
 // plat_cond_wait 才释放 G”，而 0x1D 必须先拿 G 才能 pick 等待者，所以两者之间
 // 不存在可插入的丢失唤醒窗口（kernel.c 的 0x1C 注释已记录这个顺序的来由）。
 // 这里不重复改动那条热路径，只复用同一套 lock_acquire_for 协议。
-#define JOB_WORKER_PRIO 44   // 本作 Job worker 线程的原始优先级（日志里的 p44，与 MAIN_PRIO 相同）
+// JOB_WORKER_PRIO 定义在文件前部 relax_worker_mask 一节，这里直接复用，避免重复定义。
 static uint64_t g_nudge_job;        // 正在观察的 slot（0 = 没有）
 static uint64_t g_nudge_since_ms;   // 第一次看到 f8=1/q118>=1 形态的时间（毫秒）
 static uint64_t g_nudge_last_ms;    // 上次实际广播的时间（毫秒）
@@ -3423,7 +3442,7 @@ static void thr_link(RtThread *t) {   // holding G
     t->all = g_all;
     g_all = t;
     g_created++;
-    relax_worker_mask(t);   // 《健身环大冒险》适配：纯 Job 工作线程（入口 main+0xf35360）放宽为 0x7
+    relax_worker_mask(t);   // 《健身环大冒险》适配：纯 Job 工作线程（0x100c/0x100d）放宽为 0x7
 }
 
 static void thr_free(RtThread *t) {   // holding G; t has exited and its handle is closed
@@ -3858,7 +3877,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
             if (core >= 0) t->core = core;
             else if (core == -1) t->core = MAIN_CORE;
             if (x[2]) t->mask = x[2];
-            relax_worker_mask(t);   // 《健身环大冒险》适配：纯 Job 工作线程（入口 main+0xf35360）重新放宽为 0x7
+            relax_worker_mask(t);   // 《健身环大冒险》适配：纯 Job 工作线程（0x100c/0x100d）重新放宽为 0x7
             if (t == tcur && t->cur_core >= 0 && !core_allowed(t, t->cur_core)) {   // move off a forbidden core
                 core_put(t);
                 core_take(t);
