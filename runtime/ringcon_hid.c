@@ -34,6 +34,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #include "host.h"
 #include "input.h"
@@ -463,6 +464,49 @@ static int joy_init(JoyDev *d) {
 }
 
 // ---- 设备枚举 / 打开 --------------------------------------------------------------------
+// 宽字符小写化：Windows 的 HID 设备接口路径与实例 ID 在不同系统/驱动上可能把 VID/PID
+// 的十六进制写成大写或小写，所以匹配前统一转小写。
+static wchar_t lower_wchar(wchar_t c) {
+    return (c >= L'A' && c <= L'Z') ? (wchar_t)(c - L'A' + L'a') : c;
+}
+
+// 不区分大小写地在 path 里查找小写 tag（tag 只含 ASCII，事先由 swprintf 生成小写形式）。
+// 返回 1 = 找到。
+static int path_has_tag(const wchar_t *path, const wchar_t *tag) {
+    for (; *path; path++) {
+        const wchar_t *a = path, *b = tag;
+        while (*a && *b && lower_wchar(*a) == *b) { a++; b++; }
+        if (!*b) return 1;             // tag 全部匹配
+    }
+    return 0;
+}
+
+// 打开一个 HID 接口句柄。
+//   - GENERIC_READ | GENERIC_WRITE 是收发 Report 0x01/0x21（子命令与初始化序列）必需的；
+//   - FILE_SHARE_READ | FILE_SHARE_WRITE 允许 Steam、手柄工具或另一个 xc3 实例同时持有
+//     句柄，不会因为“我们先打开了”而让它们失败；FILE_SHARE_DELETE 让设备拔插时的关闭
+//     不被拒绝；
+//   - 个别第三方 HID 过滤驱动对 FILE_SHARE_DELETE 处理不规范，第一次失败后再退一步
+//     只请求读写共享重试一次，提高连接成功率（权限根源仍要靠用户关掉占用程序）。
+// 失败时把 GetLastError 写进 *err：必须在任何堆操作（free/CloseHandle）之前抓取，
+// 因为 HeapFree 等 API 可能覆盖 LastError，日志里就会出现误导性的错误码。
+static HANDLE open_hid_path(const wchar_t *path, DWORD *err) {
+    HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    if (h != INVALID_HANDLE_VALUE) return h;
+    DWORD e = GetLastError();
+    if (e == ERROR_ACCESS_DENIED) {   // 兼容性重试：去掉 FILE_SHARE_DELETE
+        h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                        OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        if (h != INVALID_HANDLE_VALUE) return h;
+        e = GetLastError();
+    }
+    *err = e;
+    return INVALID_HANDLE_VALUE;
+}
+
 // 在 SetupAPI 里找 VID=0x057E、PID=0x2006/0x2007 的 HID 接口，打开第一个可用的。
 static int open_joycon(JoyDev *d) {
     GUID guid;
@@ -474,6 +518,14 @@ static int open_joycon(JoyDev *d) {
     uint64_t now = kern_now_ns();
     static uint64_t last_fail_log[2];
     int ok = 0;
+
+    // 只对 VID/PID 匹配的 HID 接口尝试 CreateFileW。系统上还有键盘、鼠标、触摸板等大量
+    // HID 设备：旧实现逐个打开它们，既慢，又可能把它们的“拒绝访问”误报成
+    // “打不开 Joy-Con (PID 0x2006)”，掩盖真正的原因（Steam / BetterJoy 占用了手柄）。
+    // HID 接口路径形如 \\?\hid#vid_057e&pid_2006&col01#...，这里用不区分大小写的子串匹配。
+    wchar_t want_tag[32];
+    swprintf(want_tag, sizeof want_tag / sizeof want_tag[0], L"vid_%04x&pid_%04x",
+             (unsigned)JOYCON_VID, (unsigned)want_pid);
 
     for (DWORD i = 0; !ok; i++) {
         SP_DEVICE_INTERFACE_DATA iface;
@@ -493,17 +545,31 @@ static int open_joycon(JoyDev *d) {
             continue;
         }
 
-        HANDLE h = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                               OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        // 先按设备路径过滤：不是目标 Joy-Con 的接口直接跳过，不留下任何日志噪音。
+        if (!path_has_tag(detail->DevicePath, want_tag)) {
+            free(detail);
+            continue;
+        }
+
+        DWORD err = 0;
+        HANDLE h = open_hid_path(detail->DevicePath, &err);
         free(detail);
         if (h == INVALID_HANDLE_VALUE) {
-            // 最常见的原因是被别的程序（模拟器/Steam）独占；限流打印，避免每秒刷屏。
+            d->last_error = err;   // 诊断：后续线程日志可引用
+            // 限制打印频率（每侧 10 秒一条），避免程序每秒重试时刷屏。
             if (now - last_fail_log[d->side] > 10000000000ull) {
                 last_fail_log[d->side] = now;
-                rt_log("[HLE_WARN] ringcon-hid: cannot open Joy-Con %s (PID %#x, GetLastError=%lu); "
-                       "another program may hold it", side_name(d->side), (unsigned)want_pid,
-                       (unsigned long)GetLastError());
+                if (err == ERROR_ACCESS_DENIED)
+                    // 明确告诉用户该检查什么：这种错误码几乎都是别的程序以独占方式
+                    // 打开了同一个 HID 设备（SDL 的抢占已经被 input.c 的 Hint 关闭）。
+                    rt_log("[HLE_WARN] ringcon-hid: cannot open Joy-Con %s (PID %#x, GetLastError=5 ACCESS_DENIED): "
+                           "another program holds the HID device exclusively. Close Steam (Steam Input), "
+                           "BetterJoy, JoyToKey or any other Joy-Con tool, then unplug/replug the controller "
+                           "(xc3's own SDL HIDAPI Switch driver is already disabled)",
+                           side_name(d->side), (unsigned)want_pid);
+                else
+                    rt_log("[HLE_WARN] ringcon-hid: cannot open Joy-Con %s (PID %#x, GetLastError=%lu); "
+                           "retrying", side_name(d->side), (unsigned)want_pid, (unsigned long)err);
             }
             continue;
         }

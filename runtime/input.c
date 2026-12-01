@@ -362,8 +362,30 @@ static void start(void) {
     binds_refresh();
     const char *e = cfg_get("XC3_INPUT");
     if (e && !strcmp(e, "none")) { state = -1; rt_log("input: disabled (XC3_INPUT=none)"); return; }
+    // 《健身环大冒险》适配：禁止 SDL 自带的 HIDAPI “Switch Joy-Con”驱动抢占原装手柄。
+    // 背景（实机日志 2026-12-01）：xc3.exe 的 SDL 手柄子系统会枚举 VID=0x057E、
+    // PID=0x2006/0x2007 的蓝牙 Joy-Con，并先一步打开 HID 句柄；随后
+    // runtime/ringcon_hid.c 的 CreateFileW 就可能以 GetLastError=5 (ERROR_ACCESS_DENIED)
+    // 失败，导致健身环压力值与六轴数据全部收不到。
+    // 这两个 Hint 必须在 SDL_Init(SDL_INIT_GAMEPAD) 之前设置：HIDAPI 驱动在
+    // joystick/gamepad 子系统初始化时读取它们，之后再设就来不及了。
+    // 这里用字符串常量而不是 SDL_HINT_* 宏，是为了同时兼容 SDL2（2.0.14+）与 SDL3
+    // 的头文件命名差异（本项目链接 SDL3，但常量名与 SDL2 完全一致）。
+    //   SDL_JOYSTICK_HIDAPI_JOY_CONS：把左右 Joy-Con 作为独立手柄暴露（会抢占句柄）
+    //   SDL_JOYSTICK_HIDAPI_SWITCH  ：Switch 系列的 HIDAPI 驱动（Joy-Con / Pro 手柄）
+    // 关闭后，SDL 只保留 XInput / DInput 等常规手柄；原装 Joy-Con + Ring-Con
+    // 完全由 runtime/ringcon_hid.c 的原生 SetupAPI/HID 驱动接管。
+    SDL_SetHint("SDL_JOYSTICK_HIDAPI_JOY_CONS", "0");
+    SDL_SetHint("SDL_JOYSTICK_HIDAPI_SWITCH", "0");
     if (!SDL_Init(SDL_INIT_GAMEPAD)) { state = -1; rt_log("input: SDL gamepad init failed (%s), keyboard only", SDL_GetError()); }
-    else state = 1;
+    else {
+        state = 1;
+        // 打印 Hint 的最终取值（"0" 表示成功关闭），方便在日志里确认没有 SDL 抢手柄。
+        const char *joycons = SDL_GetHint("SDL_JOYSTICK_HIDAPI_JOY_CONS");
+        const char *sw = SDL_GetHint("SDL_JOYSTICK_HIDAPI_SWITCH");
+        rt_log("input: SDL HIDAPI Switch Joy-Con driver off (JOY_CONS=%s, SWITCH=%s); "
+               "native ringcon_hid owns VID 0x057E PID 0x2006/0x2007", joycons ? joycons : "?", sw ? sw : "?");
+    }
     if (state == 1) {
         plat_mutex_lock(&sdl_lock);
         scan_pads();

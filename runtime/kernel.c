@@ -388,13 +388,15 @@ static int core_allowed(const RtThread *t, int c) { return (int)((t->mask >> c) 
 #define JOB_SLOT_B 0x1351cf390ull          // 观察到的 Job slot 对象 B（仅作句柄变化的兼容兜底）
 #define JOB_SLOT_WINDOW 0x1000ull          // “附近布局”的判定窗口（4 KiB）
 // 《健身环大冒险》适配（2026-12-01）：启动画面零闪烁门控。
-// 前 340 个 Present 帧是开场 Logo / 片头视频阶段：单核 Job worker 已经足够跑通，
-// 此时若把 0x100c/0x100d 永久放宽到 0x7，worker 会跑到渲染/音频核心上与它们并发，
+// 前 60 个 Present 帧（约 1 秒）是开场 Logo / 片头视频的初始化阶段：单核 Job worker 已经足够
+// 跑通，此时若把 0x100c/0x100d 永久放宽到 0x7，worker 会跑到渲染/音频核心上与它们并发，
 // 产生可见的画面闪烁（并触发 main+0xfe9c10 的并发竞争）。因此放宽必须等到
-// “渲染帧数 > 340”、进入安装提示 / 主场景准备阶段后才生效（实测 380–660 帧
-// 准备安装提示画面时的多核调度卡顿因此消失）；门控通过后仍然永久放宽，保证主场景
-// 的 ActorCalcList / RenderDisplay 任务不会因单核掩码而卡死。
-#define RELAX_GATE_FRAMES 340u
+// “渲染帧数 > 60”、启动初始化结束后才生效；门控通过后仍然永久放宽，保证主场景的
+// ActorCalcList / RenderDisplay 任务不会因单核掩码而卡死。
+// 实机反馈（2026-12-01）：安装指南动画允许玩家在早期按键跳过，跳过动画后主场景的
+// 多核任务立刻开始；旧的 340 帧门控会让“跳过动画”的玩家仍卡顿数秒。60 帧（约 1 秒）
+// 足以覆盖启动初始化，又不会让任何时机的跳过操作遇到停帧。
+#define RELAX_GATE_FRAMES 60u
 
 // 持有 G 调用。t->handle 在 thr_link 里由 h_new() 分配，早于 relax_worker_mask；
 // SetThreadCoreMask 路径上 handle 也已就绪。
@@ -409,9 +411,9 @@ static int is_pure_job_worker(const RtThread *t) {
 
 static void relax_worker_mask(RtThread *t) {
     if (!is_pure_job_worker(t)) return;         // 其他线程：一律不动，维持原始掩码
-    // 《健身环大冒险》适配：只有跨过第 340 个 Present 帧（开场 Logo 视频结束、进入安装提示阶段）
+    // 《健身环大冒险》适配：只有跨过第 60 个 Present 帧（启动 Logo / 片头约 1 秒的初始化结束）
     // 后才允许永久放宽。gfx_stats().frames 由图形后端在每次 Present 时原子递增；
-    // 启动画面期间这里直接返回，保持 0x100c/0x100d 的原始单核掩码，画面零闪烁。
+    // 启动初始化期间这里直接返回，保持 0x100c/0x100d 的原始单核掩码，画面零闪烁。
     if (gfx_stats().frames <= (uint64_t)RELAX_GATE_FRAMES) return;
     uint64_t app = t->mask & ((1ull << NCORE) - 1);
     if (app == ((1ull << NCORE) - 1)) return;   // 已经是 0x7：无需放宽
@@ -426,9 +428,9 @@ static void relax_worker_mask(RtThread *t) {
 
 // 《健身环大冒险》适配：启动期门控解除后的“补放宽”扫描。
 // relax_worker_mask 只在“线程创建（thr_link）”和“SetThreadCoreMask”两个时机被调用；
-// 0x100c/0x100d 通常在前 340 帧的启动阶段就已创建，当时被 RELAX_GATE_FRAMES 挡下，
+// 0x100c/0x100d 通常在前 60 帧的启动阶段就已创建，当时被 RELAX_GATE_FRAMES 挡下，
 // 之后不会再有 SetThreadCoreMask 调用。因此由 kern_job_poll()（每个 SVC 入口和每次
-// unlock 之后都会调用）在跨过第 340 帧后补一次全线程扫描，把这两个线程的掩码放宽。
+// unlock 之后都会调用）在跨过第 60 帧后补一次全线程扫描，把这两个线程的掩码放宽。
 // 快路径只读一个原子标志（g_relax_swept）：扫描只发生一次，之后各 SVC 不再有额外开销。
 static volatile int32_t g_relax_swept;      // 0 = 尚未补放宽；1 = 已扫描过（含没有任何候选线程）
 
@@ -457,7 +459,7 @@ static void relax_job_workers_sweep(void) {   // 不持有 G；命中门限时�
 // Job 死锁（Job worker 被单核掩码 0x2/0x4 钉死，抢不到空闲核心），但永久放宽所有
 // p40+ 单核线程会在启动界面产生可见闪烁，并触发 main+0xfe9c10 的并发空指针竞争
 // （多个 worker 同时访问 NVN 录制/资源）。因此除纯 Job 工作线程（句柄
-// 0x100c/0x100d，跨过第 340 帧后由 relax_worker_mask / relax_job_workers_sweep
+// 0x100c/0x100d，跨过第 60 帧后由 relax_worker_mask / relax_job_workers_sweep
 // 永久放宽为 0x7）外，默认路径保持每个
 // 线程的原始掩码不变；只有 job-wake 救援确认“slot 已投递、worker 未被唤醒
 // （f8=1/q118>=1 且任务环 c4<c0）持续 >= 2 ms”时，才在唤醒现场对那一个 p44 worker
@@ -2486,8 +2488,9 @@ static int task_event_layout(uint64_t addr, uint64_t *task_out);
 static volatile int32_t g_job_rescue_logs;
 
 void kern_job_poll(void) {
-    // 《健身环大冒险》适配：启动画面（<= 340 帧）期间 0x100c/0x100d 保持原始单核掩码，
-    // 避免永久放宽导致开场 Logo 视频闪烁；跨过 340 帧进入安装提示阶段后在这里补一次放宽。
+    // 《健身环大冒险》适配：启动初始化（<= 60 帧，约 1 秒）期间 0x100c/0x100d 保持原始
+    // 单核掩码，避免永久放宽导致开场 Logo 视频闪烁；跨过 60 帧后在这里补一次放宽，
+    // 确保玩家无论何时按键跳过安装指南动画，主场景都不会遇到 Job worker 停帧。
     // 该函数在每个 SVC 入口 / 每次 unlock 之后都会调用，快路径只有一条原子读。
     relax_job_workers_sweep();
     RtThread *m = __atomic_load_n(&g_main, __ATOMIC_RELAXED);
