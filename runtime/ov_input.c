@@ -736,6 +736,73 @@ static int six_native_side(uint32_t handle, int side) {
     return -1;   // FullKey/Handheld：先试右手柄，再试左手柄
 }
 
+// ---- 安装指南第一步（左 Joy-Con 绑腿）六轴诊断 -----------------------------------------
+// IDA 9.5（main.i64 / sdk.i64）核对结论：
+//   1) sub_710045F890 是标题场景健身序列状态机的构造函数，注册了
+//      Wait(0) → Start(1) → RingConPush(2) → RingConPull(3) → RingConSave(4) →
+//      RingConEnd(5) → LegConSlow(6) → LegConFast(7) → LegConSave(8) → LegConEnd(9)…
+//      共 15 个状态；“把左手 Joy-Con 固定在左大腿固定带上”这一页是 LegConSlow
+//      （进入函数 sub_7100461230），它给标题/内容文本写入
+//      T_Title_00+LegSilentCalibration_000 等键，并把共享校准子状态机
+//      （对象 +0x60）切到 cCalibrationState_Explain(1)。
+//   2) 子状态机 Explain(1) → Guide(2) → Calibration(3) → Okey(4)：
+//      Explain 的每帧函数 sub_7100463670 在消息窗口进入关闭态（UI 标志 < 2）后前进；
+//      Guide 的每帧函数 sub_7100463C50 由通用“帧时钟正常/可推进”判定
+//      sub_710001A8F0(根单例) 把关（数百处调用的通用门控，不是腿部传感器专用）；
+//      Calibration 的完成判定 sub_7100465D00 → sub_7100467540 → sub_7100100480 →
+//      sub_7100100570：把游戏每帧内部“运动记录”里 accel 等字段的逐帧差累加，
+//      与 5.0 / 10.0 等阈值比较——也就是“静立标定”：传感器必须足够安静。
+//   3) sdk.i64 的 nn::hid::detail::GetSixAxisSensorStates（0x7100349810）已确认：
+//      SixAxisSensorState 就是 0x60 字节，偏移为
+//        +0x00 delta_time(s64)   +0x08 sampling_number(s64)
+//        +0x10 accel.xyz(3×f32)  +0x1C gyro.xyz(3×f32)
+//        +0x28 angle/rotation.xyz +0x34 direction[9](3×3)
+//        +0x58 attributes(u32, bit0=connected) +0x5C reserved
+//      与 runtime/input.h 的 MotionState 完全一致（静态断言 0x60）。共享内存 Lifo
+//      条目为 0x68 字节（sampling_number@+0x00、state@+0x08），SDK 从 Lifo+0x28
+//      起线性拷贝 0x60 字节，输出 newest-first。**因此字段偏移不需要修改**。
+//   4) 真正需要实机验证的是“数值本身是否安静”：如果左手柄 accel 噪声大、gyro 有
+//      偏置、或方向矩阵退化，静立标定的量化指标会一直高于阈值，页面永远不推进。
+//      下面在左手（腿部固定带）六轴读取时打印前 5 次完整样本和之后每 2 秒一次摘要。
+static void six_leg_diag(uint32_t handle, const MotionState *s, int n, int live) {
+    static volatile int32_t reads;
+    static volatile int64_t next_summary_ns;
+    uint64_t now = kern_now_ns();
+    int idx = (int)plat_xadd32(&reads, 1);
+    if (idx >= 5) {
+        int64_t next = (int64_t)next_summary_ns;
+        if (next != 0 && (int64_t)now < next) return;
+        next_summary_ns = (int64_t)now + 2000000000ll;   // 前 5 次之后每 2 秒一行摘要
+    }
+    float ax = s[0].acc[0], ay = s[0].acc[1], az = s[0].acc[2];
+    float gx = s[0].gyro[0], gy = s[0].gyro[1], gz = s[0].gyro[2];
+    float an = sqrtf(ax * ax + ay * ay + az * az);
+    float da = 0.0f, dg = 0.0f;
+    // 只用真实样本统计逐帧差；n<16 时尾部是重复填充，差值恒为 0，不计入。
+    for (int i = 0; i + 1 < live; i++) {
+        float ex = s[i].acc[0] - s[i + 1].acc[0];
+        float ey = s[i].acc[1] - s[i + 1].acc[1];
+        float ez = s[i].acc[2] - s[i + 1].acc[2];
+        float d = sqrtf(ex * ex + ey * ey + ez * ez);
+        if (d > da) da = d;
+        ex = s[i].gyro[0] - s[i + 1].gyro[0];
+        ey = s[i].gyro[1] - s[i + 1].gyro[1];
+        ez = s[i].gyro[2] - s[i + 1].gyro[2];
+        d = sqrtf(ex * ex + ey * ey + ez * ez);
+        if (d > dg) dg = d;
+    }
+    rt_log("[HLE_INFO] hid: [LegCheck] read#%d handle=%#x live=%d/%d newest: sampling=%lld "
+           "delta=%.2fms accel=(%.3f,%.3f,%.3f)g |a|=%.3f gyro=(%.3f,%.3f,%.3f)rev/s "
+           "angle=(%.4f,%.4f,%.4f)rev dir.diag=(%.3f,%.3f,%.3f) attr=%#x; "
+           "max|dAcc|=%.4fg max|dGyro|=%.3frev/s",
+           idx + 1, handle, live, n, (long long)s[0].sampling,
+           (double)s[0].delta_ns / 1e6, (double)ax, (double)ay, (double)az, (double)an,
+           (double)gx, (double)gy, (double)gz,
+           (double)s[0].angle[0], (double)s[0].angle[1], (double)s[0].angle[2],
+           (double)s[0].dir[0], (double)s[0].dir[4], (double)s[0].dir[8],
+           (unsigned)s[0].attributes, (double)da, (double)dg);
+}
+
 // Result detail::StartSixAxisSensor(const SixAxisSensorHandle &): angle and direction start over
 static void ov_six_start(Cpu *c) {
     const uint32_t *h = arg_p(c, 0);
@@ -818,6 +885,10 @@ static int six_fill(MotionState *s, int max, const uint32_t *h, const char *fn) 
     static volatile int32_t first_rest, first_live;
     if (!n && running) once(&first_rest, "hid: six-axis read with no motion samples: at rest (%u states)", (uint32_t)max);
     if (n) once(&first_live, "hid: first six-axis read with live motion (%u samples)", (uint32_t)n);
+    // 《健身环大冒险》适配：只对“左手/腿部固定带”一侧打印绑腿页面的六轴诊断。
+    // native 是 handle 解析出的物理侧：Ring-Con 拆分下 Player2(id=1)、JoyLeft、
+    // JoyDual 左半都会落到 RINGCON_SIDE_LEFT，正好是绑在左大腿上的那只手柄。
+    if (native == RINGCON_SIDE_LEFT) six_leg_diag(*h, s, max, n);
     return max;
 }
 

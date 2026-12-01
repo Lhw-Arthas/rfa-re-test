@@ -434,7 +434,14 @@ static void hid_sixaxis_lifo_write(uint8_t *lifo, const MotionState *src) {
     uint64_t count = hid_peek64(lifo, 0x18);
     if (count > HID_SIXAXIS_ENTRIES) count = 0;   // 异常头部兜底
     uint8_t *cur = lifo + 0x20 + tail * HID_SIXAXIS_ENTRY_SIZE;
-    int64_t sampling = (int64_t)hid_peek64(cur, HID_SIXAXIS_STATE_OFF) + 1;
+    // IDA（sdk.i64，nn::hid::detail::GetSixAxisSensorLeftStates 0x710033F110）核对：
+    // 读取方按 “buffer_tail 往回数” 拷贝条目，并检查相邻样本的 sampling_number
+    // 恰好相差 +1（LDR X0,[X16,#8] / LDR X18,[X18,#8] / SUB / CMP #1）；不连续就
+    // 减小 count 重试。sampling_number 位于 AtomicStorage 的 +0x00，而 state 的
+    // 第一个字段（+0x08）是 delta_time——旧代码从 HID_SIXAXIS_STATE_OFF 读的是
+    // delta_time(~15 ms=15000000 ns)，导致采样号几乎不增长，连续性校验失败、
+    // guest 直接读 Lifo 时拿到 0 条样本。这里必须读条目的 AtomicStorage 采样号。
+    int64_t sampling = (int64_t)hid_peek64(cur, 0x00) + 1;
     if (sampling <= 0) sampling = 1;
     uint64_t next = (tail + 1) % HID_SIXAXIS_ENTRIES;
     uint8_t *ent = lifo + 0x20 + next * HID_SIXAXIS_ENTRY_SIZE;

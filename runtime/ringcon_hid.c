@@ -104,6 +104,7 @@ typedef struct {
     int logged_first_report;
     int logged_imu;                 // 每侧第一次 0x30 报告时打印原始/换算后的六轴（诊断）
     uint64_t next_log_ns;           // 周期性诊断日志的时间点
+    uint64_t next_button_log_ns;    // 按键“按下沿”诊断日志的时间点（确认 UI 输入是否到达游戏）
 
     // 摇杆 SPI 校准：center 是 0..4095 的中心，min/max 是“向下/向上的有效行程”。
     uint16_t stick_center[2], stick_min[2], stick_max[2];
@@ -876,6 +877,7 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
 
     plat_mutex_lock(&g_lock);
     SideState *st = &g_side[d->side];
+    uint64_t prev_buttons = st->buttons;
     st->connected = 1;
     st->buttons = buttons;
     st->stick_x = sx;
@@ -918,6 +920,25 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
     if (first_ring)
         rt_log("[HLE_INFO] ringcon-hid: Ring-Con idle force=%d (range starts at ±%d); squeeze/pull now registers",
                idle, RINGCON_DEFAULT_RANGE);
+    // 《健身环大冒险》诊断：安装指南的说明页（cSequenceState_LegConSlow 里的
+    // cCalibrationState_Explain，见 main+0x461230 / main+0x463670）在真机上是
+    // “读完说明后按 A 关闭消息窗口”才进入下一步。若按键按下了但页面不推进，
+    // 这一行可以区分：
+    //   1) 日志里没有 button down —— 蓝牙报告里没有该按键，输入链路问题；
+    //   2) 日志里有 button down 但页面不动 —— 门控在游戏逻辑（六轴/静立标定）。
+    // 只在“按下沿”打印，300 ms 内最多一行，按住不放不会刷屏。
+    if (buttons && buttons != prev_buttons && now >= d->next_button_log_ns) {
+        d->next_button_log_ns = now + 300000000ull;
+        rt_log("[HLE_INFO] ringcon-hid: %s button down mask=%#llx (A=%d B=%d X=%d Y=%d "
+               "L=%d R=%d ZL=%d ZR=%d Plus=%d Minus=%d StickL=%d StickR=%d)",
+               side_name(d->side), (unsigned long long)buttons,
+               (int)((buttons >> 0) & 1), (int)((buttons >> 1) & 1),
+               (int)((buttons >> 2) & 1), (int)((buttons >> 3) & 1),
+               (int)((buttons >> 6) & 1), (int)((buttons >> 7) & 1),
+               (int)((buttons >> 8) & 1), (int)((buttons >> 9) & 1),
+               (int)((buttons >> 10) & 1), (int)((buttons >> 11) & 1),
+               (int)((buttons >> 4) & 1), (int)((buttons >> 5) & 1));
+    }
     // 每 5 秒一次低频诊断：只在有按键/明显摇杆/明显压力变化时打印，避免刷日志。
     if (now >= d->next_log_ns) {
         d->next_log_ns = now + 5000000000ull;
