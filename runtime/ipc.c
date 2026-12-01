@@ -650,6 +650,10 @@ static uint32_t map_transfer_memory(uint64_t handle, uint64_t addr, uint64_t siz
         return R_INVALID_ADDRESS;
     }
     if (addr != t->addr) memcpy((void *)(uintptr_t)addr, (void *)(uintptr_t)t->addr, size);
+    // 《健身环大冒险》适配：记录客户端真正读写的地址。hidbus 的 JoyPolling transfer memory
+    // 没有 on_map 回调，后台采样线程每次写入前用原子读取得这里的最新值；否则它会一直写
+    // 源缓冲区，而客户端的副本永远停在映射瞬间的旧数据。
+    __atomic_store_n(&t->mapped_addr, addr, __ATOMIC_RELAXED);
     // 日志同时打印源地址：hid 的 0x40000 与 pl:u 的 0x1100000 共享内存各有独立句柄/源缓冲区，
     // 这里按 handle 查表复制，客户端把两块内存映射到不同虚拟地址时不会互相覆盖。
     rt_log("[HLE_INFO] ipc: mapped transfer memory handle=%#x src=%#llx dst=%#llx+%#llx",
@@ -717,7 +721,8 @@ int ipc_svc(Cpu *c, uint32_t imm) {
         }
         IpcTransferMemory *t = malloc(sizeof *t);
         if (!t) rt_fatal("ipc: transfer memory allocation");
-        // 指定字段初始化：IpcTransferMemory 现在还有 on_map/map_ctx 两个字段，未列出的自动为 NULL。
+        // 指定字段初始化：IpcTransferMemory 还有 mapped_addr / on_map / map_ctx 三个字段，
+        // 未列出的自动为 0/NULL（mapped_addr 在客户端映射时再由 map_transfer_memory 填入）。
         *t = (IpcTransferMemory){.addr = x[1], .size = x[2], .perm = (uint32_t)x[3]};
         x[0] = 0;
         x[1] = kern_handle_new(KERN_TMEM, t);

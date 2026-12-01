@@ -1,0 +1,991 @@
+// 《健身环大冒险》适配：Windows 原生蓝牙 Joy-Con / Ring-Con HID 驱动实现。
+//
+// 协议参考（只读参考、独立重写）：
+//   - pineapple-src 的 src/input_common/helpers/joycon_protocol/ 下：
+//       common_protocol.cpp  SendSubCommand / ReadRawSPI / EnableMCU / ConfigureMCU
+//       ringcon.cpp          EnableRingCon / StartRingconPolling / IsRingConnected
+//       poller.cpp           Input Report 0x30 的按键、摇杆、六轴解析
+//       calibration.cpp      SPI 里的摇杆 / IMU 工厂校准与用户校准
+//       generic_functions.cpp EnableImu(0x40)
+//   - 这些文件是 GPL-2.0-or-later 的 yuzu 代码，本项目只依据它们描述的硬件报文
+//     格式重新实现，不复制其源码。
+//
+// 报文格式（原装 Joy-Con，蓝牙 HID）：
+//   输出：Report 0x01（Rumble + SubCommand），共 49 字节：
+//         [0]=0x01 [1]=包计数器 [2..9]=8 字节中性震动 [10]=子命令
+//         [11..48]=子命令数据（最多 0x26 字节）
+//   输入 0x21 = 子命令回复：
+//         [0]=0x21 [1]=计数器 [2]=电量 [3..5]=按键 [6..11]=摇杆
+//         [0x0E]=回显的子命令号 [0x0F..]=回复数据
+//   输入 0x30 = 标准全速模式（60 Hz）：
+//         [0]=0x30 [1]=计数器 [2]=电量
+//         [3..5]=按键（右手字节、共享字节、左手字节）
+//         [6..8]=左摇杆 12 位 X/Y（低 12 位拼装）
+//         [9..11]=右摇杆
+//         [0x0D..0x30]=三组 IMU 样本（本驱动只用第一组：加速度 + 陀螺仪）
+//         Ring-Con 压力：原始有符号 16 位，位于第三组 IMU 帧的 accel-Y 字段，
+//                        即 report[39..40]（小端；见 RINGCON_FORCE_OFFSET 的说明）
+//
+// 线程：左右各一个后台线程，循环执行“枚举 -> 打开 -> 初始化 -> 读报告”，
+// 设备消失后写回 disconnected 并重新枚举，因此支持随时插拔/重连。
+#if defined(_WIN32)
+
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "host.h"
+#include "input.h"
+#include "platform/platform.h"
+#include "ringcon_hid.h"
+
+// Windows 头文件放在项目头之后：避免 windows.h 里的 min/max 宏污染项目代码。
+// _WIN32_WINNT >= 0x0601 才会声明 CancelIoEx（overlapped 超时取消需要）。
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <setupapi.h>
+#include <hidsdi.h>
+#include <hidpi.h>
+
+#define JOYCON_VID 0x057Eu
+#define JOYCON_L_PID 0x2006u
+#define JOYCON_R_PID 0x2007u
+
+// Ring-Con 原始压力值在 0x30 报告里的字节偏移（小端有符号 16 位）。
+//
+// 依据（三处独立实现互相印证）：
+//   1) 0x30 报告布局：IMU 数据从 byte 13 开始，共 3 帧 × 12 字节；第三帧从
+//      13 + 24 = 37 开始，帧内 accel 依次是 X(0..1)、Y(2..3)、Z(4..5)；
+//      插上 Ring-Con 后，第三帧的 accel Y 被替换成压力值。
+//      因此压力值 = 第三帧 byte 2..3 = 报告 byte 39..40（低字节在前）。
+//   2) Yamakaky/joy 的 joycon-sys `raw_ringcon()` 明确返回
+//      `u16::from_le_bytes([frame[2], frame[3]])`，即第三帧的第二个 s16。
+//   3) yuzu 的 InputReportActive 里 ring_input 位于 0x27（39），同样是 16 位小端。
+// 用户最初给出的 38..39 少算了一个字节（把振动字节也算进了 IMU 帧）；
+// 首帧日志仍会同时打印 38 与 39 两组候选值，方便现场复核。
+#define RINGCON_FORCE_OFFSET 39u
+
+// Ring-Con 默认量程：yuzu 的 CalibrationProtocol::GetRingCalibration 在还没有
+// 观察到真实极值时用 ±800 作为初始范围；这里沿用，避免第一次挤压就饱和。
+#define RINGCON_DEFAULT_RANGE 800
+
+// 摇杆死区：与 runtime/input.c 的 STICK_DEAD 一致，避免原装摇杆回中抖动。
+#define RINGCON_STICK_DEAD 2500
+
+// 2π：motion_feed 要 rad/s，而 Joy-Con 解算出来的是 revolutions/s。
+#define RINGCON_TWO_PI 6.283185307179586476925286766559
+
+// 每 0x30 报告解析一次六轴，但只在有报告时更新融合；60 Hz 足够游戏使用。
+
+typedef struct {
+    int side;                       // RINGCON_SIDE_LEFT / RIGHT
+    HANDLE h;                       // CreateFileW 打开的 HID 句柄
+    HANDLE read_ev, write_ev;       // overlapped 读写事件
+    uint16_t in_len, out_len;       // HID 报告的字节长度（含 Report ID）
+    uint8_t counter;                // 子命令包计数器（低 4 位循环）
+    uint8_t in_buf[128], out_buf[128];
+    DWORD last_error;               // 最近一次失败的 GetLastError（诊断日志用）
+    int logged_first_report;
+    uint64_t next_log_ns;           // 周期性诊断日志的时间点
+
+    // 摇杆 SPI 校准：center 是 0..4095 的中心，min/max 是“向下/向上的有效行程”。
+    uint16_t stick_center[2], stick_min[2], stick_max[2];
+
+    // IMU SPI 校准（s16 原始单位，与 Joy-Con SPI 0x6020/0x8028 一致）。
+    int16_t acc_off[3], acc_scale[3];
+    int16_t gyro_off[3], gyro_scale[3];
+
+    int ring_enabled;               // 右手柄：Ring-Con 外部设备轮询已成功配置
+    uint64_t next_ring_try_ns;      // 还没检测到 Ring-Con 时的下一次重试时间
+} JoyDev;
+
+// 一侧的最新输入快照，受 g_lock 保护。
+typedef struct {
+    int connected;
+    uint64_t buttons;
+    int32_t stick_x, stick_y;
+    int ring_valid;                 // 右手柄：已经采到过 Ring-Con 压力值
+    int ring_ready;                 // 右手柄：Ring-Con 轮询配置成功
+    int16_t ring_raw;               // 最近一次原始压力值
+    int16_t ring_idle;              // 第一次采到的静止值（归一化零点）
+    int16_t ring_min, ring_max;     // 动态跟踪的最小/最大值
+    uint32_t reports;               // 收到的 0x30 报告数（诊断）
+} SideState;
+
+static PlatMutex g_lock = PLAT_MUTEX_INIT;
+static SideState g_side[2];
+
+// 每侧独立的姿态融合器：左手柄（腿部）和右手柄（Ring-Con）的朝向不能混在一起，
+// 否则抬腿/挤压的六轴会互相污染。
+static MotionFusion *g_motion[2];
+
+// 连接状态日志只打印状态跃迁，避免每次热插拔重试刷屏。
+static volatile int32_t g_logged_pair, g_logged_pair_ring;
+
+static const char *side_name(int side) { return side == RINGCON_SIDE_LEFT ? "Left" : "Right"; }
+static uint16_t side_pid(int side) { return side == RINGCON_SIDE_LEFT ? JOYCON_L_PID : JOYCON_R_PID; }
+
+// 小端 s16 读取（报告缓冲区未对齐，不能用 *(int16_t*)）。
+static int16_t rd16(const uint8_t *p) {
+    return (int16_t)(uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+// ---- overlapped HID 读写 ---------------------------------------------------------------
+// 返回实际字节数；0 = 超时（设备还在，只是暂时没有报告）；-1 = 设备错误/断开。
+static int dev_read(JoyDev *d, uint8_t *buf, DWORD cap, DWORD timeout_ms) {
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    ov.hEvent = d->read_ev;
+    ResetEvent(d->read_ev);
+    DWORD got = 0;
+    if (!ReadFile(d->h, buf, cap, &got, &ov)) {
+        DWORD e = GetLastError();
+        if (e != ERROR_IO_PENDING) {
+            d->last_error = e;
+            return -1;
+        }
+        DWORD w = WaitForSingleObject(d->read_ev, timeout_ms);
+        if (w == WAIT_TIMEOUT) {
+            // 取消这次挂起的读。必须等内核真正完成这次 IO 后才 return：OVERLAPPED
+            // 结构在调用者的栈上，若内核还引用它就返回，下一次 ReadFile 会踩坏栈。
+            // CancelIoEx 在设备已经拔掉时可能失败，此时同样等待完成；等不到就让
+            // 调用者按“设备错误”关闭句柄。
+            CancelIoEx(d->h, &ov);
+            if (WaitForSingleObject(d->read_ev, 500) != WAIT_OBJECT_0) {
+                d->last_error = ERROR_OPERATION_ABORTED;
+                return -1;
+            }
+            DWORD drained = 0;
+            GetOverlappedResult(d->h, &ov, &drained, FALSE);   // 清掉完成状态
+            return 0;
+        }
+        if (w != WAIT_OBJECT_0 || !GetOverlappedResult(d->h, &ov, &got, FALSE)) {
+            d->last_error = GetLastError();
+            return -1;
+        }
+    }
+    return (int)got;
+}
+
+// 返回写入字节数；-1 表示失败。
+static int dev_write(JoyDev *d, const uint8_t *buf, DWORD len) {
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    ov.hEvent = d->write_ev;
+    ResetEvent(d->write_ev);
+    DWORD wrote = 0;
+    if (!WriteFile(d->h, buf, len, &wrote, &ov)) {
+        DWORD e = GetLastError();
+        if (e != ERROR_IO_PENDING) {
+            d->last_error = e;
+            return -1;
+        }
+        if (WaitForSingleObject(d->write_ev, 1000) != WAIT_OBJECT_0 ||
+            !GetOverlappedResult(d->h, &ov, &wrote, FALSE)) {
+            CancelIoEx(d->h, &ov);
+            // 同上：等到内核完成（或取消）这次写，避免栈上的 OVERLAPPED 仍被引用。
+            if (WaitForSingleObject(d->write_ev, 500) != WAIT_OBJECT_0) {
+                d->last_error = ERROR_OPERATION_ABORTED;
+                return -1;
+            }
+            d->last_error = GetLastError();
+            return -1;
+        }
+    }
+    return (int)wrote;
+}
+
+// 部分 Windows HID 栈会在报告前面多补一个 0x00（非编号报告的习惯）。Joy-Con 的
+// 0x30/0x21 都是编号报告，正常不应出现；这里做一次归一化，兼容两种驱动行为。
+static const uint8_t *trim_report(const uint8_t *r, int *len) {
+    if (*len >= 2 && r[0] == 0x00 && (r[1] == 0x30 || r[1] == 0x21 || r[1] == 0x3F)) {
+        (*len)--;
+        return r + 1;
+    }
+    return r;
+}
+
+// ---- 子命令与会话初始化 ----------------------------------------------------------------
+// 发送一个 Report 0x01 子命令并等待 0x21 回复。reply 可为 NULL。
+// report 0x21 的回复数据从 0x0F 开始；SPI 读取时前 5 字节是地址/长度头。
+// tries：最多读多少帧 0x21（每帧超时 100 ms）；普通命令 10 帧，Ring-Con 探测用 3 帧，
+//        避免没有外部设备时把手柄上线拖到十几秒。
+static int send_sub_n(JoyDev *d, uint8_t sub, const uint8_t *data, unsigned n,
+                      uint8_t *reply, unsigned reply_cap, int tries) {
+    if (n > 0x26 || d->out_len > sizeof d->out_buf || d->in_len > sizeof d->in_buf) return 0;
+    uint8_t *o = d->out_buf;
+    memset(o, 0, sizeof d->out_buf);
+    o[0] = 0x01;                                   // Output Report: Rumble + SubCommand
+    o[1] = (uint8_t)(d->counter++ & 0x0F);         // 包计数器
+    // 中性 HD 震动波形：不震动，但让手柄的震动状态保持合法（与 yuzu 的
+    // DefaultVibrationBuffer 相同的 8 字节）。
+    static const uint8_t neutral_vib[8] = {0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40};
+    memcpy(o + 2, neutral_vib, sizeof neutral_vib);
+    o[10] = sub;
+    if (n) memcpy(o + 11, data, n);
+
+    if (dev_write(d, o, d->out_len) < 0) return 0;
+
+    // 子命令不是每发必回：MCU 配置类命令在固件忙时可能先收到几个 0x30 报告。
+    // 只接受“0x21 + 回显子命令号”的那一帧。
+    if (tries < 1) tries = 1;
+    for (int t = 0; t < tries; t++) {
+        int got = dev_read(d, d->in_buf, d->in_len, 100);
+        if (got < 0) return 0;
+        if (got <= 0) continue;
+        int len = got;
+        const uint8_t *r = trim_report(d->in_buf, &len);
+        if (len < 0x10 || r[0] != 0x21 || r[0x0E] != sub) continue;
+        if (reply && reply_cap) {
+            unsigned copy = (unsigned)len > 0x0Fu ? (unsigned)len - 0x0Fu : 0;
+            if (copy > 0x30u) copy = 0x30u;        // 子命令数据区固定 0x30 字节
+            if (copy > reply_cap) copy = reply_cap;
+            memset(reply, 0, reply_cap);
+            memcpy(reply, r + 0x0F, copy);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+// 普通子命令：允许 10 帧回复窗口（约 1 秒），覆盖 HID 栈/固件的正常延迟。
+static int send_sub(JoyDev *d, uint8_t sub, const uint8_t *data, unsigned n,
+                    uint8_t *reply, unsigned reply_cap) {
+    return send_sub_n(d, sub, data, n, reply, reply_cap, 10);
+}
+
+// SPI 读取：子命令 0x10，数据头是 {addr_lo, addr_hi, 0, 0, size}。
+// 回复的 [0..1] 是回显地址，[4] 是 size，真正的数据从 [5] 开始。
+static int read_spi(JoyDev *d, uint16_t addr, uint8_t *out, unsigned n) {
+    if (n == 0 || n > 0x30u - 5u) return 0;
+    uint8_t cmd[5] = {(uint8_t)(addr & 0xFF), (uint8_t)(addr >> 8), 0, 0, (uint8_t)n};
+    uint8_t rep[0x30];
+    if (!send_sub(d, 0x10, cmd, sizeof cmd, rep, sizeof rep)) return 0;
+    uint16_t echo = (uint16_t)((uint16_t)rep[0] | ((uint16_t)rep[1] << 8));
+    if (echo != addr) return 0;
+    memcpy(out, rep + 5, n);
+    return 1;
+}
+
+// SPI 里的 12 位摇杆校准值：X = b0 | ((b1 & 0xF) << 8)，Y = (b1 >> 4) | (b2 << 4)。
+static void cal_pair(const uint8_t *b, uint16_t *x, uint16_t *y) {
+    *x = (uint16_t)((uint16_t)b[0] | (((uint16_t)b[1] & 0x0Fu) << 8));
+    *y = (uint16_t)(((uint16_t)b[1] >> 4) | ((uint16_t)b[2] << 4));
+}
+
+// 摇杆中心校准：0 / 0xFFF 表示这块 SPI 没写（第三方手柄常见），用 0x800 兜底。
+static uint16_t cal_center_valid(uint16_t v) {
+    return (v == 0 || v == 0x0FFFu) ? 0x800u : v;
+}
+
+static void load_stick_cal(JoyDev *d, const uint8_t *spi) {
+    uint16_t max_x, max_y, center_x, center_y, min_x, min_y;
+    if (d->side == RINGCON_SIDE_LEFT) {
+        // 左手柄工厂/用户校准块的三段顺序：max、center、min。
+        cal_pair(spi + 0, &max_x, &max_y);
+        cal_pair(spi + 3, &center_x, &center_y);
+        cal_pair(spi + 6, &min_x, &min_y);
+    } else {
+        // 右手柄顺序：center、min、max（见 pineapple calibration.cpp 的
+        // GetRightJoyStickCalibration 与 JoystickRightSpiCalibration）。
+        cal_pair(spi + 0, &center_x, &center_y);
+        cal_pair(spi + 3, &min_x, &min_y);
+        cal_pair(spi + 6, &max_x, &max_y);
+    }
+    d->stick_center[0] = cal_center_valid(center_x);
+    d->stick_center[1] = cal_center_valid(center_y);
+    // min/max 在这里表示“中心到一端的有效行程”，不是绝对坐标；默认 0x6CC。
+    d->stick_min[0] = (min_x == 0 || min_x == 0x0FFFu) ? 0x6CCu : min_x;
+    d->stick_min[1] = (min_y == 0 || min_y == 0x0FFFu) ? 0x6CCu : min_y;
+    d->stick_max[0] = (max_x == 0 || max_x == 0x0FFFu) ? 0x6CCu : max_x;
+    d->stick_max[1] = (max_y == 0 || max_y == 0x0FFFu) ? 0x6CCu : max_y;
+}
+
+static void load_motion_cal(JoyDev *d, const uint8_t *spi) {
+    // ImuSpiCalibration（0x18 字节）：accel offset[3]、accel scale[3]、
+    // gyro offset[3]、gyro scale[3]，全部小端 s16。
+    for (int i = 0; i < 3; i++) {
+        d->acc_off[i] = rd16(spi + 2 * i);
+        d->acc_scale[i] = rd16(spi + 6 + 2 * i);
+        d->gyro_off[i] = rd16(spi + 12 + 2 * i);
+        d->gyro_scale[i] = rd16(spi + 18 + 2 * i);
+    }
+    // 与 yuzu 的 ValidateCalibration 一致：0 / 0xFFF 用默认值。
+    // 注意 0xFFF 是 4095，作为 s16 正数比较即可。
+    for (int i = 0; i < 3; i++) {
+        if (d->acc_scale[i] == 0 || d->acc_scale[i] == (int16_t)0x0FFF)
+            d->acc_scale[i] = (int16_t)0x4000;
+        if (d->gyro_scale[i] == 0 || d->gyro_scale[i] == (int16_t)0x0FFF)
+            d->gyro_scale[i] = (int16_t)0x3BE7;
+        if (d->acc_off[i] == (int16_t)0x0FFF) d->acc_off[i] = 0;
+        if (d->gyro_off[i] == (int16_t)0x0FFF) d->gyro_off[i] = 0;
+    }
+}
+
+static void load_calibration(JoyDev *d) {
+    // 默认值先填好；SPI 读失败时仍然能工作。
+    for (int i = 0; i < 2; i++) {
+        d->stick_center[i] = 0x800;
+        d->stick_min[i] = 0x6CC;
+        d->stick_max[i] = 0x6CC;
+    }
+    for (int i = 0; i < 3; i++) {
+        d->acc_off[i] = 0;
+        d->acc_scale[i] = (int16_t)0x4000;
+        d->gyro_off[i] = 0;
+        d->gyro_scale[i] = (int16_t)0x3BE7;
+    }
+
+    uint8_t magic[2] = {0};
+    uint8_t data[24] = {0};
+    // 用户摇杆校准：左手柄 magic 0x8010 / data 0x8012，右手柄 0x801B / 0x801D；
+    // magic 为 B2 A1 才说明用户校准存在，否则读工厂校准。
+    int user = read_spi(d, d->side == RINGCON_SIDE_LEFT ? 0x8010 : 0x801B, magic, sizeof magic) &&
+               magic[0] == 0xB2 && magic[1] == 0xA1;
+    int ok = read_spi(d, user ? (d->side == RINGCON_SIDE_LEFT ? 0x8012u : 0x801Du)
+                              : (d->side == RINGCON_SIDE_LEFT ? 0x603Du : 0x6046u),
+                      data, 9);
+    if (ok) load_stick_cal(d, data);
+    else rt_log("[HLE_WARN] ringcon-hid: Joy-Con %s stick calibration unavailable; using defaults", side_name(d->side));
+
+    // 用户 IMU 校准：magic 0x8026 / data 0x8028；否则工厂 0x6020。
+    user = read_spi(d, 0x8026, magic, sizeof magic) && magic[0] == 0xB2 && magic[1] == 0xA1;
+    ok = read_spi(d, user ? 0x8028u : 0x6020u, data, 24);
+    if (ok) load_motion_cal(d, data);
+    else rt_log("[HLE_WARN] ringcon-hid: Joy-Con %s IMU calibration unavailable; using defaults", side_name(d->side));
+
+    rt_log("[HLE_INFO] ringcon-hid: Joy-Con %s calibration: stick center=(%u,%u) range=(%u,%u)/(%u,%u), "
+           "accel scale=%d, gyro scale=%d", side_name(d->side), (unsigned)d->stick_center[0],
+           (unsigned)d->stick_center[1], (unsigned)d->stick_min[0], (unsigned)d->stick_min[1],
+           (unsigned)d->stick_max[0], (unsigned)d->stick_max[1], (int)d->acc_scale[0],
+           (int)d->gyro_scale[0]);
+}
+
+// CRC-8-CCITT（多项式 0x07），用于 MCU 配置报文第 37 字节。
+static uint8_t mcu_crc8(const uint8_t *data, unsigned n) {
+    uint8_t crc = 0;
+    for (unsigned i = 0; i < n; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++) crc = (uint8_t)((crc & 0x80) ? ((crc << 1) ^ 0x07) : (crc << 1));
+    }
+    return crc;
+}
+
+// 右手柄 + Ring-Con 的 MCU 外部设备初始化：
+//   0x22(1)        打开 MCU
+//   0x21           配置 MCU 为 Standby（外部设备模式的前置状态）
+//   0x59 轮询      读取外部设备 ID，0x2000 = Ring-Con
+//   0x5C(37 字节)  设置 Ring-Con 外部设备格式
+//   0x5A(4 字节)   使能外部设备轮询，之后 0x30 报告里才会带真实压力值
+// 这套序列与 pineapple-src ringcon.cpp 的 EnableRingCon / StartRingconPolling 一致。
+static int ring_setup(JoyDev *d) {
+    uint8_t rep[0x30];
+    uint8_t on = 1;
+    if (!send_sub(d, 0x22, &on, 1, rep, sizeof rep))
+        rt_log("[RingCon] right: SET_MCU_STATE(1) failed, will retry");
+
+    // MCUConfig{command=0x21, sub=0x01(SetDeviceMode), mode=1(Standby), pad[0x22], crc}
+    uint8_t cfg[0x26];
+    memset(cfg, 0, sizeof cfg);
+    cfg[0] = 0x21;   // MCUCommand::ConfigureMCU
+    cfg[1] = 0x01;   // MCUSubCommand::SetDeviceMode
+    cfg[2] = 0x01;   // MCUMode::Standby
+    cfg[37] = mcu_crc8(cfg + 1, 36);
+    if (!send_sub(d, 0x21, cfg, sizeof cfg, rep, sizeof rep))
+        rt_log("[RingCon] right: SET_MCU_CONFIG failed, will retry");
+
+    // 外部设备可能刚上电还没准备好：在“MCU 有回复但不是 Ring-Con”时短间隔重试 12 次。
+    // 如果连续 2 次连 0x21 回复都没有（没有 Ring-Con / MCU 没起来），立即放弃，
+    // 把右手柄线程从初始化里放出来，避免没有健身环时手柄要等十几秒才上线。
+    int found = 0, misses = 0;
+    for (int i = 0; i < 12 && !found && misses < 2; i++) {
+        if (send_sub_n(d, 0x59, NULL, 0, rep, sizeof rep, 3)) {
+            misses = 0;
+            uint16_t id = (uint16_t)((uint16_t)rep[0] | ((uint16_t)rep[1] << 8));
+            if (id == 0x2000u) {   // ExternalDeviceId::RingController
+                found = 1;
+                break;
+            }
+        } else {
+            misses++;
+        }
+        if (!found) plat_wait_ns(20000000ull);
+    }
+    if (!found) return 0;
+
+    // Ring-Con 外部格式配置：37 字节固定报文（硬件协议常量，见参考实现
+    // ringcon.cpp 的 ConfigureRing；这里按协议重排，不复制其源码结构）。
+    static const uint8_t ring_format[37] = {
+        0x06, 0x03, 0x25, 0x06, 0x00, 0x00, 0x00, 0x00, 0x1C, 0x16, 0xED, 0x34, 0x36,
+        0x00, 0x00, 0x00, 0x0A, 0x64, 0x0B, 0xE6, 0xA9, 0x22, 0x00, 0x00, 0x04, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0xA8, 0xE1, 0x34, 0x36};
+    if (!send_sub(d, 0x5C, ring_format, sizeof ring_format, rep, sizeof rep)) {
+        rt_log("[RingCon] right: SET_EXTERNAL_FORMAT_CONFIG failed");
+        return 0;
+    }
+    static const uint8_t poll_enable[4] = {0x04, 0x01, 0x01, 0x02};
+    if (!send_sub(d, 0x5A, poll_enable, sizeof poll_enable, rep, sizeof rep)) {
+        rt_log("[RingCon] right: ENABLE_EXTERNAL_POLLING failed");
+        return 0;
+    }
+    return 1;
+}
+
+// 打开设备后的初始化：0x30 报告模式、IMU 打开、校准读取；右手柄再做 Ring-Con 初始化。
+static int joy_init(JoyDev *d) {
+    uint8_t rep[0x30];
+    const uint8_t mode = 0x30;   // ReportMode::STANDARD_FULL_60HZ
+    if (!send_sub(d, 0x03, &mode, 1, rep, sizeof rep)) {
+        rt_log("[HLE_WARN] ringcon-hid: Joy-Con %s: SET_REPORT_MODE(0x30) failed", side_name(d->side));
+        return 0;
+    }
+    const uint8_t imu_on = 1;
+    if (!send_sub(d, 0x40, &imu_on, 1, rep, sizeof rep))
+        rt_log("[HLE_WARN] ringcon-hid: Joy-Con %s: ENABLE_IMU(1) failed; six-axis reads at rest",
+               side_name(d->side));
+
+    load_calibration(d);
+
+    if (d->side == RINGCON_SIDE_RIGHT) {
+        d->ring_enabled = ring_setup(d);
+        if (d->ring_enabled)
+            rt_log("[HLE_INFO] ringcon-hid: Ring-Con detected on the right Joy-Con (MCU polling enabled)");
+        else
+            rt_log("[HLE_WARN] ringcon-hid: right Joy-Con is up, but no Ring-Con answered on the external bus; "
+                   "will retry every 5 s");
+    }
+    return 1;
+}
+
+// ---- 设备枚举 / 打开 --------------------------------------------------------------------
+// 在 SetupAPI 里找 VID=0x057E、PID=0x2006/0x2007 的 HID 接口，打开第一个可用的。
+static int open_joycon(JoyDev *d) {
+    GUID guid;
+    HidD_GetHidGuid(&guid);
+    HDEVINFO set = SetupDiGetClassDevsW(&guid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) return 0;
+
+    uint16_t want_pid = side_pid(d->side);
+    uint64_t now = kern_now_ns();
+    static uint64_t last_fail_log[2];
+    int ok = 0;
+
+    for (DWORD i = 0; !ok; i++) {
+        SP_DEVICE_INTERFACE_DATA iface;
+        memset(&iface, 0, sizeof iface);
+        iface.cbSize = sizeof iface;
+        if (!SetupDiEnumDeviceInterfaces(set, NULL, &guid, i, &iface)) break;
+
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailW(set, &iface, NULL, 0, &need, NULL);
+        if (!need) continue;
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W *detail = malloc(need);
+        if (!detail) break;
+        memset(detail, 0, need);
+        detail->cbSize = sizeof *detail;
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &iface, detail, need, NULL, NULL)) {
+            free(detail);
+            continue;
+        }
+
+        HANDLE h = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                               OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        free(detail);
+        if (h == INVALID_HANDLE_VALUE) {
+            // 最常见的原因是被别的程序（模拟器/Steam）独占；限流打印，避免每秒刷屏。
+            if (now - last_fail_log[d->side] > 10000000000ull) {
+                last_fail_log[d->side] = now;
+                rt_log("[HLE_WARN] ringcon-hid: cannot open Joy-Con %s (PID %#x, GetLastError=%lu); "
+                       "another program may hold it", side_name(d->side), (unsigned)want_pid,
+                       (unsigned long)GetLastError());
+            }
+            continue;
+        }
+
+        HIDD_ATTRIBUTES attr;
+        memset(&attr, 0, sizeof attr);
+        attr.Size = sizeof attr;
+        if (!HidD_GetAttributes(h, &attr) || attr.VendorID != JOYCON_VID || attr.ProductID != want_pid) {
+            CloseHandle(h);
+            continue;
+        }
+
+        PHIDP_PREPARSED_DATA prep = NULL;
+        HIDP_CAPS caps;
+        int caps_ok = HidD_GetPreparsedData(h, &prep) && prep &&
+                      HidP_GetCaps(prep, &caps) == HIDP_STATUS_SUCCESS;
+        if (prep) HidD_FreePreparsedData(prep);
+        // Joy-Con 的 HID 顶层集合是 Generic Desktop / Gamepad(5) 或 Joystick(4)。
+        if (!caps_ok || caps.UsagePage != 0x01u || (caps.Usage != 0x05u && caps.Usage != 0x04u) ||
+            caps.InputReportByteLength < 0x30u || caps.OutputReportByteLength < 0x31u ||
+            caps.InputReportByteLength > sizeof d->in_buf ||
+            caps.OutputReportByteLength > sizeof d->out_buf) {
+            CloseHandle(h);
+            continue;
+        }
+
+        d->h = h;
+        d->in_len = (uint16_t)caps.InputReportByteLength;
+        d->out_len = (uint16_t)caps.OutputReportByteLength;
+        d->read_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        d->write_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!d->read_ev || !d->write_ev) {
+            // 只清句柄相关字段：d->side 在进入本函数前就已确定，不能整体 memset，
+            // 否则右手柄线程会被误当成左手柄。
+            if (d->read_ev) CloseHandle(d->read_ev);
+            if (d->write_ev) CloseHandle(d->write_ev);
+            CloseHandle(h);
+            d->h = NULL;
+            d->read_ev = d->write_ev = NULL;
+            break;
+        }
+        HidD_SetNumInputBuffers(h, 64);
+        // 丢掉可能残留的初始化报告（上一次打开时的旧 0x30/0x21）。
+        while (dev_read(d, d->in_buf, d->in_len, 0) > 0) {}
+        ok = 1;
+        rt_log("[HLE_INFO] ringcon-hid: opened native Joy-Con %s (VID %#x PID %#x, in=%u out=%u bytes)",
+               side_name(d->side), (unsigned)JOYCON_VID, (unsigned)want_pid, (unsigned)d->in_len,
+               (unsigned)d->out_len);
+    }
+
+    SetupDiDestroyDeviceInfoList(set);
+    return ok;
+}
+
+static void close_dev(JoyDev *d) {
+    if (d->h) {
+        CancelIoEx(d->h, NULL);
+        CloseHandle(d->h);
+        d->h = NULL;
+    }
+    if (d->read_ev) { CloseHandle(d->read_ev); d->read_ev = NULL; }
+    if (d->write_ev) { CloseHandle(d->write_ev); d->write_ev = NULL; }
+}
+
+// ---- 输入报告解析 ----------------------------------------------------------------------
+// 12 位摇杆原始值 -> -32767..32767。向上为 +y（与 libnx HidNpadState.l_stick.y 一致）。
+static int32_t stick_axis(uint16_t raw, uint16_t center, uint16_t neg_range, uint16_t pos_range) {
+    int32_t v = (int32_t)raw - (int32_t)center;
+    float f;
+    if (v >= 0)
+        f = pos_range ? (float)v / (float)pos_range : 0.0f;
+    else
+        f = neg_range ? (float)v / (float)neg_range : 0.0f;
+    if (f > 1.0f) f = 1.0f;
+    if (f < -1.0f) f = -1.0f;
+    int32_t out = (int32_t)(f * 32767.0f);
+    // 小抖动直接归零，避免原装摇杆的回中偏差让菜单光标自己移动。
+    if (out > -RINGCON_STICK_DEAD && out < RINGCON_STICK_DEAD) out = 0;
+    return out;
+}
+
+// 加速度计：raw * 4 / (scale - offset)，G8 默认量程；与 yuzu JoyconPoller::GetAccelerometerValue
+// 的 G8 分支一致（该实现没有使用 offset 参与减法，这里保持同样的换算）。
+static float accel_value(int16_t raw, int16_t off, int16_t scale) {
+    int32_t denom = (int32_t)scale - (int32_t)off;
+    if (denom == 0) denom = 0x4000;
+    return (float)raw * 4.0f / (float)denom;
+}
+
+// 陀螺仪：(raw - offset) * (936 / (scale - offset)) / 360，DPS2000 默认量程，输出
+// revolutions/s。乘 2π 后交给 motion_feed（rad/s）。
+static float gyro_value(int16_t raw, int16_t off, int16_t scale) {
+    int32_t denom = (int32_t)scale - (int32_t)off;
+    if (denom == 0) denom = 0x3BE7;
+    return (float)((int32_t)raw - (int32_t)off) * (936.0f / (float)denom) / 360.0f;
+}
+
+// 六轴：只用 0x30 报告里的第一组样本（偏移 0x0D）。
+// 原始轴序按 yuzu JoyconPoller::GetMotionInput 的读法：accel X = 样本[1]、
+// accel Y = 样本[0]、accel Z = 样本[2]；gyro 同理 X=[4]、Y=[3]、Z=[5]。
+// 左右手柄的坐标方向不同，需要做与 yuzu UpdateActiveLeft/RightPadInput 相同的翻转，
+// 才能得到游戏（真实 Joy-Con）期望的六轴坐标系。
+static void feed_motion(JoyDev *d, const uint8_t *r, uint64_t now_ns) {
+    int16_t rax = rd16(r + 15), ray = rd16(r + 13), raz = rd16(r + 17);
+    int16_t rgx = rd16(r + 21), rgy = rd16(r + 19), rgz = rd16(r + 23);
+    float ax = accel_value(rax, d->acc_off[1], d->acc_scale[1]);
+    float ay = accel_value(ray, d->acc_off[0], d->acc_scale[0]);
+    float az = accel_value(raz, d->acc_off[2], d->acc_scale[2]);
+    float gx = gyro_value(rgx, d->gyro_off[1], d->gyro_scale[1]);
+    float gy = gyro_value(rgy, d->gyro_off[0], d->gyro_scale[0]);
+    float gz = gyro_value(rgz, d->gyro_off[2], d->gyro_scale[2]);
+    if (d->side == RINGCON_SIDE_LEFT) {
+        ay = -ay;
+        az = -az;
+        gx = -gx;
+    } else {
+        ax = -ax;
+        ay = -ay;
+        gz = -gz;
+    }
+    double acc[3] = {ax, ay, az};
+    double gyro[3] = {gx * RINGCON_TWO_PI, gy * RINGCON_TWO_PI, gz * RINGCON_TWO_PI};
+    if (g_motion[d->side]) motion_feed(g_motion[d->side], acc, gyro, now_ns);
+}
+
+// 解析一帧 0x30 报告并发布快照。n 是有效字节数（不含 Report ID 之后可能的多余填充）。
+static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
+    const uint8_t *r = trim_report(buf, &n);
+    if (n < 0x28 || r[0] != 0x30) return;
+
+    uint64_t buttons = 0;
+    int32_t sx = 0, sy = 0;
+
+    if (d->side == RINGCON_SIDE_LEFT) {
+        // 左手柄按键：report[5] 是方向键/L/ZL，report[4] 共享 Minus/Capture/StickL。
+        if (r[5] & 0x01) buttons |= 1ull << 15;   // Down
+        if (r[5] & 0x02) buttons |= 1ull << 13;   // Up
+        if (r[5] & 0x04) buttons |= 1ull << 14;   // Right
+        if (r[5] & 0x08) buttons |= 1ull << 12;   // Left
+        if (r[5] & 0x40) buttons |= 1ull << 6;    // L
+        if (r[5] & 0x80) buttons |= 1ull << 8;    // ZL
+        if (r[4] & 0x01) buttons |= 1ull << 11;   // Minus
+        if (r[4] & 0x08) buttons |= 1ull << 4;    // StickL
+        uint16_t raw_x = (uint16_t)((uint16_t)r[6] | (((uint16_t)r[7] & 0x0Fu) << 8));
+        uint16_t raw_y = (uint16_t)(((uint16_t)r[7] >> 4) | ((uint16_t)r[8] << 4));
+        sx = stick_axis(raw_x, d->stick_center[0], d->stick_min[0], d->stick_max[0]);
+        sy = stick_axis(raw_y, d->stick_center[1], d->stick_min[1], d->stick_max[1]);
+    } else {
+        // 右手柄按键：report[3] 是 Y/X/B/A/SR/SL/R/ZR，report[4] 共享 Plus/StickR/Home。
+        if (r[3] & 0x01) buttons |= 1ull << 3;    // Y
+        if (r[3] & 0x02) buttons |= 1ull << 2;    // X
+        if (r[3] & 0x04) buttons |= 1ull << 1;    // B
+        if (r[3] & 0x08) buttons |= 1ull << 0;    // A
+        if (r[3] & 0x40) buttons |= 1ull << 7;    // R
+        if (r[3] & 0x80) buttons |= 1ull << 9;    // ZR
+        if (r[4] & 0x02) buttons |= 1ull << 10;   // Plus
+        if (r[4] & 0x04) buttons |= 1ull << 5;    // StickR
+        uint16_t raw_x = (uint16_t)((uint16_t)r[9] | (((uint16_t)r[10] & 0x0Fu) << 8));
+        uint16_t raw_y = (uint16_t)(((uint16_t)r[10] >> 4) | ((uint16_t)r[11] << 4));
+        sx = stick_axis(raw_x, d->stick_center[0], d->stick_min[0], d->stick_max[0]);
+        sy = stick_axis(raw_y, d->stick_center[1], d->stick_min[1], d->stick_max[1]);
+    }
+
+    uint64_t now = kern_now_ns();
+    feed_motion(d, r, now);
+
+    int16_t force = 0;
+    int ring_now = 0;
+    // 压力值占 39..40 两个字节，短报告（<41 字节）时宁可不发布，也不越界读取。
+    if (d->side == RINGCON_SIDE_RIGHT && d->ring_enabled && n >= (int)RINGCON_FORCE_OFFSET + 2) {
+        force = rd16(r + RINGCON_FORCE_OFFSET);
+        ring_now = 1;
+    }
+
+    int first_ring = 0;
+    int ring_moved = 0;
+    int16_t idle = 0;
+
+    plat_mutex_lock(&g_lock);
+    SideState *st = &g_side[d->side];
+    st->connected = 1;
+    st->buttons = buttons;
+    st->stick_x = sx;
+    st->stick_y = sy;
+    st->reports++;
+    if (ring_now) {
+        if (!st->ring_valid) {
+            // 第一次压力值作为静止零点；量程先按 ±800 估计，之后随真实极值扩展。
+            int32_t lo = (int32_t)force - RINGCON_DEFAULT_RANGE;
+            int32_t hi = (int32_t)force + RINGCON_DEFAULT_RANGE;
+            st->ring_valid = 1;
+            st->ring_idle = force;
+            st->ring_min = (int16_t)(lo < -32768 ? -32768 : lo);
+            st->ring_max = (int16_t)(hi > 32767 ? 32767 : hi);
+            first_ring = 1;
+        } else {
+            if (force < st->ring_min) st->ring_min = force;
+            if (force > st->ring_max) st->ring_max = force;
+        }
+        st->ring_raw = force;
+        idle = st->ring_idle;
+        ring_moved = force > st->ring_idle + 150 || force < st->ring_idle - 150;
+    }
+    st->ring_ready = d->ring_enabled;
+    plat_mutex_unlock(&g_lock);
+
+    if (!d->logged_first_report) {
+        d->logged_first_report = 1;
+        // 诊断：同时打印候选偏移 38 与 39 的 s16 值。正确的一组应是
+        // 39..40（第三 IMU 帧的 accel Y 字段，静止约 2280）；38..39 会混入
+        // 第三帧 accel X 的高字节，数值通常完全不对。0x30 报告实际为 49 字节，
+        // 这里仍做长度保护，避免短报告越界。
+        int cand38 = n >= 40 ? rd16(r + 38) : 0;
+        int cand39 = n >= 41 ? rd16(r + 39) : 0;
+        rt_log("[HLE_INFO] ringcon-hid: Joy-Con %s first 0x30 report: buttons=%#llx stick=(%d,%d) "
+               "force@38..39=%d force@39..40=%d (using 39)", side_name(d->side),
+               (unsigned long long)buttons, sx, sy, d->side == RINGCON_SIDE_RIGHT ? cand38 : 0,
+               d->side == RINGCON_SIDE_RIGHT ? cand39 : 0);
+    }
+    if (first_ring)
+        rt_log("[HLE_INFO] ringcon-hid: Ring-Con idle force=%d (range starts at ±%d); squeeze/pull now registers",
+               idle, RINGCON_DEFAULT_RANGE);
+    // 每 5 秒一次低频诊断：只在有按键/明显摇杆/明显压力变化时打印，避免刷日志。
+    if (now >= d->next_log_ns) {
+        d->next_log_ns = now + 5000000000ull;
+        if (buttons || sx > 8000 || sx < -8000 || sy > 8000 || sy < -8000 || ring_moved)
+            rt_log("[RingCon] %s: buttons=%#llx stick=(%d,%d)%s%d", side_name(d->side),
+                   (unsigned long long)buttons, sx, sy, ring_now ? " force=" : "",
+                   ring_now ? (int)force : 0);
+    }
+}
+
+// ---- 连接状态发布 ----------------------------------------------------------------------
+// connected=0 时把该侧所有输入清零，防止拔掉手柄后按键卡在“按下”状态。
+static void publish_disconnected(int side) {
+    plat_mutex_lock(&g_lock);
+    memset(&g_side[side], 0, sizeof g_side[side]);
+    int left = g_side[RINGCON_SIDE_LEFT].connected;
+    int right = g_side[RINGCON_SIDE_RIGHT].connected;
+    plat_mutex_unlock(&g_lock);
+    rt_log("[HLE_WARN] ringcon-hid: native Joy-Con %s disconnected (L=%d R=%d)", side_name(side), left, right);
+    // 重新插拔后允许再次打印“左右都连上”的汇总行。
+    if (!left || !right) {
+        g_logged_pair = 0;
+        g_logged_pair_ring = 0;
+    }
+}
+
+// 该侧初始化完成后调用：打印单侧连接日志，并在左右两侧都到位时打印用户要求的汇总行。
+// ring_ready：右手柄的 Ring-Con 外部轮询是否已在本次初始化中配置成功。
+static void publish_connected(int side, int ring_ready) {
+    plat_mutex_lock(&g_lock);
+    g_side[side].connected = 1;
+    g_side[side].ring_ready = ring_ready;
+    int left = g_side[RINGCON_SIDE_LEFT].connected;
+    int right = g_side[RINGCON_SIDE_RIGHT].connected;
+    int ring = g_side[RINGCON_SIDE_RIGHT].ring_ready;
+    plat_mutex_unlock(&g_lock);
+    rt_log("[HLE_INFO] ringcon-hid: connected native Joy-Con %s (PID %#x)", side_name(side),
+           (unsigned)side_pid(side));
+    if (left && right && ring && !plat_xchg32(&g_logged_pair_ring, 1)) {
+        rt_log("[HLE_INFO] ringcon-hid: connected native Joy-Con Left / Right + Ring-Con");
+        g_logged_pair = 1;
+    } else if (left && right && !ring && !plat_xchg32(&g_logged_pair, 1)) {
+        rt_log("[HLE_WARN] ringcon-hid: both Joy-Cons are connected, but the Ring-Con has not answered yet");
+    }
+}
+
+// ---- 后台线程 --------------------------------------------------------------------------
+// 每侧一个线程。打开失败时静默等 1 s 再枚举（没有手柄时不刷日志）；
+// 读报告出错视为断开，写回 disconnected 后重新进入枚举循环。
+static void device_thread(void *arg) {
+    int side = (int)(intptr_t)arg;
+    JoyDev *d = calloc(1, sizeof *d);
+    if (!d) rt_fatal("ringcon-hid: cannot allocate the Joy-Con %s state", side_name(side));
+    d->side = side;
+
+    for (;;) {
+        if (!d->h) {
+            if (!open_joycon(d)) {
+                plat_wait_ns(1000000000ull);
+                continue;
+            }
+            if (!joy_init(d)) {
+                rt_log("[HLE_WARN] ringcon-hid: Joy-Con %s initialization failed; retrying in 2 s",
+                       side_name(side));
+                close_dev(d);
+                plat_wait_ns(2000000000ull);
+                continue;
+            }
+            d->logged_first_report = 0;
+            d->next_log_ns = kern_now_ns() + 5000000000ull;
+            d->next_ring_try_ns = kern_now_ns() + 5000000000ull;
+            publish_connected(side, side == RINGCON_SIDE_RIGHT ? d->ring_enabled : 0);
+        }
+
+        // Ring-Con 可能晚于 Joy-Con 上电/卡入滑轨：每 5 秒重试一次外部设备初始化。
+        if (side == RINGCON_SIDE_RIGHT && !d->ring_enabled) {
+            uint64_t now = kern_now_ns();
+            if (now >= d->next_ring_try_ns) {
+                d->next_ring_try_ns = now + 5000000000ull;
+                if (ring_setup(d)) {
+                    d->ring_enabled = 1;
+                    rt_log("[HLE_INFO] ringcon-hid: Ring-Con detected on the right Joy-Con (MCU polling enabled)");
+                    plat_mutex_lock(&g_lock);
+                    g_side[RINGCON_SIDE_RIGHT].ring_ready = 1;
+                    int left = g_side[RINGCON_SIDE_LEFT].connected;
+                    int right = g_side[RINGCON_SIDE_RIGHT].connected;
+                    int ring = g_side[RINGCON_SIDE_RIGHT].ring_ready;
+                    plat_mutex_unlock(&g_lock);
+                    if (left && right && ring && !plat_xchg32(&g_logged_pair_ring, 1))
+                        rt_log("[HLE_INFO] ringcon-hid: connected native Joy-Con Left / Right + Ring-Con");
+                }
+            }
+        }
+
+        int got = dev_read(d, d->in_buf, d->in_len, 250);
+        if (got < 0) {
+            rt_log("[HLE_WARN] ringcon-hid: Joy-Con %s read failed (GetLastError=%lu): disconnected",
+                   side_name(side), d->last_error);
+            publish_disconnected(side);
+            d->ring_enabled = 0;
+            d->logged_first_report = 0;
+            close_dev(d);
+            plat_wait_ns(500000000ull);
+            continue;
+        }
+        if (got > 0) handle_report(d, d->in_buf, got);
+    }
+}
+
+// ---- 对外接口（Windows） ----------------------------------------------------------------
+static void start_once(void *arg) {
+    (void)arg;
+    // 左右各一个独立融合器：腿部（左）和 Ring-Con（右）的姿态互不影响。
+    g_motion[RINGCON_SIDE_LEFT] = motion_new();
+    g_motion[RINGCON_SIDE_RIGHT] = motion_new();
+    if (!plat_thread_spawn(device_thread, (void *)(intptr_t)RINGCON_SIDE_LEFT, "joycon-L", 0))
+        rt_log("[HLE_WARN] ringcon-hid: cannot start the left Joy-Con thread");
+    if (!plat_thread_spawn(device_thread, (void *)(intptr_t)RINGCON_SIDE_RIGHT, "joycon-R", 0))
+        rt_log("[HLE_WARN] ringcon-hid: cannot start the right Joy-Con thread");
+    rt_log("[HLE_INFO] ringcon-hid: native Bluetooth Joy-Con driver started "
+           "(VID %#x, PID %#x left / %#x right); hot-plug reconnects every 1 s",
+           JOYCON_VID, JOYCON_L_PID, JOYCON_R_PID);
+}
+
+void ringcon_hid_start(void) {
+    static PlatOnce once = PLAT_ONCE_INIT;
+    plat_once(&once, start_once, NULL);
+}
+
+int ringcon_hid_side(int side, RingconHidSide *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof *out);
+    if (side != RINGCON_SIDE_LEFT && side != RINGCON_SIDE_RIGHT) return 0;
+    ringcon_hid_start();
+    plat_mutex_lock(&g_lock);
+    SideState *st = &g_side[side];
+    if (st->connected) {
+        out->connected = 1;
+        out->buttons = st->buttons;
+        out->stick_x = st->stick_x;
+        out->stick_y = st->stick_y;
+    }
+    plat_mutex_unlock(&g_lock);
+    return out->connected != 0;
+}
+
+int ringcon_hid_force(int16_t *raw, float *normalized) {
+    int ok = 0;
+    ringcon_hid_start();
+    plat_mutex_lock(&g_lock);
+    SideState *st = &g_side[RINGCON_SIDE_RIGHT];
+    if (st->connected && st->ring_valid && st->ring_ready) {
+        ok = 1;
+        if (raw) *raw = st->ring_raw;
+        if (normalized) {
+            int32_t v = (int32_t)st->ring_raw - (int32_t)st->ring_idle;
+            float f = 0.0f;
+            if (v > 0) {
+                int32_t range = st->ring_max > st->ring_idle ? st->ring_max - st->ring_idle : 1;
+                f = (float)v / (float)range;
+            } else if (v < 0) {
+                int32_t range = st->ring_idle > st->ring_min ? st->ring_idle - st->ring_min : 1;
+                f = (float)v / (float)range;
+            }
+            if (f > 1.0f) f = 1.0f;
+            if (f < -1.0f) f = -1.0f;
+            *normalized = f;
+        }
+    }
+    plat_mutex_unlock(&g_lock);
+    return ok;
+}
+
+int ringcon_hid_motion_read(int side, MotionState *out, int max, uint64_t now_ns) {
+    if (side != RINGCON_SIDE_LEFT && side != RINGCON_SIDE_RIGHT) return 0;
+    ringcon_hid_start();
+    MotionFusion *m = g_motion[side];
+    return m ? motion_read(m, out, max, now_ns) : 0;
+}
+
+void ringcon_hid_motion_restart(int side) {
+    ringcon_hid_start();
+    if (side < 0 || side > 1) {
+        for (int i = 0; i < 2; i++)
+            if (g_motion[i]) motion_restart(g_motion[i]);
+    } else if (g_motion[side]) {
+        motion_restart(g_motion[side]);
+    }
+}
+
+int ringcon_hid_any_connected(void) {
+    int any = 0;
+    ringcon_hid_start();
+    plat_mutex_lock(&g_lock);
+    any = g_side[RINGCON_SIDE_LEFT].connected || g_side[RINGCON_SIDE_RIGHT].connected;
+    plat_mutex_unlock(&g_lock);
+    return any;
+}
+
+#else   // !_WIN32
+
+// 非 Windows 平台（Linux/SDL 构建）：没有 SetupAPI/HID 头文件，编译成安全的空实现。
+// 输入继续走原有 SDL 路径，hidbus 写入静态 idle 2280，游戏流程不受影响。
+#include <string.h>
+
+#include "host.h"
+#include "ringcon_hid.h"
+
+void ringcon_hid_start(void) {
+    static int32_t logged;
+    if (!plat_xchg32(&logged, 1))
+        rt_log("[HLE_INFO] ringcon-hid: native Joy-Con driver is Windows-only; input stays on SDL");
+}
+
+int ringcon_hid_side(int side, RingconHidSide *out) {
+    (void)side;
+    if (out) memset(out, 0, sizeof *out);
+    return 0;
+}
+
+int ringcon_hid_force(int16_t *raw, float *normalized) {
+    (void)raw;
+    (void)normalized;
+    return 0;
+}
+
+int ringcon_hid_motion_read(int side, MotionState *out, int max, uint64_t now_ns) {
+    (void)side;
+    (void)out;
+    (void)max;
+    (void)now_ns;
+    return 0;
+}
+
+void ringcon_hid_motion_restart(int side) { (void)side; }
+
+int ringcon_hid_any_connected(void) { return 0; }
+
+#endif   // _WIN32
+
+// 平台无关的输入合并：把某一侧物理输入叠加到宿主输入上。
+// 放在两种平台之外，保证 ipc_hid.c / ov_input.c 只需要调用这一个函数。
+void ringcon_hid_merge_side(int side, uint64_t host_buttons, int32_t host_x, int32_t host_y,
+                            uint64_t *buttons, int32_t *x, int32_t *y) {
+    if (!buttons || !x || !y) return;
+    *buttons = host_buttons;
+    *x = host_x;
+    *y = host_y;
+
+    RingconHidSide s;
+    if (!ringcon_hid_side(side, &s) || !s.connected) return;
+
+    // 按键永远合并（键盘/普通手柄仍可用于菜单和辅助操作）。
+    *buttons |= s.buttons;
+
+    // 摇杆取偏移更大的一侧：原装摇杆回中时的微小偏移不会覆盖键盘方向键。
+    int64_t host = (int64_t)host_x * host_x + (int64_t)host_y * host_y;
+    int64_t dev = (int64_t)s.stick_x * s.stick_x + (int64_t)s.stick_y * s.stick_y;
+    if (dev > host) {
+        *x = s.stick_x;
+        *y = s.stick_y;
+    }
+}

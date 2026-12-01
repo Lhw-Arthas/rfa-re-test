@@ -15,10 +15,11 @@
 //   cmd 12 DisableJoyPollingReceiveMode(BusHandle)
 //   cmd 14 SetStatusManagerType(u32)
 //
-// 本实现不依赖真实蓝牙：BusHandle 由服务按 (player_number, bus_type) 分配；Initialize 后
-// 立即报告“已连接”；SendCommandAsync/GetSendCommandAsynceResult 按 pineapple-src/ring_controller.cpp
-// 的命令表返回固件版本、设备 ID、标定值、计数等静态回复；JoyPolling 的 transfer memory
-// 填入合法 JoyEnableSixAxisDataAccessor + RingConData(idle=2280)，游戏不会因为空数据卡死。
+// 本实现即使没有真实蓝牙也能完成握手：BusHandle 由服务按 (player_number, bus_type) 分配；
+// Initialize 后立即报告“已连接”；SendCommandAsync/GetSendCommandAsynceResult 按
+// pineapple-src/ring_controller.cpp 的命令表返回固件版本、设备 ID、标定值、计数等静态回复。
+// JoyPolling 的 transfer memory 由 8 ms 后台线程持续追加样本：原装蓝牙 Ring-Con 在线时
+// 写入真实挤压/拉开力度，否则写 idle=2280，游戏不会因为空数据或采样号不前进而卡死。
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,11 +28,20 @@
 #include "host.h"
 #include "ipc.h"
 #include "platform/platform.h"
+#include "ringcon_hid.h"   // 原装蓝牙 Ring-Con 的实时压力值
 
 #define HIDBUS_SHARED_SIZE 0x1000u
 #define HIDBUS_MAX_DEVICES 0x13u
 #define HIDBUS_ENTRY_SIZE 0x80u
 #define HIDBUS_DEVICE_ID_RINGCON 0x20u
+
+// Ring-Con 轮询数据（RingConData.data）的数值约定：
+// 游戏把 transfer memory 里的值当作“设备原始压力值”，并用 hidbus 命令回复里的
+// 标定（静止约 2280、有效行程约 ±2500）解释它。原生驱动给出的是 -1..1 的归一化
+// 力度，这里映射回 2280 ± 2500，与 pineapple ring_controller.cpp 的
+// RingController::GetSensorValue（idle_value=2280、range=2500）完全一致。
+#define RINGCON_IDLE_VALUE 2280
+#define RINGCON_RANGE 2500
 
 // pineapples-src ring_controller.cpp 的命令码（小端 u32）。
 enum {
@@ -55,8 +65,13 @@ typedef struct {
     uint8_t polling;         // EnableJoyPollingReceiveMode
     uint8_t reserved;
     uint32_t polling_mode;   // JoyPollingMode
-    uint64_t tmem_addr;      // transfer memory 的 guest 可见地址
+    uint64_t tmem_addr;      // transfer memory 的原始 guest 地址（tm->addr）
     uint64_t tmem_size;
+    // 《健身环大冒险》适配：客户端传入的 transfer memory 对象。本运行时的映射是
+    // “复制到客户端地址”，tm->mapped_addr 才是 guest 真正读的那份；后台 8 ms
+    // 采样线程在每次写入前读取它。客户端在轮询期间会一直持有这个句柄，因此指针
+    // 在 polling 置位期间有效（与 audren 保存 tm 指针的做法相同）。
+    IpcTransferMemory *tmem;
     uint32_t command;        // 最近一次 Ring-Con 命令
     uint8_t reply[64];
     uint32_t reply_size;
@@ -69,6 +84,11 @@ static PlatMutex g_lock = PLAT_MUTEX_INIT;
 
 static void poke32(uint8_t *p, uint32_t off, uint32_t v) { memcpy(p + off, &v, 4); }
 static void poke64(uint8_t *p, uint32_t off, uint64_t v) { memcpy(p + off, &v, 8); }
+static uint64_t peek64(const uint8_t *p, uint32_t off) {
+    uint64_t v;
+    memcpy(&v, p + off, 8);
+    return v;
+}
 
 // BusHandle 位域（与 yuzu hidbus.h 一致）：abstracted_pad_id:0..31, internal_index:32..39,
 // player_number:40..47, bus_type_id:48..55, is_valid:56。
@@ -300,10 +320,40 @@ static void make_ringcon_reply(HidbusSlot *slot) {
 //   JoyEnableSixAxisPollingEntry:  sampling_number@0x00, data[8]@0x08, out_size@0x10,
 //                                  polling_data.sampling_number@0x18
 // yuzu 每 15 ms 写一条新样本，并让 latest_entry 在 0..9 轮转（total_entries=10）。
-// 本实现没有真实蓝牙数据源，一次性把 0..9 号条目填成同一份 idle RingConData
-// （sampling_number 依次 1..10），latest_entry=9、total_entries=10：客户端首次读取
-// 就是一份完整合法的历史缓冲，不会因为空条目/0 长度而卡死。
-// RingConData：status=0(Valid)，force=2280(0x08E8，小端 E8 08)，尾部 2 字节 padding。
+// Enable 时先填满 0..9 号条目（sampling_number 1..10，latest_entry=9），保证客户端
+// 第一次读取就是完整合法的历史缓冲；之后由 8 ms 后台线程持续追加真实 Ring-Con 力度。
+//
+// 读取当前 Ring-Con 力度并映射到设备原始值轴：
+//   normalized -1..1 -> idle(2280) ± range(2500)。
+// 没有物理 Ring-Con（还没连上/拔掉）时返回 idle 值，保证游戏每 8 ms 仍能拿到
+// sampling_number 递增的合法样本（否则 SDK 会以为轮询停了）。
+static int16_t ringcon_poll_value(int16_t *raw_out, float *norm_out, int *have_out) {
+    int16_t raw = 0;
+    float norm = 0.0f;
+    int have = ringcon_hid_force(&raw, &norm);
+    if (raw_out) *raw_out = raw;
+    if (norm_out) *norm_out = norm;
+    if (have_out) *have_out = have;
+
+    int32_t v = RINGCON_IDLE_VALUE;
+    if (have) {
+        float scaled = norm * (float)RINGCON_RANGE;
+        v += (int32_t)(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
+    }
+    if (v < -32768) v = -32768;
+    if (v > 32767) v = 32767;
+    return (int16_t)v;
+}
+
+// 把 8 字节 RingConData{status=0(Valid), data=s16, padding} 写进条目。
+static void store_ringcon_data(uint8_t *entry, int16_t force) {
+    uint16_t uf = (uint16_t)force;
+    uint8_t data[8] = {0, 0, 0, 0, (uint8_t)(uf & 0xFF), (uint8_t)(uf >> 8), 0, 0};
+    memcpy(entry + 0x08, data, sizeof data);   // polling_data.data
+    entry[0x10] = 8;                           // out_size = sizeof(RingConData)
+}
+
+// RingConData：status=0(Valid)，force 取当前物理值；尾部 2 字节 padding。
 static void fill_polling_data(uint64_t addr, uint64_t size) {
     if (!addr || size < 0x190) return;
     if (!plat_mem_readable(addr, 0x190)) return;
@@ -312,19 +362,106 @@ static void fill_polling_data(uint64_t addr, uint64_t size) {
     poke32(p, 0x00, 0);            // DataAccessorHeader.result = Success
     poke64(p, 0x20, 9);            // latest_entry：指向最后写入的条目
     poke64(p, 0x28, 10);           // total_entries：与 yuzu 一致（条目数组共 11 个）
+    int16_t force = ringcon_poll_value(NULL, NULL, NULL);
     for (unsigned i = 0; i < 10; i++) {
         uint8_t *e = p + 0x30 + i * 0x20;   // JoyEnableSixAxisPollingEntry
         uint64_t sample = i + 1;
         poke64(e, 0x00, sample);            // entry.sampling_number
-        memcpy(e + 0x08, (const uint8_t[]){0x00, 0x00, 0x00, 0x00, 0xe8, 0x08, 0x00, 0x00}, 8);
-        e[0x10] = 8;                        // out_size = sizeof(RingConData)
+        store_ringcon_data(e, force);
         poke64(e, 0x18, sample);            // polling_data.sampling_number
     }
+}
+
+// 《健身环大冒险》适配：JoyPolling 实时写入。
+//
+// 游戏/SDK 在 EnableJoyPollingReceiveMode 之后按 JoyEnableSixAxisDataAccessor 的
+// ring LIFO 读样本：header.latest_entry 指向最新条目，条目 = 0x20 字节
+// （sampling_number, RingConData[8], out_size, pad, polling sampling_number）。
+// 这里严格按 pineapple hidbus_base.h / ring_controller.cpp OnUpdate 的顺序：
+//   1) 先写 next 条目的内容（sampling_number 取上一条 + 1）；
+//   2) 内存屏障；
+//   3) 最后发布 header.latest_entry，保证 guest 不会读到半写入的条目。
+static void hidbus_poll_write(HidbusSlot *slot) {
+    uint64_t dst = slot->tmem_addr;
+    if (slot->tmem) {
+        uint64_t mapped = __atomic_load_n(&slot->tmem->mapped_addr, __ATOMIC_RELAXED);
+        if (mapped) dst = mapped;
+    }
+    if (!dst || slot->tmem_size < 0x190 || !plat_mem_readable(dst, 0x190)) return;
+    uint8_t *p = (uint8_t *)(uintptr_t)dst;
+
+    uint64_t latest = peek64(p, 0x20);
+    if (latest >= 11) latest = 0;               // 越界/未初始化：从头开始
+    uint64_t next = (latest + 1) % 10;
+    uint64_t sampling = peek64(p, 0x30 + latest * 0x20) + 1;
+    if (!sampling) sampling = 1;
+
+    int16_t raw = 0;
+    float norm = 0.0f;
+    int have = 0;
+    int16_t force = ringcon_poll_value(&raw, &norm, &have);
+
+    uint8_t *e = p + 0x30 + next * 0x20;
+    poke64(e, 0x00, sampling);                  // entry.sampling_number
+    store_ringcon_data(e, force);
+    poke64(e, 0x18, sampling);                  // polling_data.sampling_number
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    poke64(p, 0x20, next);                      // 最后发布 latest_entry
+    poke64(p, 0x28, 10);                        // total_entries（10 条有效条目）
+
+    // 日志：物理数据第一次进入轮询缓冲时打印一条汇总，之后前 8 个物理样本各打印一条，
+    // 便于用户确认挤压/拉开确实被采集到了；没有物理设备时只提示一次 idle 兜底。
+    static volatile int32_t physical_announced, physical_logs, idle_announced;
+    if (have) {
+        if (!plat_xchg32(&physical_announced, 1))
+            rt_log("[HLE_INFO] hidbus: live Ring-Con polling now uses native Bluetooth force data "
+                   "(raw=%d normalized=%.2f -> polling value=%d)", raw, (double)norm, force);
+        if (plat_xadd32(&physical_logs, 1) < 8)
+            rt_log("[RingCon] polling sample: raw=%d normalized=%.2f value=%d sampling=%llu", raw,
+                   (double)norm, force, (unsigned long long)sampling);
+    } else if (!plat_xchg32(&idle_announced, 1)) {
+        rt_log("[HLE_INFO] hidbus: JoyPolling writer running without native Ring-Con force; "
+               "writing idle %d until the device connects", RINGCON_IDLE_VALUE);
+    }
+}
+
+// 后台写入线程：约 125 Hz（8 ms）。yuzu 的 RingController::OnUpdate 约 15 ms 一次，
+// 这里取更快的一档，让挤压/拉开的力度延迟低于一帧。所有 slot 都共用这一个线程，
+// 没有设备/没有启用轮询时是空转。
+static void hidbus_polling_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        plat_wait_ns(8000000ull);
+        plat_mutex_lock(&g_lock);
+        for (unsigned i = 0; i < HIDBUS_MAX_DEVICES; i++) {
+            HidbusSlot *s = &g_slots[i];
+            if (!s->handle || !s->polling || !s->tmem_addr) continue;
+            // 只有 JoyEnableSixAxisDataAccessor 的布局在下面处理；其它轮询模式保留静态数据。
+            if (s->polling_mode != 0) continue;
+            hidbus_poll_write(s);
+        }
+        plat_mutex_unlock(&g_lock);
+    }
+}
+
+static volatile int32_t g_poll_thread_started;
+
+static void hidbus_start_polling_thread(void) {
+    if (plat_xchg32(&g_poll_thread_started, 1)) return;
+    if (!plat_thread_spawn(hidbus_polling_main, NULL, "hidbus-poll", 0)) {
+        rt_log("[HLE_WARN] hidbus: cannot start the JoyPolling writer thread; polling data stays static");
+        return;
+    }
+    rt_log("[HLE_INFO] hidbus: JoyPolling writer thread started (8 ms; RingConData follows the native "
+           "Ring-Con force when connected)");
 }
 
 // --- 命令处理 -----------------------------------------------------------------------------
 void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
     (void)s;
+    // 《健身环大冒险》适配：hidbus 服务一被打开就开始枚举原装蓝牙 Joy-Con，
+    // 让 Ring-Con 在游戏的连接检测开始前就有足够时间完成 MCU 初始化。
+    ringcon_hid_start();
     switch (rq->cmd) {
     case 1: {   // GetBusHandle(NpadIdType, BusType)
         uint32_t npad = 0;
@@ -385,6 +522,9 @@ void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
             slot->initialized = 0;
             slot->enabled = 0;
             slot->polling = 0;
+            slot->tmem = NULL;
+            slot->tmem_addr = 0;
+            slot->tmem_size = 0;
             if (slot->event_w) {
                 kern_handle_close(slot->event_w);
                 slot->event_w = 0;
@@ -500,14 +640,22 @@ void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
         HidbusSlot *slot = slot_for_handle(h);
         uint32_t handle = rq->ncopy ? rq->copy[0] : (rq->nmove ? rq->move[0] : 0);
         IpcTransferMemory *tm = handle ? kern_handle_get(handle, KERN_TMEM) : NULL;
+        // 除了在 Enable 时写一份完整初始缓冲，还要启动 8 ms 后台线程持续更新
+        // latest_entry / sampling_number 并把真实 Ring-Con 力度写进去。
+        hidbus_start_polling_thread();
         if (slot) {
             plat_mutex_lock(&g_lock);
             slot->polling = 1;
             slot->polling_mode = mode;
+            slot->tmem = tm;
             slot->tmem_addr = tm ? tm->addr : 0;
             slot->tmem_size = tm ? tm->size : tmem_size;
             update_entry(slot, handle_slot(h));
-            if (slot->tmem_addr) fill_polling_data(slot->tmem_addr, slot->tmem_size);
+            if (slot->tmem_addr) {
+                // 客户端可能在 Enable 之前就已经映射好了；优先写它真正读的那份副本。
+                uint64_t mapped = tm ? __atomic_load_n(&tm->mapped_addr, __ATOMIC_RELAXED) : 0;
+                fill_polling_data(mapped ? mapped : slot->tmem_addr, slot->tmem_size);
+            }
             plat_mutex_unlock(&g_lock);
         }
         rt_log("[HLE_INFO] hidbus: EnableJoyPollingReceiveMode(size=%u, mode=%u, handle=%#llx, tmem=%#llx+%#llx)",

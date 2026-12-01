@@ -17,6 +17,7 @@
 #include "ipc.h"      // hid_probe_controller_query：颜色查询的帧链/虚表探针
 #include "ov.h"
 #include "platform/platform.h"
+#include "ringcon_hid.h"   // 原装蓝牙 Joy-Con (L)/(R) 的按键/摇杆/六轴
 
 typedef struct { int64_t sampling; uint64_t buttons; int32_t lx, ly, rx, ry; uint32_t attributes, pad; } NpadState;
 typedef struct { int64_t sampling; int32_t x, y, dx, dy, wx, wy; uint32_t buttons, attributes; } MouseState;
@@ -178,8 +179,10 @@ static void ov_controller_color(Cpu *c) {
 // 《健身环大冒险》适配：Ring-Con 拆分下游戏会分别请求
 //   GetNpadStates<NpadJoyRightState>(id=0) -> JoyRight(0x10)（右手/Ring-Con）
 //   GetNpadStates<NpadJoyDualState>(id=1)  -> JoyDual(0x4) 左半（左手/腿部固定带）
-// 两者都返回同一个宿主“虚拟手柄”的合并按键/摇杆（方向键在左手、A/B/R/ZR 在右手，
-// 但复制到两条状态里，保证游戏轮询哪一边都能立即响应）。属性按侧设置连接位；
+// 之前两者返回同一个宿主“虚拟手柄”的合并按键/摇杆；现在如果原装蓝牙 Joy-Con
+// 在线，就按物理侧拆分：Player1 只拿右手柄的按键/右摇杆（Ring-Con 侧），
+// Player2 只拿左手柄的按键/左摇杆（腿部固定带侧）。键盘/普通手柄仍然合并进去
+// 作为兜底（按键 OR、摇杆取偏移更大的一侧）。属性按侧设置连接位；
 // Player2 的 JoyDual 只带左连接位（0x05），与共享内存里的 JoyDual 左半一致。
 static void npad_states(Cpu *c, uint32_t want) {
     NpadState *out = arg_p(c, 0);
@@ -215,7 +218,37 @@ static void npad_states(Cpu *c, uint32_t want) {
         } else if (want == STYLE_JOY_RIGHT) {
             s.attributes |= ATTR_RIGHT_CONNECTED;                          // 0x11
         }
-        input_poll(&s.buttons, &s.lx, &s.ly, &s.rx, &s.ry);
+        // 《健身环大冒险》适配：原装蓝牙 Joy-Con 在线时按“物理侧”拆分输入：
+        //   Ring-Con 拆分下 id=0 是右手柄（Player1/JoyRight），只取右手物理数据；
+        //   id=1 是左手柄（Player2/JoyDual 左半），只取左手物理数据。
+        // 其它模式（Dual/Handheld/FullKey）把左右两侧合并到同一份状态。
+        // 键盘/普通手柄仍作为兜底：按键 OR，摇杆取偏移更大的一侧。
+        uint64_t hostb = 0;
+        int32_t hlx = 0, hly = 0, hrx = 0, hry = 0;
+        input_poll(&hostb, &hlx, &hly, &hrx, &hry);
+        if (split && id == 0) {
+            uint64_t b = 0;
+            int32_t x = hrx, y = hry;
+            ringcon_hid_merge_side(RINGCON_SIDE_RIGHT, hostb, hrx, hry, &b, &x, &y);
+            s.buttons = b;
+            s.lx = 0; s.ly = 0;               // JoyRight 单手柄没有左摇杆
+            s.rx = x; s.ry = y;
+        } else if (split && id == 1) {
+            uint64_t b = 0;
+            int32_t x = hlx, y = hly;
+            ringcon_hid_merge_side(RINGCON_SIDE_LEFT, hostb, hlx, hly, &b, &x, &y);
+            s.buttons = b;
+            s.lx = x; s.ly = y;               // Player2 的 JoyDual 左半只有左摇杆
+            s.rx = 0; s.ry = 0;
+        } else {
+            uint64_t lb = 0, rb = 0;
+            int32_t lx = hlx, ly = hly, rx = hrx, ry = hry;
+            ringcon_hid_merge_side(RINGCON_SIDE_LEFT, hostb, hlx, hly, &lb, &lx, &ly);
+            ringcon_hid_merge_side(RINGCON_SIDE_RIGHT, hostb, hrx, hry, &rb, &rx, &ry);
+            s.buttons = lb | rb;              // 两侧按键都保留
+            s.lx = lx; s.ly = ly;
+            s.rx = rx; s.ry = ry;
+        }
     }
     static volatile int32_t split_logs;
     if (live && split && (want == STYLE_JOY_DUAL || want == STYLE_JOY_LEFT || want == STYLE_JOY_RIGHT) &&
@@ -650,6 +683,29 @@ static int six_axis_side(const uint32_t *h, const char *fn) {
 }
 static int six_side_index(int side) { return side == 1 ? 1 : 0; }
 
+// 《健身环大冒险》适配：六轴 handle 应该取哪一侧的原装 Joy-Con。
+// handle 的 byte0 是 style index、byte1 是 NpadId、byte2 是“设备序号”。
+// handle_side 对 JoyDual 的 byte2 有“0=左、1=右”的语义（Dual 一对 Joy-Con 的两个
+// 传感器），但在 Ring-Con 拆分下 Player2 是 JoyDual 的**左半**，它的两个传感器
+// handle（0x105/0x10105）都应落到左手柄，不能因为 byte2=1 就取右手柄（那是 Ring-Con）。
+static int six_native_side(uint32_t handle, int side) {
+    uint32_t style = handle & 0xffu, id = (handle >> 8) & 0xffu;
+    if (hid_npad_split_active()) {
+        if (style == STYLE_INDEX_JOY_RIGHT) return RINGCON_SIDE_RIGHT;
+        if (style == STYLE_INDEX_JOY_LEFT) return RINGCON_SIDE_LEFT;
+        if (style == STYLE_INDEX_JOY_DUAL) {
+            // Player2 是 JoyDual 左半：两个设备序号的传感器都属于左手柄。
+            // Player1 若还拿着拆分前的旧 JoyDual handle，则按 byte2（0 左 / 1 右）分开。
+            if (id == 1) return RINGCON_SIDE_LEFT;
+            return ((handle >> 16) & 0x1u) ? RINGCON_SIDE_RIGHT : RINGCON_SIDE_LEFT;
+        }
+        if (style == STYLE_INDEX_FULL_KEY) return id == 1 ? RINGCON_SIDE_LEFT : -1;
+    }
+    if (side == 0) return RINGCON_SIDE_LEFT;
+    if (side == 1) return RINGCON_SIDE_RIGHT;
+    return -1;   // FullKey/Handheld：先试右手柄，再试左手柄
+}
+
 // Result detail::StartSixAxisSensor(const SixAxisSensorHandle &): angle and direction start over
 static void ov_six_start(Cpu *c) {
     const uint32_t *h = arg_p(c, 0);
@@ -665,6 +721,11 @@ static void ov_six_start(Cpu *c) {
         } else {
             plat_xchg32(&six_running[side], 1);
         }
+        // 原装 Joy-Con 与 SDL 手柄各有一套融合器；启动传感器时把对应侧的姿态清零，
+        // 保证角度从这一帧重新开始积分（与 motion_restart(motion_global()) 的语义一致）。
+        if (side == 0) ringcon_hid_motion_restart(RINGCON_SIDE_LEFT);
+        else if (side == 1) ringcon_hid_motion_restart(RINGCON_SIDE_RIGHT);
+        else ringcon_hid_motion_restart(-1);
         motion_restart(motion_global());
         input_motion_start();
     }
@@ -691,8 +752,24 @@ static int six_fill(MotionState *s, int max, const uint32_t *h, const char *fn) 
     if (!s) rt_fatal("nn::hid::detail::%s: null output", fn);
     int side = six_axis_side(h, fn);
     int running = side >= 0 && __atomic_load_n(&six_running[six_side_index(side)], __ATOMIC_RELAXED);
-    int live = running && input_motion_enabled();
-    int n = live ? motion_read(motion_global(), s, max, kern_now_ns()) : 0;
+    uint64_t now = kern_now_ns();
+    // 《健身环大冒险》适配：优先使用原装蓝牙 Joy-Con 自己的六轴融合器：
+    //   side 0（左/腿部固定带）-> 左手柄，side 1（右/Ring-Con）-> 右手柄，
+    //   side 2（FullKey/Handheld）先试右手柄，没有再试左手柄。
+    // 原装手柄没有在线时（ringcon_hid_motion_read 返回 0），回退到 SDL 手柄的全局融合器。
+    int n = 0;
+    if (running) {
+        int native = six_native_side(*h, side);
+        if (native >= 0) n = ringcon_hid_motion_read(native, s, max, now);
+        if (!n) {
+            // Ring-Con 拆分下若另一侧还没上线，给出 0 让下面回退到全局融合器；
+            // FullKey/Handheld（-1）先试右手柄再试左手柄。
+            int first = side == 0 ? RINGCON_SIDE_LEFT : RINGCON_SIDE_RIGHT;
+            n = ringcon_hid_motion_read(first, s, max, now);
+            if (!n && side == 2) n = ringcon_hid_motion_read(RINGCON_SIDE_LEFT, s, max, now);
+        }
+    }
+    if (!n && running && input_motion_enabled()) n = motion_read(motion_global(), s, max, now);
     if (!n) {
         static const MotionState rest = {.acc = {0, 0, -1}, .dir = {1, 0, 0, 0, 1, 0, 0, 0, 1}};
         for (int i = 0; i < max; i++) s[i] = rest;

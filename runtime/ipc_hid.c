@@ -76,6 +76,7 @@
 #include "ipc.h"
 #include "ov.h"       // ov_handheld()：把当前运行模式（docked/handheld）映射成 Npad 样式
 #include "platform/platform.h"
+#include "ringcon_hid.h"   // 原装蓝牙 Joy-Con (L)/(R) 的按键/摇杆
 
 #define HID_SHARED_SIZE 0x40000u   // nn::hid::detail::SharedMemoryFormat（yuzu 静态断言 0x40000）
 #define HID_PERM_RW 3u
@@ -553,18 +554,30 @@ static void hid_lifo_write_sample(uint8_t *lifo, uint64_t buttons, int32_t lx, i
 
 // 《健身环大冒险》适配：把宿主输入写进 Guest 共享内存 Lifo。
 //   handheld    ：只写 Handheld 条目；
-//   Single 拆分 ：同时写 Player1 JoyRight 和 Player2 JoyDual(左半) 两条 Lifo。宿主
-//                 只有一个“合并后的虚拟手柄”，所以两条 Lifo 写同一份按键/摇杆数据；
-//                 这样游戏轮询右手的 Player1（Ring-Con）或左手的 Player2 都能立即
-//                 看到按键（方向键/摇杆在左手，A/B/R/ZR 在右手，菜单/连接界面不会漏输入）；
-//   Dual        ：写 Player1 JoyDual。
+//   Single 拆分 ：同时写 Player1 JoyRight 和 Player2 JoyDual(左半) 两条 Lifo。
+//                 原装蓝牙 Joy-Con 在线时按物理侧分开：Player1 只拿右手柄的按键/右摇杆
+//                 （Ring-Con 侧），Player2 只拿左手柄的按键/左摇杆（腿部固定带侧）；
+//                 键盘/普通手柄作为兜底合并进两侧。这样游戏轮询哪一边都能立即看到输入，
+//                 而抬腿跑步（左）和按压/拉开健身环（右）不会被混成一套数据；
+//   Dual        ：写 Player1 JoyDual（左右手柄合并）。
 // 注意：NpadGenericState 本身不含六轴；六轴走 ov_input.c 的
-// detail::GetSixAxisSensorState/GetSixAxisSensorStates 覆盖，Single 模式下
-// handle 0x6 (JoyLeft) 与 0x10007 (JoyRight) 都返回同一份宿主运动数据。
+// detail::GetSixAxisSensorState/GetSixAxisSensorStates 覆盖，它再按 handle 的
+// style/id 选择原装左手柄或右手柄的独立 MotionFusion。
 static void hid_push_input_sample(void) {
-    uint64_t buttons = 0;
+    uint64_t hostb = 0;
     int32_t lx = 0, ly = 0, rx = 0, ry = 0;
-    input_poll(&buttons, &lx, &ly, &rx, &ry);   // 菜单打开时返回全 0，不会把菜单操作传给游戏
+    input_poll(&hostb, &lx, &ly, &rx, &ry);   // 菜单打开时返回全 0，不会把菜单操作传给游戏
+
+    // 《健身环大冒险》适配：把原装蓝牙 Joy-Con 的物理输入按左右侧分别合并。
+    //   lbtn/llx/lly = 键鼠/普通手柄 + 左手柄（腿部固定带）
+    //   rbtn/rrx/rry = 键鼠/普通手柄 + 右手柄（Ring-Con）
+    // 宿主按键同时出现在两侧（键盘菜单在 Split 的哪一半都能用）；摇杆取偏移更大的一侧。
+    uint64_t lbtn = 0, rbtn = 0;
+    int32_t llx = lx, lly = ly, rrx = rx, rry = ry;
+    ringcon_hid_merge_side(RINGCON_SIDE_LEFT, hostb, lx, ly, &lbtn, &llx, &lly);
+    ringcon_hid_merge_side(RINGCON_SIDE_RIGHT, hostb, rx, ry, &rbtn, &rrx, &rry);
+    uint64_t both = lbtn | rbtn;
+
     int handheld, split;
     plat_mutex_lock(&g_lock);
     uint8_t *p = g_hid.shared;
@@ -576,18 +589,20 @@ static void hid_push_input_sample(void) {
     split = !handheld && hid_split_active_locked();
     if (handheld) {
         uint8_t *e = hid_pad_entry(p, HID_NPAD_ID_HANDHELD);
-        hid_lifo_write_sample(e + HID_NPAD_HANDHELD_LIFO, buttons, lx, ly, rx, ry, HID_ATTR_CONNECTED);
+        hid_lifo_write_sample(e + HID_NPAD_HANDHELD_LIFO, both, llx, lly, rrx, rry, HID_ATTR_CONNECTED);
     } else if (split) {
         // Ring-Con 拆分：Player1 是右手单柄，Player2 是 JoyDual 左半。
+        // 物理输入也按侧分开：右手柄的按键/右摇杆只进 Player1，左手柄的按键/左摇杆只进 Player2，
+        // 这样抬腿跑步（左）和按压/拉开健身环（右）不会被合并成同一套数据。
         uint8_t *p1 = hid_pad_entry(p, HID_NPAD_ID_PLAYER1);
         uint8_t *p2 = hid_pad_entry(p, HID_NPAD_ID_PLAYER2);
-        hid_lifo_write_sample(p1 + HID_NPAD_JOY_RIGHT_LIFO, buttons, lx, ly, rx, ry, HID_ATTR_JOY_RIGHT);
+        hid_lifo_write_sample(p1 + HID_NPAD_JOY_RIGHT_LIFO, rbtn, 0, 0, rrx, rry, HID_ATTR_JOY_RIGHT);
         // JoyDual 样式下 SDK 读 JoyDual Lifo；同时刷新 JoyLeft Lifo 供旧 handle 回退。
-        hid_lifo_write_sample(p2 + HID_NPAD_JOY_DUAL_LIFO, buttons, lx, ly, rx, ry, HID_ATTR_JOY_LEFT);
-        hid_lifo_write_sample(p2 + HID_NPAD_JOY_LEFT_LIFO, buttons, lx, ly, rx, ry, HID_ATTR_JOY_LEFT);
+        hid_lifo_write_sample(p2 + HID_NPAD_JOY_DUAL_LIFO, lbtn, llx, lly, 0, 0, HID_ATTR_JOY_LEFT);
+        hid_lifo_write_sample(p2 + HID_NPAD_JOY_LEFT_LIFO, lbtn, llx, lly, 0, 0, HID_ATTR_JOY_LEFT);
     } else {
         uint8_t *e = hid_pad_entry(p, HID_NPAD_ID_PLAYER1);
-        hid_lifo_write_sample(e + HID_NPAD_JOY_DUAL_LIFO, buttons, lx, ly, rx, ry, HID_ATTR_JOY_DUAL);
+        hid_lifo_write_sample(e + HID_NPAD_JOY_DUAL_LIFO, both, llx, lly, rrx, rry, HID_ATTR_JOY_DUAL);
     }
     plat_mutex_unlock(&g_lock);
     const char *what = handheld ? "Handheld"
@@ -597,12 +612,12 @@ static void hid_push_input_sample(void) {
     static volatile int32_t first;
     if (!plat_xchg32(&first, 1))
         rt_log("[HLE_INFO] hid: live Npad Lifo sampling started (%s, buttons=%#llx)",
-               what, (unsigned long long)buttons);
+               what, (unsigned long long)both);
     // 前几次按键样本打印出来，确认键盘/手柄真的进入了 guest 共享内存（不打印每帧的空样本）。
     static volatile int32_t logs;
-    if (buttons && plat_xadd32(&logs, 1) < 16)
+    if (both && plat_xadd32(&logs, 1) < 16)
         rt_log("[HLE_INFO] hid: guest Npad sample buttons=%#llx stick L=(%d,%d) R=(%d,%d) (%s)",
-               (unsigned long long)buttons, lx, ly, rx, ry, what);
+               (unsigned long long)both, llx, lly, rrx, rry, what);
 }
 
 static void hid_input_main(void *arg) {
@@ -669,6 +684,9 @@ static void hid_on_mapped(void *ctx, uint64_t addr) {
     rt_log("[HLE_INFO] hid: client mapped HID shared memory at %#llx; service now reads/writes that copy",
            (unsigned long long)addr);
     // 映射完成后才能安全写入 guest 真正读取的那份副本；从这一刻开始周期性刷新 Npad Lifo。
+    // 同时启动原装蓝牙 Joy-Con 的枚举线程：hidbus/Ring-Con 的初始化在游戏稍后才会发生，
+    // 提前打开手柄可以让它赶在“连接健身环”检测之前完成 MCU 外部设备配置。
+    ringcon_hid_start();
     hid_start_input_thread();
 }
 

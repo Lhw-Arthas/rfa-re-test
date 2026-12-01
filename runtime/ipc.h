@@ -154,6 +154,11 @@ __attribute__((noreturn)) void ipc_unimplemented(const IpcSession *s, const IpcR
 // 非 NULL 时由 map_transfer_memory 在复制完成后调用 on_map(map_ctx, 客户端地址)。
 typedef struct {
     uint64_t addr, size;
+    // 《健身环大冒险》适配：客户端 svcMapTransferMemory / MapSharedMemory 把内容复制到的
+    // guest 地址（0 = 还没映射）。hidbus 的 JoyPolling 环形缓冲必须持续写“客户端真正读的
+    // 那一份”，而本运行时的映射是复制而非物理页别名；有了这个字段，服务端不用 on_map
+    // 回调也能在每次写入时选对目标。map_transfer_memory 用原子写发布。
+    uint64_t mapped_addr;
     uint32_t perm;
     void (*on_map)(void *ctx, uint64_t addr);
     void *map_ctx;
