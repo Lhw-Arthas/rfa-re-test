@@ -555,12 +555,13 @@ void input_poll_ui(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int
 //   - 原始掩码里为 0 但还没到截止时间的位：继续以 1 输出（只延长释放）；
 //   - 超时的位清 0。
 // 这不会制造“新的按下沿”：游戏看到的按下沿仍然只有一次，只是抬起晚了最多
-// 120 ms。实机反馈（2026-12-01）：安装指南视频播放/场景切换期间游戏轮询会临时
+// 200 ms。实机反馈（2026-12-01）：安装指南视频播放/场景切换期间游戏轮询会临时
 // 降频（测到过十几帧），60 ms 只覆盖 1 帧左右的这种轮询间隔，按 + 跳过视频仍会
-// 偶发漏读；延长到 120 ms（约 7~8 帧 @60 Hz）后，即使轮询掉到 15 Hz 也能覆盖
-// 至少一次采样，又不会让 UI 感觉“粘键”。
+// 偶发漏读；120 ms 仍不足以覆盖最差帧（frametime 里 370~443 ms 的转场帧）。
+// 200 ms 能覆盖约 11~12 帧 @60 Hz、也能跨过大多数转场卡顿，又比 Switch 自己的
+// 16 样本 @60 Hz 历史（约 266 ms）更短，不会让 UI 明显粘键。
 // 三个通道彼此独立，左右手柄的按键不会被错误地镜像到另一侧。
-#define INPUT_HOLD_NS 120000000ull   // 120 ms ≈ 7~8 帧 @60 Hz；覆盖视频/场景切换的低帧率轮询
+#define INPUT_HOLD_NS 200000000ull   // 200 ms；覆盖视频/场景切换的低帧率轮询与转场卡顿
 enum { INPUT_HOLD_CHANNELS = 3, INPUT_HOLD_BITS = 16 };
 static PlatMutex hold_lock = PLAT_MUTEX_INIT;
 static uint64_t hold_until_ns[INPUT_HOLD_CHANNELS][INPUT_HOLD_BITS];   // hold_lock 保护

@@ -1519,12 +1519,20 @@ static void hid_log_frame_chain(Cpu *c, const char *which) {
     }
 }
 
-// GetNpadControllerColor：最新日志里总共只有 8 次调用（第 583-586 行一组、第 714 帧
-// 前后一组），全部打印帧链，用来定位调用颜色的游戏函数。
+// GetNpadControllerColor：帧链只在启动后第一次调用时完整打印一次。
+//
+// 《健身环大冒险》适配（卡顿排查，2026-12-01 三份日志）：这条探针最初用于定位
+// 手柄确认界面的颜色查询崩溃。现在颜色已经由 ov_input.c 的 override 直接返回，
+// 探针只剩诊断价值；而每次调用会同步写 17 行 stderr（rt_log 是文件 + 非缓冲
+// stderr 双写），在跳过安装指南视频后的转场里恰好连续出现 4 次（64 行 I/O），
+// 与 frametime 里 370~443 ms 的最差帧完全重叠。这里只保留第一次的完整帧链，
+// 其余调用打印一行汇总，避免诊断本身放大转场卡顿。
 static void hid_log_color_caller(Cpu *c) {
     static volatile int32_t logs;
-    if (plat_xadd32(&logs, 1) >= 8) return;
-    hid_log_frame_chain(c, "GetNpadControllerColor");
+    int n = plat_xadd32(&logs, 1);
+    if (n == 0) hid_log_frame_chain(c, "GetNpadControllerColor");
+    else if (n < 8 && (n & 3) == 0)
+        rt_log("[HLE_INFO] hid: GetNpadControllerColor calls so far=%d (frame chains suppressed)", n + 1);
 }
 
 // 《健身环大冒险》适配：控制器查询探针的对外入口（声明见 ipc.h）。
@@ -1554,7 +1562,10 @@ static volatile int32_t g_hidbus_obs_logs;
 
 static int hidbus_obs_begin(const char *which, Cpu *c) {
     int n = plat_xadd32(&g_hidbus_obs_logs, 1);
-    if (n >= 16) return 0;
+    // 帧链最多打印前 4 次（每次 17 行同步 stderr 写）。Ring-Con 初始化会连续调用
+    // GetBusHandle/Initialize/Finalize，且第二次初始化正好发生在跳过安装指南视频的
+    // 转场里；限制次数可避免诊断 I/O 叠加到转场的最差帧上（详见 hid_log_color_caller）。
+    if (n >= 4) return 0;
     hid_log_frame_chain(c, which);
     return 1;
 }

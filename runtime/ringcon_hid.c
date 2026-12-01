@@ -104,7 +104,9 @@
 //      且三轴原始 |gyro| < 0.025 rev/s；
 //   2) 零偏估计：静止时 gyro_bias[i] += alpha*(gyro[i]-gyro_bias[i])；初始收敛用
 //      alpha=0.10，收敛后用 0.02（约 1 s 时间常数）持续跟踪温漂；
-//   3) 去偏 + 死区：交给 motion_feed 之前减去 gyro_bias，残余 |g| < 0.008 rev/s 归零；
+//   3) 去偏 + 静止噪声底：交给 motion_feed 之前减去 gyro_bias；三轴残余都小于
+//      0.008 rev/s（确实静止）时输出 ±0.010 rev/s 的零均值噪声底，而不是精确 0
+//      （原因见下方 RINGCON_GYRO_NOISE_RPS 的说明）；
 //   4) 首次收敛时对该侧重置一次 MotionFusion：angle 从 0 重新积分、dir 按当前重力
 //      重新对齐，把启动阶段累积的漂移清零（之后不再重复重启）。
 #define RINGCON_GYRO_REST_RPS 0.025f    // 静止判定的原始角速度上限（rev/s）
@@ -112,6 +114,20 @@
 #define RINGCON_ACC_REST_DG 0.015f      // 静止判定的相邻加速度差上限（g）
 #define RINGCON_ACC_REST_BAND 0.20f     // 静止判定的 | |acc|-1g | 上限（g）
 #define RINGCON_GYRO_BIAS_SAMPLES 40    // 连续静止多少条报告后认为零偏收敛
+// 《健身环大冒险》适配：静止时发布给游戏的陀螺仪噪声底（rev/s，约 3.6°/s）。
+//
+// 为什么需要它（IDA 9.5 反编译 main.i64 + 三份实机日志 2026-12-01 联合核对）：
+// 安装指南“把左手 Joy-Con 固定在左大腿固定带上”页 = LegConSlow 的静立标定。
+// 该页每帧要求游戏自己的运动量（sub_71000F2660：最近 30 帧 |Δgyro| 之和 ×4，
+// docked 分支读记录体的 +0x18/+0x1C/+0x20）大于 5.0，满足才把进度 +1，
+// 满 300 帧（约 5 s）才通过。真实 Joy-Con 静止时陀螺仪自带 0.002~0.01 rev/s
+// 的传感器噪声，而我们的“去偏 + 死区”把它清成了精确 0，于是该指标恒为 0：
+//   - 第 1 份日志（xc3.2，垂直启动）：原始噪声偶尔超过死区，指标非 0，自动通过；
+//   - 第 2/3 份日志（xc3.1 / xc3，水平启动后再竖直绑腿）：陀螺仪几乎全是 0，
+//     扫描号/加速度都正常但页面永远不推进。
+// 这里在“确实静止”时输出 ±RINGCON_GYRO_NOISE_RPS 的确定性伪随机抖动（均值 0），
+// 复现真实传感器噪声；运动时仍使用去偏后的真实角速度。
+#define RINGCON_GYRO_NOISE_RPS 0.010f
 
 // 每 0x30 报告解析一次六轴，但只在有报告时更新融合；60 Hz 足够游戏使用。
 
@@ -148,6 +164,18 @@ typedef struct {
 
     int ring_enabled;               // 右手柄：Ring-Con 外部设备轮询已成功配置
     uint64_t next_ring_try_ns;      // 还没检测到 Ring-Con 时的下一次重试时间
+
+    // 《健身环大冒险》适配：Ring-Con MCU 会话状态（详见 ring_setup 的说明）。
+    //   mcu_ready     ：0x22/0x21 已经成功；之后的重试只查询 0x59，不再反复复位 MCU；
+    //   ring_fail_run ：连续多少轮 ring_setup 没找到设备（达到 6 轮后重新初始化 MCU）；
+    //   noise_seed    ：静止噪声底的伪随机种子（每侧独立，重连时重新播种）；
+    //   noise_logged  ：噪声底日志只打印一次；
+    //   other_reply_logs：等待目标子命令回复期间收到的“其它 0x21 echo”诊断次数。
+    int mcu_ready;
+    int ring_fail_run;
+    uint64_t noise_seed;
+    int noise_logged;
+    int other_reply_logs;
 } JoyDev;
 
 // 一侧的最新输入快照，受 g_lock 保护。
@@ -175,6 +203,11 @@ static volatile int32_t g_logged_pair, g_logged_pair_ring;
 
 static const char *side_name(int side) { return side == RINGCON_SIDE_LEFT ? "Left" : "Right"; }
 static uint16_t side_pid(int side) { return side == RINGCON_SIDE_LEFT ? JOYCON_L_PID : JOYCON_R_PID; }
+
+// 0x30 报告解析（定义在文件后面）。send_sub_n / pump_reports 在等待子命令回复、
+// 等待 MCU 稳定的窗口里也要把收到的 0x30 按键/六轴/压力报告正常发布出去，
+// 否则这些窗口里的输入会被整段丢弃（实机表现为吞键、力度冻结）。
+static void handle_report(JoyDev *d, const uint8_t *buf, int n);
 
 // 小端 s16 读取（报告缓冲区未对齐，不能用 *(int16_t*)）。
 static int16_t rd16(const uint8_t *p) {
@@ -269,9 +302,9 @@ static const uint8_t *trim_report(const uint8_t *r, int *len) {
 //   吃光，于是 0x5C/0x5A 永远判失败，Ring-Con 轮询无法激活（force@39..40 一直
 //   还是 IMU 的原始值）。
 //   现在改为绝对截止时间：
-//     - 截止前收到的 0x30 帧直接丢弃，不消耗等待预算；
+//     - 截止前收到的 0x30 帧照常解析并发布（不消耗等待预算，也不再丢输入）；
 //     - 只要在截止前收到“0x21 + 回显子命令号”的帧就算成功；
-//     - 为防止异常设备无限刷帧，累计丢弃 tries*32 帧后提前放弃。
+//     - 为防止异常设备无限刷帧，累计处理 tries*32 帧后提前放弃。
 static int send_sub_n(JoyDev *d, uint8_t sub, const uint8_t *data, unsigned n,
                       uint8_t *reply, unsigned reply_cap, int tries) {
     if (n > 0x26 || d->out_len > sizeof d->out_buf || d->in_len > sizeof d->in_buf) return 0;
@@ -291,7 +324,7 @@ static int send_sub_n(JoyDev *d, uint8_t sub, const uint8_t *data, unsigned n,
     if (tries < 1) tries = 1;
     const uint64_t deadline = kern_now_ns() + (uint64_t)tries * 100000000ull;  // 100 ms × tries
     int dropped = 0;
-    const int max_dropped = tries * 32;   // 0x30 报告最多丢这么多帧，防止异常设备占死线程
+    const int max_dropped = tries * 32;   // 最多处理这么多条非目标报告，防止异常设备占死线程
     for (;;) {
         uint64_t now = kern_now_ns();
         if (now >= deadline) break;
@@ -312,7 +345,18 @@ static int send_sub_n(JoyDev *d, uint8_t sub, const uint8_t *data, unsigned n,
             }
             return 1;
         }
-        // 不是目标回复（通常是 0x30 六轴/按键报告）：丢弃并继续等。
+        // 不是目标回复：0x30 是正常的按键/六轴报告，必须照常解析并发布，不能丢。
+        // 旧实现直接丢弃，导致 Ring-Con MCU 握手/校准（每次可能持续数百毫秒到
+        // 数秒）期间右手柄的按键、体感和 Ring-Con 力度全部冻结——实机反馈的
+        // “吞键”以及推压无响应有一部分就来自这里。0x21 但不是目标子命令时打印
+        // 前 4 次 echo，便于区分“设备回了别的命令”与“设备完全没回”。
+        if (len >= 0x28 && r[0] == 0x30) {
+            handle_report(d, r, len);
+        } else if (len >= 0x10 && r[0] == 0x21 && d->other_reply_logs < 4) {
+            d->other_reply_logs++;
+            rt_log("[RingCon] %s: 0x21 reply echo=0x%02x while waiting for 0x%02x (%d bytes)",
+                   side_name(d->side), r[0x0E], sub, len);
+        }
         if (++dropped > max_dropped) break;
     }
     return 0;
@@ -323,6 +367,25 @@ static int send_sub_n(JoyDev *d, uint8_t sub, const uint8_t *data, unsigned n,
 static int send_sub(JoyDev *d, uint8_t sub, const uint8_t *data, unsigned n,
                     uint8_t *reply, unsigned reply_cap) {
     return send_sub_n(d, sub, data, n, reply, reply_cap, 10);
+}
+
+// MCU 上电/配置后的稳定等待（原来是纯 plat_wait_ns）同样要持续读取 0x30 报告，
+// 否则这 140 ms 里的按键/体感也会丢。这里只解析报告，不发送任何命令；读超时
+// 用 1~10 ms 的小片，保证总时长贴近请求值。
+static void pump_reports(JoyDev *d, uint64_t ns) {
+    uint64_t end = kern_now_ns() + ns;
+    for (;;) {
+        uint64_t now = kern_now_ns();
+        if (now >= end) return;
+        uint64_t left_ms = (end - now) / 1000000ull;
+        DWORD wait_ms = left_ms < 1 ? 1 : left_ms > 10 ? 10 : (DWORD)left_ms;
+        int got = dev_read(d, d->in_buf, d->in_len, wait_ms);
+        if (got < 0) return;   // 设备断开：交给调用者按失败处理
+        if (got <= 0) continue;
+        int len = got;
+        const uint8_t *r = trim_report(d->in_buf, &len);
+        if (len >= 0x28 && r[0] == 0x30) handle_report(d, r, len);
+    }
 }
 
 // SPI 读取：子命令 0x10，数据头是 {addr_lo, addr_hi, 0, 0, size}。
@@ -456,39 +519,60 @@ static uint8_t mcu_crc8(const uint8_t *data, unsigned n) {
 // 然后再用 0x59 查询设备 ID；否则 0x59 全部超时，游戏提示“Ring-Con 未应答”。
 static int ring_setup(JoyDev *d) {
     uint8_t rep[0x30];
-    uint8_t on = 1;
-    int ok = send_sub(d, 0x22, &on, 1, rep, sizeof rep);
-    if (ok)
-        rt_log("[RingCon] right: SET_MCU_STATE(1) ok (reply %02x %02x %02x %02x)",
-               rep[0], rep[1], rep[2], rep[3]);
-    else
-        rt_log("[RingCon] right: SET_MCU_STATE(1) failed; will retry in 5 s");
-    // MCU 上电/复位后需要时间稳定：立即发送 0x21 在实机上会被丢弃。
-    plat_wait_ns(70000000ull);
+    // 《健身环大冒险》适配：MCU 会话只在“第一次”建立（0x22 打开 + 0x21 配置
+    // Standby）。之后每 5 秒的重试只做 0x59 查询，理由（三份实机日志对比）：
+    //   1) 每轮重试都重新 0x22 会把 MCU 复位，Ring-Con 的外部设备枚举永远来不及
+    //      完成，日志里就是“SET_MCU_STATE/CONFIG 都成功，但 0x59 一直没答复”；
+    //   2) 这段初始化阻塞期间旧代码不读 0x30 报告，右手柄按键/体感/力度全部丢；
+    //   3) pineapple 的 IsRingConnected 也是先 EnableRingCon 一次，再连续查询
+    //      0x59 最多 42 次，不会每次查询前重新上电。
+    // 连续 6 轮（约 30 秒）都查不到设备时才重新初始化 MCU（见下方失败分支），
+    // 兼顾“晚插入健身环”的热插拔。
+    if (!d->mcu_ready) {
+        uint8_t on = 1;
+        int ok = send_sub(d, 0x22, &on, 1, rep, sizeof rep);
+        if (ok)
+            rt_log("[RingCon] right: SET_MCU_STATE(1) ok (reply %02x %02x %02x %02x)",
+                   rep[0], rep[1], rep[2], rep[3]);
+        else {
+            rt_log("[RingCon] right: SET_MCU_STATE(1) failed; will retry in 5 s");
+            return 0;
+        }
+        // MCU 上电/复位后需要时间稳定：立即发送 0x21 在实机上会被丢弃。
+        // pump_reports：稳定等待期间收到的 0x30 报告照常解析（输入不丢）。
+        pump_reports(d, 70000000ull);
 
-    // MCUConfig{command=0x21, sub=0x01(SetDeviceMode), mode=1(Standby), pad[0x22], crc}
-    uint8_t cfg[0x26];
-    memset(cfg, 0, sizeof cfg);
-    cfg[0] = 0x21;   // MCUCommand::ConfigureMCU
-    cfg[1] = 0x01;   // MCUSubCommand::SetDeviceMode
-    cfg[2] = 0x01;   // MCUMode::Standby
-    cfg[37] = mcu_crc8(cfg + 1, 36);
-    ok = send_sub(d, 0x21, cfg, sizeof cfg, rep, sizeof rep);
-    if (ok)
-        rt_log("[RingCon] right: SET_MCU_CONFIG(Standby) ok (reply %02x %02x %02x %02x)",
-               rep[0], rep[1], rep[2], rep[3]);
-    else
-        rt_log("[RingCon] right: SET_MCU_CONFIG(Standby) failed; will retry in 5 s");
-    // 等待 MCU 状态字进入 Standby；不等待时紧接着的 0x59 会得到“未应答”。
-    plat_wait_ns(70000000ull);
+        // MCUConfig{command=0x21, sub=0x01(SetDeviceMode), mode=1(Standby), pad[0x22], crc}
+        uint8_t cfg[0x26];
+        memset(cfg, 0, sizeof cfg);
+        cfg[0] = 0x21;   // MCUCommand::ConfigureMCU
+        cfg[1] = 0x01;   // MCUSubCommand::SetDeviceMode
+        cfg[2] = 0x01;   // MCUMode::Standby
+        cfg[37] = mcu_crc8(cfg + 1, 36);
+        ok = send_sub(d, 0x21, cfg, sizeof cfg, rep, sizeof rep);
+        if (ok)
+            rt_log("[RingCon] right: SET_MCU_CONFIG(Standby) ok (reply %02x %02x %02x %02x)",
+                   rep[0], rep[1], rep[2], rep[3]);
+        else {
+            rt_log("[RingCon] right: SET_MCU_CONFIG(Standby) failed; will retry in 5 s");
+            return 0;
+        }
+        // 等待 MCU 状态字进入 Standby；不等待时紧接着的 0x59 会得到“未应答”。
+        pump_reports(d, 70000000ull);
+        d->mcu_ready = 1;
+    }
 
-    // 外部设备可能刚上电还没准备好：按 yuzu IsRingConnected 的做法最多查询 42 次，
-    // 每次给约 400 ms 的回复窗口（tries=4 × 100 ms；期间收到的 0x30 报告不消耗窗口）。
+    // 外部设备可能刚上电还没准备好：按 yuzu IsRingConnected 的做法最多查询 42 次；
     // 若连续 6 次连匹配的 0x21 回复都没有（没有 Ring-Con / MCU 没起来），提前放弃，
     // 避免没有健身环时右手柄线程被初始化阻塞太久（之后每 5 秒仍会重试）。
     int found = 0, misses = 0, raw_logs = 0;
-    for (int i = 0; i < 42 && !found && misses < 6; i++) {
-        if (send_sub_n(d, 0x59, NULL, 0, rep, sizeof rep, 4)) {
+    // 首次找设备：42 次 × 400 ms（与 pineapple IsRingConnected 一致），期间收到的
+    // 0x30 报告由 send_sub_n 正常解析。后续每 5 秒的重试只需要较短窗口
+    // （8 次 × 200 ms），避免右手柄线程长时间停在查询里；即使停住，报告也不会丢。
+    const int max_tries = d->ring_fail_run > 0 ? 8 : 42;
+    const int window = d->ring_fail_run > 0 ? 2 : 4;
+    for (int i = 0; i < max_tries && !found && misses < 6; i++) {
+        if (send_sub_n(d, 0x59, NULL, 0, rep, sizeof rep, window)) {
             misses = 0;
             // 打印原始回复前 12 字节：不同固件/蓝牙栈上外部设备 ID 的字节序可能不同。
             if (raw_logs < 4) {
@@ -508,18 +592,25 @@ static int ring_setup(JoyDev *d) {
         } else {
             misses++;
         }
-        if (!found) plat_wait_ns(30000000ull);   // 30 ms：给 MCU/外部总线一点时间
+        if (!found) pump_reports(d, 30000000ull);   // 30 ms：给 MCU/外部总线一点时间（期间照常收报告）
     }
     if (!found) {
-        rt_log("[RingCon] right: no external device answered 0x59 after MCU setup; will retry in 5 s");
+        d->ring_fail_run++;
+        // 连续 6 轮（约 30 s）都找不到设备：很可能是 MCU/外部总线状态异常，
+        // 下一轮重新走 0x22 -> 0x21（重置会话），然后继续用 0x59 查询。
+        if (d->ring_fail_run >= 6) d->mcu_ready = 0;
+        rt_log("[RingCon] right: no external device answered 0x59 after MCU setup; will retry in 5 s "
+               "(consecutive failures=%d%s)", d->ring_fail_run,
+               d->mcu_ready ? "" : "; MCU will be re-initialized on the next attempt");
         return 0;
     }
+    d->ring_fail_run = 0;
 
     // 0x59 已经确认 Ring-Con 在外部总线上。实机上 MCU 刚完成设备枚举后立刻发送
     // 37 字节的 0x5C 时，偶尔会完全不应答；给 MCU/外部总线约 80 ms 稳定时间，
     // 再进入格式配置与轮询使能。
     rt_log("[RingCon] right: external device id confirmed (Ring-Con); settling 80 ms before 0x5C");
-    plat_wait_ns(80000000ull);
+    pump_reports(d, 80000000ull);   // 稳定期间继续解析 0x30（输入不丢）
 
     // Ring-Con 外部格式配置：37 字节固定报文（硬件协议常量，见参考实现
     // ringcon.cpp 的 ConfigureRing；这里按协议重排，不复制其源码结构）。
@@ -529,16 +620,18 @@ static int ring_setup(JoyDev *d) {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0xA8, 0xE1, 0x34, 0x36};
     if (!send_sub(d, 0x5C, ring_format, sizeof ring_format, rep, sizeof rep)) {
         // send_sub_n 现在按时间窗等待（约 1 s）；仍然失败说明 MCU 没有接受/回复
-        // 格式配置，下一次 5 s 重试会重新走 0x22 -> 0x21 -> 0x59 会话。
+        // 格式配置，下一轮重试会重新初始化 MCU 会话（0x22 -> 0x21 -> 0x59）。
+        d->mcu_ready = 0;
         rt_log("[RingCon] right: SET_EXTERNAL_FORMAT_CONFIG(0x5C) failed (no 0x21 echo within the reply window)");
         return 0;
     }
     // 成功时把 MCU 的回复前 4 字节打印出来，便于实机核对（通常为 00 00 00 00）。
     rt_log("[RingCon] right: SET_EXTERNAL_FORMAT_CONFIG(0x5C) ok (reply %02x %02x %02x %02x)",
            rep[0], rep[1], rep[2], rep[3]);
-    plat_wait_ns(30000000ull);
+    pump_reports(d, 30000000ull);   // 等外部总线使能时继续解析 0x30（输入不丢）
     static const uint8_t poll_enable[4] = {0x04, 0x01, 0x01, 0x02};
     if (!send_sub(d, 0x5A, poll_enable, sizeof poll_enable, rep, sizeof rep)) {
+        d->mcu_ready = 0;
         rt_log("[RingCon] right: ENABLE_EXTERNAL_POLLING(0x5A) failed (no 0x21 echo within the reply window)");
         return 0;
     }
@@ -896,12 +989,38 @@ static void feed_motion(JoyDev *d, const uint8_t *r, uint64_t now_ns) {
         d->gyro_static_run = 0;   // 一旦有真实运动就重新计数（零偏本身保留）
     }
 
-    // 去偏 + 死区：始终减去当前零偏估计（未收敛时从 0 逐步逼近），残余角速度
-    // 小于 0.008 rev/s（约 2.9°/s）时归零，防止 angle/dir 在静立时继续缓慢漂移。
-    for (int i = 0; i < 3; i++) {
-        double g = gyro_rev[i] - d->gyro_bias[i];
-        if (fabs(g) < RINGCON_GYRO_DEAD_RPS) g = 0.0;
-        gyro_rev[i] = g;
+    // 去偏 + 静止噪声底（安装指南绑腿页的关键；常量说明见文件顶部）：
+    //   - 运动时：正常减去零偏估计（未收敛时从 0 逐步逼近），真实角速度原样输出；
+    //   - 静止时（三轴残余都 < 0.008 rev/s）：不再输出精确 0，而是 ±0.010 rev/s
+    //     的确定性伪随机噪声（约 3.6°/s，与真实 Joy-Con 静止噪声同量级）。
+    // 为什么不能输出 0：游戏的静立标定要求它自己每帧累积的 30 帧 |Δgyro| 之和
+    // ×4 大于 5.0；死区把陀螺仪清成 0 后该指标恒为 0，水平启动时页面永远不推进。
+    // 噪声均值为 0，对 MotionFusion 的 angle/dir 只造成约 0.5° 的随机游走；
+    // 系统性零偏仍然被减去，不会回到之前那种几十秒持续漂移的状态。
+    int still = 1;
+    for (int i = 0; i < 3; i++)
+        if (fabs(gyro_rev[i] - d->gyro_bias[i]) >= RINGCON_GYRO_DEAD_RPS) still = 0;
+    if (still) {
+        if (!d->noise_seed)
+            d->noise_seed = 0x9E3779B97F4A7C15ull ^ (uint64_t)(uintptr_t)d->side;
+        for (int i = 0; i < 3; i++) {
+            // xorshift64：每个样本推进一次；取高 32 位映射到 [-1, 1)。
+            uint64_t x = d->noise_seed;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            d->noise_seed = x;
+            int32_t rv = (int32_t)(uint32_t)(x >> 32);
+            gyro_rev[i] = (double)rv * ((double)RINGCON_GYRO_NOISE_RPS / 2147483648.0);
+        }
+        if (!d->noise_logged) {
+            d->noise_logged = 1;
+            rt_log("[HLE_INFO] ringcon-hid: Joy-Con %s still; publishing a %.3f rev/s gyro noise floor "
+                   "(the game's leg calibration needs live gyro deltas)", side_name(d->side),
+                   (double)RINGCON_GYRO_NOISE_RPS);
+        }
+    } else {
+        for (int i = 0; i < 3; i++) gyro_rev[i] -= d->gyro_bias[i];
     }
 
     double gyro[3] = {gyro_rev[0] * RINGCON_TWO_PI, gyro_rev[1] * RINGCON_TWO_PI,
@@ -1095,6 +1214,13 @@ static void device_thread(void *arg) {
                 plat_wait_ns(1000000000ull);
                 continue;
             }
+            // 新打开的设备是一颗“新”的 MCU/传感器：MCU 会话、Ring-Con 重试计数
+            // 与静止噪声底都从头开始（否则旧的 mcu_ready=1 会让新连接跳过 0x22/0x21）。
+            d->mcu_ready = 0;
+            d->ring_fail_run = 0;
+            d->other_reply_logs = 0;
+            d->noise_seed = 0;
+            d->noise_logged = 0;
             if (!joy_init(d)) {
                 rt_log("[HLE_WARN] ringcon-hid: Joy-Con %s initialization failed; retrying in 2 s",
                        side_name(side));
@@ -1141,6 +1267,13 @@ static void device_thread(void *arg) {
                    side_name(side), d->last_error);
             publish_disconnected(side);
             d->ring_enabled = 0;
+            // MCU/传感器会话随连接一起失效：重连后必须重新 0x22 -> 0x21，
+            // 噪声底也要用新传感器的种子重新播种。
+            d->mcu_ready = 0;
+            d->ring_fail_run = 0;
+            d->other_reply_logs = 0;
+            d->noise_seed = 0;
+            d->noise_logged = 0;
             d->logged_first_report = 0;
             d->logged_imu = 0;          // 断开重连后重新打印首个 IMU 样本
             // 零偏状态同样清零：新连接是一颗“新”陀螺仪，需要重新做静止校准。

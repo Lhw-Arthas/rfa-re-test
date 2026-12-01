@@ -436,8 +436,23 @@ static void hidbus_polling_main(void *arg) {
         for (unsigned i = 0; i < HIDBUS_MAX_DEVICES; i++) {
             HidbusSlot *s = &g_slots[i];
             if (!s->handle || !s->polling || !s->tmem_addr) continue;
-            // 只有 JoyEnableSixAxisDataAccessor 的布局在下面处理；其它轮询模式保留静态数据。
-            if (s->polling_mode != 0) continue;
+            // 《健身环大冒险》适配（“推压 Ring-Con 没反应”的直接根因，实机日志核对）：
+            // nn::hidbus::JoyPollingMode 的取值是
+            //   0 = SixAxisSensorDisable，1 = SixAxisSensorEnable，2 = ButtonOnly
+            // （pineapple-src hidbus_base.h）。游戏调用 EnableJoyPollingReceiveMode
+            // 时传的是 mode=1（日志：EnableJoyPollingReceiveMode(size=4096, mode=1)），
+            // 旧实现只处理 mode==0，于是 8 ms 线程每次都跳过该 slot：
+            // transfer memory 永远停在 Enable 那一刻写的 idle 2280，玩家推压健身环时
+            // 游戏读到的 RingConData.data 一动不动（日志里从未出现
+            // "[RingCon] polling sample" 就是这个原因）。
+            // 现在只处理 1（JoyEnableSixAxisDataAccessor 布局）；其它模式保留静态数据。
+            if (s->polling_mode != 1) {
+                static volatile int32_t other_mode_logged;
+                if (!plat_xchg32(&other_mode_logged, 1))
+                    rt_log("[HLE_WARN] hidbus: polling mode %u is not SixAxisSensorEnable(1); "
+                           "RingConData stays static", s->polling_mode);
+                continue;
+            }
             hidbus_poll_write(s);
         }
         plat_mutex_unlock(&g_lock);
@@ -587,14 +602,20 @@ void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
         }
         // 部分 SDK 版本把 cmd 7 直接实现为同步 SendAndReceive：如果客户端带了输出缓冲区，
         // 就把回复写进去（响应数据是 u64 长度）；没有输出缓冲区时按异步命令处理，等 cmd 8 取。
+        // 诊断日志只保留前 24 条：游戏每次初始化 hidbus 都会连续发送十几条标定命令，
+        // 第二次初始化恰好发生在跳过安装指南视频的转场里；逐条同步写 stderr 会叠加到
+        // 那几帧的耗时上（见 ipc_hid.c 的 hid_log_color_caller 说明）。
+        static volatile int32_t cmd_logs;
+        int log_cmd = plat_xadd32(&cmd_logs, 1) < 24;
         const IpcBuffer *out = write_buffer(rq, 0);
         if (out) {
             uint64_t n = reply_size;
             ipc_out(rs, &n, sizeof n);
             write_bytes(out, reply, reply_size, "SendAndReceive reply");
-            rt_log("[HLE_INFO] hidbus: SendAndReceive(handle=%#llx) cmd=0x%08x -> %u bytes (sync)",
-                   (unsigned long long)h, command, reply_size);
-        } else {
+            if (log_cmd)
+                rt_log("[HLE_INFO] hidbus: SendAndReceive(handle=%#llx) cmd=0x%08x -> %u bytes (sync)",
+                       (unsigned long long)h, command, reply_size);
+        } else if (log_cmd) {
             rt_log("[HLE_INFO] hidbus: SendCommandAsync(handle=%#llx) cmd=0x%08x -> %u-byte reply",
                    (unsigned long long)h, command, reply_size);
         }
@@ -616,7 +637,10 @@ void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
         uint64_t out_size = n;
         ipc_out(rs, &out_size, sizeof out_size);
         write_bytes(write_buffer(rq, 0), reply, n, "command reply");
-        rt_log("[HLE_INFO] hidbus: GetSendCommandAsynceResult(handle=%#llx) -> %u bytes", (unsigned long long)h, n);
+        static volatile int32_t result_logs;   // 与 SendCommandAsync 同理：只保留前 24 条
+        if (plat_xadd32(&result_logs, 1) < 24)
+            rt_log("[HLE_INFO] hidbus: GetSendCommandAsynceResult(handle=%#llx) -> %u bytes",
+                   (unsigned long long)h, n);
         return;
     }
     case 9: {   // SetEventForSendCommandAsycResult(BusHandle)
@@ -661,6 +685,19 @@ void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
         rt_log("[HLE_INFO] hidbus: EnableJoyPollingReceiveMode(size=%u, mode=%u, handle=%#llx, tmem=%#llx+%#llx)",
                tmem_size, mode, (unsigned long long)h, (unsigned long long)(tm ? tm->addr : 0),
                (unsigned long long)(tm ? tm->size : 0));
+        // 诊断（《健身环大冒险》力值核对）：把轮询启动这一刻真正会送进
+        // RingConData.data 的数值打印出来。have=0 表示原装 Ring-Con 还没连上，
+        // 游戏看到的是 idle 2280；have=1 时 raw 是手柄原始压力值（本机静止约
+        // 2788），normalized 是相对第一次采到的零点归一化后的 -1..1，最终
+        // value 才写进 transfer memory（游戏自己的标定会把 2280 当零点）。
+        {
+            int16_t raw = 0;
+            float norm = 0.0f;
+            int have = ringcon_hid_force(&raw, &norm);
+            rt_log("[HLE_INFO] hidbus: polling start value: %s force raw=%d normalized=%.3f -> "
+                   "RingConData.data=%d (mode=%u)", have ? "native Ring-Con" : "idle", raw,
+                   (double)norm, ringcon_poll_value(NULL, NULL, NULL), mode);
+        }
         return;
     }
     case 12: {   // DisableJoyPollingReceiveMode(BusHandle)
