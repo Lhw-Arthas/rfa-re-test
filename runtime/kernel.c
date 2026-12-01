@@ -648,13 +648,44 @@ static int main_boost_on(void) {
     return g_main_boost;
 }
 
-// 等待者的“调度优先级”：主线程等核心时临时高 1 级（见上）。只在比较等待者时使用；
+// ---- 《健身环大冒险》适配：呈现线程“等核心”期间的临时优先级提升（默认开启） ----
+// 现场日志（2026-12-01，保存中过渡期）：
+//   kernel: frame 840: core waits: render 100 waits 266.91 ms, worst 0x100d p44 763 waits 3945.64 ms
+// 呈现线程（调用 nvnQueuePresentTexture 的 Guest 线程，见 kern_core_diag_frame 对 g_render 的记录）
+// 与纯 Job 工作线程同为 p44，而 core_kick() 只抢“严格更差”的持有者（op[i] <= wp[k] 直接跳过，
+// 优先级相等也不抢），于是呈现线程在 core_take 慢路径里只能等 worker 自己阻塞/让出，一帧内
+// 累积上百次等待。这里沿用主线程提升已经验证有效的规则：呈现线程排进 g_core_wait、尚未拿到
+// 核心（cur_core < 0）期间，按高 1 级参与核心分配（p44 -> p43），同优先级的 p44 工作线程在
+// 下一个检查点让出核心，消除 “render 100 waits 266.91 ms” 这类核心排队延迟。
+// 与主线程提升相同：拿到核心后立即恢复原始优先级；不改任何 Guest 字段，也不放宽任何线程的
+// 核心掩码，因此不会引入新的并发（旧实验里“永久放宽掩码”才导致启动界面闪烁和 main+0xfe9c10
+// 的并发竞争）。XC3_RENDER_CORE_BOOST=0（环境变量或 xc3.ini）可单独关闭，用于 A/B 对比。
+static int g_render_boost = -1;   // -1 = 还没读配置
+static int render_boost_on(void) {
+    if (g_render_boost < 0) {
+        const char *e = cfg_get("XC3_RENDER_CORE_BOOST");
+        g_render_boost = !(e && (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "OFF")));
+        // 只打印一次（第一次被调度路径调用时），方便和 XC3_MAIN_CORE_BOOST 的日志对照。
+        rt_log("[HLE_INFO] kernel: the presenting thread displaces equal-priority core holders while it waits for a "
+               "core (XC3_RENDER_CORE_BOOST=%d)", g_render_boost);
+    }
+    return g_render_boost;
+}
+
+// 等待者的“调度优先级”：主线程或呈现线程等核心时临时高 1 级（见上）。只在比较等待者时使用；
 // 持有者的优先级仍用 prio_of()，保持“只有更差的持有者才让出”的原有语义。
 static int wait_prio(const RtThread *w) {
     int p = prio_of(w);
-    if (p > 1 && main_boost_on() && w == __atomic_load_n(&g_main, __ATOMIC_RELAXED) &&
-        __atomic_load_n(&w->cur_core, __ATOMIC_RELAXED) < 0)
-        p--;
+    if (p > 1 && __atomic_load_n(&w->cur_core, __ATOMIC_RELAXED) < 0) {
+        int boost = 0;
+        RtThread *mt = __atomic_load_n(&g_main, __ATOMIC_RELAXED);
+        if (mt && w == mt && main_boost_on()) boost = 1;
+        if (!boost) {   // 呈现线程与主线程可能是同一个线程：只降 1 级，不重复叠加
+            RtThread *rt = __atomic_load_n(&g_render, __ATOMIC_RELAXED);
+            if (rt && w == rt && render_boost_on()) boost = 1;
+        }
+        if (boost) p--;
+    }
     return p;
 }
 
@@ -1027,6 +1058,9 @@ void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns) {
     // 14 秒、60 fps 下约 2 秒，足够定位且不会刷屏。判读方法：
     //   - main 的等待时间接近帧间隔 → 主线程确实被核心调度卡住（本次 wait_prio 提升
     //     针对的就是这种场景，可用 XC3_MAIN_CORE_BOOST=0 对比）；
+    //   - render 的等待时间接近帧间隔 → 呈现线程被核心调度卡住（wait_prio 对 g_render 的
+    //     提升针对这种场景，可用 XC3_RENDER_CORE_BOOST=0 对比）；这一行同时给出呈现线程的
+    //     句柄与优先级，用来确认它确实与 Job worker 同为 p44、提升后能抢占同优先级持有者；
     //   - main 接近 0、某个 worker 很大 → 瓶颈在 worker 拿不到核心，继续按该线程的
     //     掩码/优先级分析（掩码受限会同时打印 mask-limited 警告）；
     //   - 全部接近 0 → 掉帧不是虚拟核心调度造成的，应转向 Guest 计算量或 GPU 方向。
@@ -1035,8 +1069,11 @@ void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns) {
         uint64_t all_ns = 0, main_ns = 0, render_ns = 0;
         uint32_t all_n = 0, main_n = 0, render_n = 0;
         RtThread *rt = __atomic_load_n(&g_render, __ATOMIC_RELAXED);
+        uint32_t render_h = 0;   // 《健身环大冒险》诊断：呈现线程的句柄/优先级，配合等待时间判断提升是否生效
+        int render_p = 0;
         lock();
         for (RtThread *tt = g_all; tt; tt = tt->all) {
+            if (tt == rt) render_h = tt->handle, render_p = tt->prio;   // 即使本窗口没有等待也记录身份
             uint32_t n = tt->cw_n;
             if (!n && !tt->cw_ns) continue;
             all_ns += tt->cw_ns, all_n += n;
@@ -1053,9 +1090,9 @@ void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns) {
             tt->cw_ns = 0, tt->cw_n = 0;
         }
         unlock();
-        rt_log("kernel: frame %llu: core waits: main %u waits %.2f ms, render %u waits %.2f ms, worst %#x p%d %u waits "
-               "%.2f ms, %#x p%d %u waits %.2f ms; all %u waits %.2f ms",
-               (unsigned long long)frame, main_n, main_ns / 1e6, render_n, render_ns / 1e6,
+        rt_log("kernel: frame %llu: core waits: main %u waits %.2f ms, render %#x p%d %u waits %.2f ms, worst %#x p%d "
+               "%u waits %.2f ms, %#x p%d %u waits %.2f ms; all %u waits %.2f ms",
+               (unsigned long long)frame, main_n, main_ns / 1e6, render_h, render_p, render_n, render_ns / 1e6,
                top[0].h, top[0].prio, top[0].n, top[0].ns / 1e6, top[1].h, top[1].prio, top[1].n, top[1].ns / 1e6,
                all_n, all_ns / 1e6);
     }

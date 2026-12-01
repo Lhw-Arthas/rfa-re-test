@@ -76,6 +76,19 @@
 // 观察到真实极值时用 ±800 作为初始范围；这里沿用，避免第一次挤压就饱和。
 #define RINGCON_DEFAULT_RANGE 800
 
+// 《健身环大冒险》适配：Ring-Con 静止零点（idle）的锁定窗口（2026-12-02 实机反馈）。
+// 实机多份日志测得物理 Ring-Con 的静止零点稳定在 2788..2816 左右。
+// 旧实现要求“最近 5 帧原始值极差 < 40、且全部落在 1800..3600”才锁零点：手持健身环时
+// 哪怕只有几十的轻微晃动，5 帧窗口的极差就会超过 40，ring_valid 迟迟不锁定，玩家推压
+// Ring-Con 也无法进入 3D 主菜单。现在改为只要求连续 2 帧（约 33 ms@60 Hz）都落在
+// 2100..3400 的合理静止区间、且两帧差值 < 120，立即锁定两帧均值，做到“秒连、秒推压”。
+// 区间下限 2100 排除“推入未松开”的明显施力值，上限 3400 排除“反向拉伸”的高值；
+// 120 的差值上限足以容忍手持微颤，又能在真的在用力时拒绝锁定（避免把施力值误当成零点）。
+#define RINGCON_IDLE_LOCK_FRAMES 2
+#define RINGCON_IDLE_MIN 2100
+#define RINGCON_IDLE_MAX 3400
+#define RINGCON_IDLE_SPREAD 120
+
 // 摇杆死区：与 runtime/input.c 的 STICK_DEAD 一致，避免原装摇杆回中抖动。
 #define RINGCON_STICK_DEAD 2500
 
@@ -191,9 +204,11 @@ typedef struct {
     // 《健身环大冒险》适配：idle 零点防误锁。旧实现把“第一帧压力值”直接当零点，如果玩家
     // 在第一次采样时正握着/推着健身环，零点就被锁到了施力值上，之后游戏的推压方向/幅度
     // 全部错位（实机表现：首次启动推压无反应，重启后玩家手松开了就正常）。
-    // 现在要求最近 5 帧原始值稳定（极差 < 40）且都落在合理静止区间 1800..3600，取均值锁零点。
-    int16_t ring_cal[5];            // 最近 5 帧候选原始值（环形缓冲）
-    int ring_cal_n;                 // 已收集帧数（0..5）
+    // 现在要求连续 RINGCON_IDLE_LOCK_FRAMES（2）帧原始值都落在 RINGCON_IDLE_MIN..MAX 的
+    // 合理静止区间且两帧差值 < RINGCON_IDLE_SPREAD，取两帧均值锁零点；实机静止零点约
+    // 2788..2816，手持微颤也能在约 33 ms 内锁定，不会错过“推压进入 3D 主菜单”的输入窗口。
+    int16_t ring_cal[RINGCON_IDLE_LOCK_FRAMES];   // 最近 2 帧候选原始值（环形缓冲）
+    int ring_cal_n;                 // 已收集帧数（0..RINGCON_IDLE_LOCK_FRAMES）
     int ring_cal_pos;               // 下一次写入位置
     int ring_cal_logs;              // “尚未锁定”诊断日志次数（限流）
     uint32_t reports;               // 收到的 0x30 报告数（诊断）
@@ -1100,22 +1115,23 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
     st->reports++;
     if (ring_now) {
         if (!st->ring_valid) {
-            // 《健身环大冒险》适配：idle 零点防误锁（说明见 SideState 的 ring_cal 字段）。
-            // 只有最近 5 帧原始压力值极差 < 40、且全部落在合理静止区间 1800..3600 时，
-            // 才把 5 帧均值锁成零点；否则继续等待（玩家正捏着/推着健身环时不会误锁）。
+            // 《健身环大冒险》适配：idle 零点防误锁（常量说明见文件顶部的 RINGCON_IDLE_*）。
+            // 只要最近 2 帧原始压力值都落在 RINGCON_IDLE_MIN..RINGCON_IDLE_MAX、且两帧差值
+            // < RINGCON_IDLE_SPREAD，就把两帧均值锁成零点；否则继续等待（玩家正捏着/推着
+            // 健身环时不会误锁）。实机静止零点约 2788..2816，2 帧（约 33 ms）即可锁定。
             st->ring_cal[st->ring_cal_pos] = force;
-            st->ring_cal_pos = (st->ring_cal_pos + 1) % 5;
-            if (st->ring_cal_n < 5) st->ring_cal_n++;
-            if (st->ring_cal_n == 5) {
+            st->ring_cal_pos = (st->ring_cal_pos + 1) % RINGCON_IDLE_LOCK_FRAMES;
+            if (st->ring_cal_n < RINGCON_IDLE_LOCK_FRAMES) st->ring_cal_n++;
+            if (st->ring_cal_n == RINGCON_IDLE_LOCK_FRAMES) {
                 int sum = 0, lo = st->ring_cal[0], hi = st->ring_cal[0];
-                for (int i = 0; i < 5; i++) {
+                for (int i = 0; i < RINGCON_IDLE_LOCK_FRAMES; i++) {
                     int v = st->ring_cal[i];
                     if (v < lo) lo = v;
                     if (v > hi) hi = v;
                     sum += v;
                 }
-                if (hi - lo < 40 && lo >= 1800 && hi <= 3600) {
-                    int base = (sum + 2) / 5;   // 5 帧均值（四舍五入），作为静止零点
+                if (hi - lo < RINGCON_IDLE_SPREAD && lo >= RINGCON_IDLE_MIN && hi <= RINGCON_IDLE_MAX) {
+                    int base = (sum + RINGCON_IDLE_LOCK_FRAMES / 2) / RINGCON_IDLE_LOCK_FRAMES;   // 两帧均值（四舍五入）
                     int32_t vlo = base - RINGCON_DEFAULT_RANGE;
                     int32_t vhi = base + RINGCON_DEFAULT_RANGE;
                     st->ring_valid = 1;
@@ -1158,8 +1174,9 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
         rt_log("[HLE_INFO] ringcon-hid: Ring-Con idle force=%d (range starts at ±%d); squeeze/pull now registers",
                idle, RINGCON_DEFAULT_RANGE);
     if (cal_wait)
-        rt_log("[HLE_INFO] ringcon-hid: Ring-Con idle zero not locked yet: last 5 raw samples %d..%d "
-               "(need 1800..3600 with spread < 40); let the ring rest", cal_lo, cal_hi);
+        rt_log("[HLE_INFO] ringcon-hid: Ring-Con idle zero not locked yet: last 2 raw samples %d..%d "
+               "(need %d..%d with spread < %d); let the ring rest", cal_lo, cal_hi,
+               RINGCON_IDLE_MIN, RINGCON_IDLE_MAX, RINGCON_IDLE_SPREAD);
     // 《健身环大冒险》诊断：安装指南的说明页（cSequenceState_LegConSlow 里的
     // cCalibrationState_Explain，见 main+0x461230 / main+0x463670）在真机上是
     // “读完说明后按 A 关闭消息窗口”才进入下一步。若按键按下了但页面不推进，

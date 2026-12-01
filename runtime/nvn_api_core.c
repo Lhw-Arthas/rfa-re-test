@@ -308,6 +308,21 @@ NVN_API(nvnDeviceApplyDeferredFinalizes) {
 }
 
 // ---------- Memory pools
+// 《健身环大冒险》诊断：MemoryPoolInitialize 慢调用日志阈值（毫秒），XC3_POOL_SLOW_MS 覆盖，默认 5 ms。
+// 过渡期“保存中”的 occupancy 归因里 nvn:nvnMemoryPoolInitialize 高达每帧数十毫秒；这行日志给出
+// 每次慢调用的大小/标志，以及 pool_place（GPU 地址窗口分配）与后端（vk_memory.c vk_pool_init：
+// host import、device-local 分配、mem_thaw 解冻）的各自耗时，用来确认优化命中的是哪个热点。
+// cfg_get 未设置时返回 NULL，因此这个诊断键不需要在设置表里登记。
+static int32_t g_pool_slow_logs;
+static int64_t pool_slow_ns(void) {
+    static int64_t v = -1;
+    if (v < 0) {
+        const char *e = cfg_get("XC3_POOL_SLOW_MS");
+        long ms = e && *e ? strtol(e, NULL, 0) : 5;
+        v = (int64_t)(ms > 0 ? ms : 5) * 1000000;
+    }
+    return v;
+}
 // void nvnMemoryPoolBuilderSetDefaults(NVNmemoryPoolBuilder *b)
 NVN_API(nvnMemoryPoolBuilderSetDefaults) { memset(arg_p(c, 0), 0, sizeof(pool_builder_t)); }
 // void nvnMemoryPoolBuilderSetDevice(NVNmemoryPoolBuilder *b, NVNdevice *d)
@@ -321,34 +336,50 @@ NVN_API(nvnMemoryPoolBuilderSetStorage) {
 // void nvnMemoryPoolBuilderSetFlags(NVNmemoryPoolBuilder *b, int flags)
 NVN_API(nvnMemoryPoolBuilderSetFlags) { ((pool_builder_t *)arg_p(c, 0))->flags = (uint32_t)arg_x(c, 1); }
 // NVNboolean nvnMemoryPoolInitialize(NVNmemoryPool *p, const NVNmemoryPoolBuilder *b)
-// Pool setup imports, mirrors and maps memory in the back end (the driver, VirtualAlloc): up to 20 ms on the game's
+// Pool setup imports host memory or allocates device-local memory in the back end (vk_memory.c): up to 20 ms on the game's
 // loader threads, which held a virtual core through it while job workers waited (XC3_CORE_DIAG). The thread gives
 // the core up, as for any blocking host call.
 NVN_API(nvnMemoryPoolInitialize) {
     NVN_BLOCKING();
     pool_t *o = arg_p(c, 0);
     const pool_builder_t *s = arg_p(c, 1);
+    // 《健身环大冒险》诊断：分步计时（一次 memory pool 初始化最多两次时钟读，相对驱动开销可忽略）。
+    uint64_t t0 = kern_now_ns();
     memset(o, 0, sizeof *o);
     o->magic = NVN_POOL_MAGIC;
     o->flags = s->flags;
     o->mem = o->game_mem = s->mem;
     o->size = s->size;
     int ok = pool_place(o);
+    uint64_t t_place = kern_now_ns() - t0;
     if (ok && !o->mem) {
         rt_log("nvn: MemoryPoolInitialize: pool without storage, flags %#x size %#llx", o->flags,
                (unsigned long long)o->size);
         ok = 0;
     }
+    uint64_t t_init0 = kern_now_ns();
     if (ok && !gfx_backend()->pool_init(o)) {
         rt_log("nvn: MemoryPoolInitialize: the %s back end refused pool %p (flags %#x, size %#llx)", gfx_backend()->name,
                (void *)o->mem, o->flags, (unsigned long long)o->size);
         ok = 0;
     }
+    uint64_t t_back = kern_now_ns() - t_init0;
     if (ok && pool_gpu_visible(o)) index_add(o);
     if (!ok) {
         if (nvn_gpu_only((uintptr_t)o->mem)) gva_free((uintptr_t)o->mem);
         o->magic = 0;
     }
+    // 《健身环大冒险》诊断：单次慢初始化（默认 >= 5 ms，XC3_POOL_SLOW_MS 可调）打印一行，
+    // 前 24 次限流。place = GPU 地址窗口分配；backend = vk_memory.c vk_pool_init 的全部主机工作
+    // （host import / device-local 分配 / mem_thaw），两者之和与 occupancy 行里的总耗时对照即可。
+    uint64_t dt = kern_now_ns() - t0;
+    if (dt >= pool_slow_ns() && plat_inc32(&g_pool_slow_logs) <= 24)
+        rt_log("[HLE_WARN] nvn: MemoryPoolInitialize slow: %llu KiB flags %#x (cpu_noacc=%d gpu_noacc=%d phys=%d virt=%d) "
+               "in %.2f ms = place %.2f + backend %.2f, ok=%d",
+               (unsigned long long)(o->size >> 10), o->flags,
+               !!(o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS), !!(o->flags & NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS),
+               !!(o->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL), !!(o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL),
+               dt / 1e6, t_place / 1e6, t_back / 1e6, ok);
     NVN_LOG("MemoryPool %p mem %p size %#llx flags %#x storage %p%s", (void *)o, (void *)o->mem,
             (unsigned long long)o->size, o->flags, (void *)o->game_mem, ok ? "" : " failed");
     ret_x(c, ok);

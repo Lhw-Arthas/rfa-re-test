@@ -251,9 +251,15 @@ static int bind_pool_memory(VkCtx *c, Tex *e, VkImage img, uint64_t guest_size) 
     vkGetImageMemoryRequirements(c->device, img, &req);
     if ((e->f.depth || e->f.stencil) && req.size > guest_size) return 0;
     VkMemSpan sp;
-    if (!vk_mem_resolve(e->pub.addr, req.size, &sp) || !sp.alloc || sp.alloc_offset % req.alignment) return 0;
+    if (!vk_mem_resolve(e->pub.addr, req.size, &sp) || !sp.alloc) return 0;
     VmaAllocationInfo info;
     vmaGetAllocationInfo(c->vma, sp.alloc, &info);
+    // 《健身环大冒险》优化：池内存改为由 VMA 从 block 子分配后，绑定的绝对偏移是
+    // “分配在 block 内的偏移 + 池内偏移”。这里要按两者之和做对齐检查；只检查池内偏移时，
+    // 子分配所在的 block 偏移可能破坏更大对齐要求（例如 128 KiB）的纹理，导致
+    // vkBindImageMemory 的偏移非法。对齐不满足时返回 0，调用方会退回“纹理自带内存”，
+    // 渲染结果不变，只是少了一次显存别名。
+    if ((info.offset + sp.alloc_offset) % req.alignment) return 0;
     if (!(req.memoryTypeBits >> info.memoryType & 1)) return 0;
     if (vmaBindImageMemory2(c->vma, sp.alloc, sp.alloc_offset, img, NULL) != VK_SUCCESS) return 0;
     e->bound_to = sp.alloc;

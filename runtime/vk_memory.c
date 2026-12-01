@@ -37,6 +37,9 @@ static uint64_t qpc(void) { return plat_now_ns(); }
 static double qpc_ms(uint64_t ticks) { return (double)ticks / 1e6; }
 
 // ---------------------------------------------------------------- pools
+// PoolRec.kind：《健身环大冒险》优化后 POOL_PHYS 还表示“CPU_NO_ACCESS 的 device-local 池”
+// （非 PHYSICAL 标志、不加入 phys_list、不能被 MapVirtual 引用），它们与 physical 池共享
+// 地址解析、纹理别名和回收路径，只是内存来自 device-local 分配而不是主机内存导入。
 enum { POOL_IMPORT = 1, POOL_PHYS, POOL_VIRT };
 enum { MS_NONE, MS_ON, MS_REFUSED };
 
@@ -50,7 +53,7 @@ typedef struct PoolRec {
     uint64_t import_lo, import_hi;     // POOL_IMPORT: the imported host range (aligned outwards)
     VkBuffer buf;
     VkDeviceMemory mem;                // POOL_IMPORT
-    VmaAllocation alloc;               // POOL_PHYS
+    VmaAllocation alloc;               // POOL_PHYS (physical or CPU_NO_ACCESS device-local)
     VPage *pt;                         // POOL_VIRT: size / 64 KiB entries
     uint64_t npages;
     volatile int32_t used;                // resolved at least once: the GPU may still read it at finalize
@@ -96,6 +99,11 @@ static pidx pool_index;                // POOL_IMPORT, POOL_PHYS and POOL_VIRT r
 static PoolRec **phys_list;            // physical pools by key, for MapVirtual requests
 static int nphys, cap_phys;
 static int32_t n_imports, n_import_failures;
+// 《健身环大冒险》诊断：CPU_NO_ACCESS 池改走 device-local 后，前 8 次打印一条日志，
+// 让过渡期日志能直接确认这条“无 host import”的路径确实被游戏使用（而不是只在探针里）。
+static int32_t n_devpool_logs;
+// 《健身环大冒险》诊断：单个池后端初始化超过阈值时的限流日志计数（见 vk_pool_init）。
+static int32_t n_pool_slow_logs;
 static PFN_vkGetMemoryHostPointerPropertiesEXT p_host_props;
 
 static VkBufferUsageFlags pool_usage(const VkCtx *c) {
@@ -173,6 +181,27 @@ static int import_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
     return 1;
 }
 
+// 《健身环大冒险》优化：物理池 / CPU_NO_ACCESS device-local 池的 VkDeviceMemory 分配策略。
+// 旧行为：每个池一个 VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT 专用分配。过渡期（“保存中”的
+// 加载/保存切换）游戏会成批初始化内存池，而每次 vkAllocateMemory（几十到几百 MiB 的专用分配）
+// 在驱动/内核里要 8–20 ms 甚至更多（vk_headroom.c 的注释记录了同样的 8–19 ms 数字，并为此在
+// 后台线程预分配 VMA block）——60 帧累计数秒，这正是 nvnMemoryPoolInitialize 每帧数十毫秒的
+// 最大来源。旧策略完全绕过了 VMA 的 block 复用，所以每次切换都要重新付出一次内核级分配。
+// 新行为（默认）：让 VMA 从内存类型的 block 里子分配；block 在池释放后继续复用，重复的
+// “保存/加载切换”只需在第一次付出 block 分配成本。子分配对调用方透明：
+// vmaBindBufferMemory / vmaBindImageMemory2 会自动加上子分配在 block 内的偏移，池的 GPU 地址
+// 解析（vk_mem_resolve）、纹理别名（bind_pool_memory）与 Finalize 回收语义完全不变；
+// 超过 block 大小的大池仍会得到一个按池大小分配的 block，开销和以前相同。
+// XC3_POOL_DEDICATED=1 可恢复旧的“每池专用分配”行为，便于 A/B 对比。
+static int pool_dedicated(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = cfg_get("XC3_POOL_DEDICATED");
+        v = e && *e && strcmp(e, "0") != 0;
+    }
+    return v;
+}
+
 // Physical pool: device-local memory of the pool size that both buffers and optimal-tiling images can be bound to.
 static int alloc_physical(VkCtx *c, PoolRec *r) {
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = r->size, .usage = pool_usage(c),
@@ -194,8 +223,10 @@ static int alloc_physical(VkCtx *c, PoolRec *r) {
     if (rb.alignment > align) align = rb.alignment;
     if (ri.memoryRequirements.alignment > align) align = ri.memoryRequirements.alignment;
     VkMemoryRequirements req = {.size = (rb.size + align - 1) & ~(align - 1), .alignment = align, .memoryTypeBits = bits};
-    VmaAllocationCreateInfo aci = {.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
-                                   .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
+    // 《健身环大冒险》优化：默认让 VMA 从 block 子分配（见 pool_dedicated 的说明），
+    // 只有显式设置 XC3_POOL_DEDICATED=1 时才恢复每个池一个专用 VkDeviceMemory。
+    VmaAllocationCreateInfo aci = {.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
+    if (pool_dedicated()) aci.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     if ((res = vmaAllocateMemory(c->vma, &req, &aci, &r->alloc, NULL)) != VK_SUCCESS ||
         (res = vmaBindBufferMemory(c->vma, r->alloc, r->buf)) != VK_SUCCESS) {
         rt_log("vk: physical pool of %#llx bytes: device-local allocation failed (%d)", (unsigned long long)r->size, (int)res);
@@ -248,6 +279,18 @@ static void destroy_rec(VkCtx *c, PoolRec *r) {
     free(r);
 }
 
+// 《健身环大冒险》诊断：慢池初始化日志的阈值（毫秒），可用 XC3_POOL_SLOW_MS 覆盖，默认 5 ms。
+// 用 cfg_get（而不是 cfg_value）：这个诊断键不需要出现在设置表里，未设置时返回 NULL 并采用默认值。
+static int64_t pool_slow_ns(void) {
+    static int64_t v = -1;
+    if (v < 0) {
+        const char *e = cfg_get("XC3_POOL_SLOW_MS");
+        long ms = e && *e ? strtol(e, NULL, 0) : 5;
+        v = (int64_t)(ms > 0 ? ms : 5) * 1000000;
+    }
+    return v;
+}
+
 int vk_pool_init(pool_t *p) {
     VkCtx *c = vk_ctx();
     if (!c) { rt_log("vk: MemoryPoolInitialize before vk_init"); return 0; }
@@ -262,6 +305,8 @@ int vk_pool_init(pool_t *p) {
     r->lo = (uintptr_t)p->mem;
     r->size = p->size;
     int ok;
+    uint64_t t0 = qpc();   // 《健身环大冒险》诊断：慢池初始化日志的计时起点（一次时钟读，开销可忽略）
+    uint64_t t_thaw = 0, t_alloc = 0;
     if (p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) {
         r->kind = POOL_VIRT;
         r->npages = p->size / NVN_VPOOL_PAGE;
@@ -269,11 +314,37 @@ int vk_pool_init(pool_t *p) {
         ok = r->pt != NULL;
     } else if (p->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL) {
         r->kind = POOL_PHYS;
+        uint64_t t = qpc();
         ok = alloc_physical(c, r);
+        t_alloc = qpc() - t;
+    } else if ((p->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && p->size) {   // 0 大小的退化池仍走旧路径
+        // 《健身环大冒险》优化：CPU_NO_ACCESS 池不需要 host import（过渡期“保存中”卡顿的根因之一）。
+        // 语义依据：这类池的 Guest CPU 没有任何访问路径——nvnMemoryPoolMap 对 CPU_NO_ACCESS 直接
+        // 返回 NULL，nvnBufferMap 也返回 NULL（pool_place 已经把池地址放进 GPU 地址窗口
+        // RT_GPU_VA_BASE，nvn_gpu_only 成立），所以不存在需要回读或同步到主机的主机内存。
+        // 旧实现却仍对池地址执行 mem_thaw + VK_EXT_external_memory_host 导入：GPU 窗口地址从未
+        // 在宿主映射，导入只会失败（池在 GPU 侧变成“无后备”，引用它的 draw 被跳过），同时还白白
+        // 承担一次整池范围的冻结区解冻扫描；过渡期游戏成批初始化这类池时，主机内存导入/内核
+        // 页表初始化就是数十毫秒级开销的来源。
+        // 现在把这类 GPU-only 池直接分配为 device-local 内存（复用 physical 池的 alloc_physical，
+        // 含一次性的零填充），显存语义与 Switch 一致，并完全消除主机内存导入与写监视跟踪。
+        // 它没有 PHYSICAL 标志，因此不是 MapVirtual 的合法来源、不加入 phys_list；除此之外，
+        // 地址解析、纹理别名（bind_pool_memory）与 Finalize 回收都与 physical 池相同。
+        r->kind = POOL_PHYS;
+        uint64_t t = qpc();
+        ok = alloc_physical(c, r);
+        t_alloc = qpc() - t;
+        if (ok && plat_inc32(&n_devpool_logs) <= 8)
+            rt_log("[HLE_INFO] vk: CPU_NO_ACCESS pool %p (flags %#x, %.1f MiB) is GPU-only: device-local memory, no "
+                   "host import (allocation %.2f ms)", (void *)p->mem, p->flags, p->size / 1048576.0, t_alloc / 1e6);
     } else {
         r->kind = POOL_IMPORT;
+        uint64_t t = qpc();
         mem_thaw((uintptr_t)p->mem, p->size);   // the import may need write access to the pages
+        t_thaw = qpc() - t;
+        t = qpc();
         ok = import_pool(c, r, (uintptr_t)p->mem, p->size);
+        t_alloc = qpc() - t;
         if (!ok) {
             // Not fatal for the game: the pool works for the CPU, and vk_mem_resolve reports its addresses as unbacked.
             long n = plat_inc32(&n_import_failures);
@@ -286,7 +357,7 @@ int vk_pool_init(pool_t *p) {
     if (!ok) { free(r->pt); free(r); return 0; }
     plat_mutex_lock(&pool_lock);
     index_put(r);
-    if (r->kind == POOL_PHYS) {
+    if (r->kind == POOL_PHYS && (r->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) {
         if (nphys == cap_phys) {
             cap_phys = cap_phys ? cap_phys * 2 : 16;
             phys_list = realloc(phys_list, (size_t)cap_phys * sizeof *phys_list);
@@ -295,6 +366,15 @@ int vk_pool_init(pool_t *p) {
         phys_list[nphys++] = r;
     }
     plat_mutex_unlock(&pool_lock);
+    // 《健身环大冒险》诊断：单个池初始化超过 XC3_POOL_SLOW_MS（默认 5 ms）时打印一行，
+    // 含池种类、标志、大小和各分步耗时。过渡期日志里把这里的 “alloc/import”、“mem_thaw”
+    // 与紧随其后的 nvnMemoryPoolInitialize 总耗时对照，就能区分卡顿来自主机内存导入、
+    // device-local 分配，还是冻结区解冻；正常游玩不会打印。
+    uint64_t dt = qpc() - t0;
+    if (dt >= pool_slow_ns() && plat_inc32(&n_pool_slow_logs) <= 16)
+        rt_log("[HLE_WARN] vk: slow pool init: %s flags %#x %llu KiB in %.2f ms (alloc/import %.2f, mem_thaw %.2f), ok=%d",
+               r->kind == POOL_VIRT ? "virtual" : r->kind == POOL_PHYS ? "device" : "import", r->flags,
+               (unsigned long long)(r->size >> 10), dt / 1e6, t_alloc / 1e6, t_thaw / 1e6, ok);
     return 1;
 }
 
@@ -307,7 +387,10 @@ void vk_pool_fini(pool_t *p) {
     __atomic_add_fetch(&pool_gen, 1, __ATOMIC_RELEASE);
     PoolRec *r = had ? e.buf : NULL;
     if (r && r->mstate == MS_ON) mirror_forget(r);
-    if (r && r->kind == POOL_PHYS) {
+    if (r && r->kind == POOL_PHYS && (r->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) {
+        // 只有真正的 PHYSICAL 池才在 phys_list 里、才可能被 MapVirtual 的页表引用；
+        // 《健身环大冒险》优化后的 CPU_NO_ACCESS device-local 池（kind 同为 POOL_PHYS）
+        // 两者都不是，跳过 phys_list 移除与虚拟页表扫描（后者在大量虚拟池时开销不小）。
         for (int i = 0; i < nphys; i++)
             if (phys_list[i] == r) { phys_list[i] = phys_list[--nphys]; break; }
         for (int i = 0; i < pool_index.n; i++) {   // virtual pages that still map it become unmapped
