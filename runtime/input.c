@@ -543,6 +543,44 @@ void input_poll_ui(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int
     poll_merged(buttons, lx, ly, rx, ry);
 }
 
+// 《健身环大冒险》适配：按键“按住保持”（见 input.h 的说明）。
+//
+// 为什么需要：游戏以约 60 Hz 读取 Npad 状态，而宿主侧的状态来源各不相同
+// （键盘是同步查询、蓝牙 Joy-Con 0x30 报告约 66 Hz、SDL 手柄约 250 Hz）。
+// 一次 20~40 ms 的快速点按完全可能落在游戏两次 GetNpadStates 之间；对“按 A
+// 关闭说明窗口 / 按 Plus 确认”的界面，这会被玩家感知为“按键被吞、要多按几次”。
+//
+// 做法：每个通道维护 16 个按键位各自的“保持截止时间”。
+//   - 本帧原始掩码里为 1 的位：刷新截止时间 = now + INPUT_HOLD_NS；
+//   - 原始掩码里为 0 但还没到截止时间的位：继续以 1 输出（只延长释放）；
+//   - 超时的位清 0。
+// 这不会制造“新的按下沿”：游戏看到的按下沿仍然只有一次，只是抬起晚了最多
+// 60 ms，足以覆盖 3~4 个 60 Hz 采样周期。三个通道彼此独立，左右手柄的按键
+// 不会被错误地镜像到另一侧。
+#define INPUT_HOLD_NS 60000000ull   // 60 ms ≈ 3~4 帧 @60 Hz
+enum { INPUT_HOLD_CHANNELS = 3, INPUT_HOLD_BITS = 16 };
+static PlatMutex hold_lock = PLAT_MUTEX_INIT;
+static uint64_t hold_until_ns[INPUT_HOLD_CHANNELS][INPUT_HOLD_BITS];   // hold_lock 保护
+
+void input_hold_buttons(int channel, uint64_t *buttons) {
+    if (!buttons || channel < 0 || channel >= INPUT_HOLD_CHANNELS) return;
+    uint64_t now = plat_now_ns();
+    uint64_t raw = *buttons;
+    uint64_t out = raw;
+    plat_mutex_lock(&hold_lock);
+    for (int b = 0; b < INPUT_HOLD_BITS; b++) {
+        uint64_t bit = 1ull << b;
+        if (raw & bit)
+            hold_until_ns[channel][b] = now + INPUT_HOLD_NS;   // 仍然按住：持续刷新
+        else if (hold_until_ns[channel][b] && now < hold_until_ns[channel][b])
+            out |= bit;                                        // 刚抬起：补足最短保持时间
+        else
+            hold_until_ns[channel][b] = 0;
+    }
+    plat_mutex_unlock(&hold_lock);
+    *buttons = out;
+}
+
 int input_pad_read(uint64_t *buttons, int32_t *lx, int32_t *ly) {
     uint64_t b = 0;
     int32_t sl[2] = {0, 0}, sr[2] = {0, 0};

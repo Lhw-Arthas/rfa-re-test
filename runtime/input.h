@@ -11,6 +11,16 @@ void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_
 void input_poll_ui(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);
 void input_block(int on);
 void input_tour(uint64_t buttons, int32_t rx);   // tour.c: buttons ored in and the right stick's x, 0 to stop
+// 《健身环大冒险》适配：按键“按住保持”，防止 60 Hz 轮询漏读。
+// 游戏主循环约每 16.7 ms 读一次 Npad 状态，蓝牙 Joy-Con 的 0x30 报告也只有约
+// 66 Hz；一次几十毫秒的快速点按如果正好在两次轮询之间完成“按下→抬起”，游戏
+// 完全看不到这次按键（实机表现为“A/Plus 要按好几次才响应”）。本函数在返回给
+// 游戏前，把此刻按下的 bit0..15 至少保持 INPUT_HOLD_NS（60 ms ≈ 3~4 帧）：
+//   - 只延长“释放”，不会把按住期间的每一帧都当成新的按下沿；
+//   - channel 区分输入来源（0 = 左手/Player2，1 = 右手/Player1，2 = 合并/掌机），
+//     各通道状态独立，避免右手柄的 A 被镜像到左手柄的 Player2 状态上。
+// 可在游戏线程和 HID 采样线程中并发调用（内部有独立锁）。
+void input_hold_buttons(int channel, uint64_t *buttons);
 // The in-game menu (ui/menu.h): input_menu(1) when it opens (input_poll reports nothing, the cursor is released), (0) when
 // it closes (nothing until every button and stick direction is released). Independent of input_block.
 void input_menu(int open);

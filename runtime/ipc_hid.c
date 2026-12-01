@@ -711,7 +711,14 @@ static void hid_push_input_sample(void) {
     }
     handheld = ov_handheld();
     split = !handheld && hid_split_active_locked();
+    // 《健身环大冒险》适配：共享内存 Npad Lifo 的“按键保持”（与 ov_input.c 的
+    // GetNpadStates 覆盖同一套语义）。本线程 8 ms 采一次，但游戏以 60 Hz 读 Lifo；
+    // 蓝牙 0x30 报告的按键只持续一两帧，快速点按可能整个落在游戏两次读取之间。
+    // 这里按 GAME 实际读取的条目分通道补足 60 ms 最短保持：
+    //   Split：Player1 = 右手（通道 1），Player2 = 左手（通道 0）；
+    //   其它 ：合并输入（通道 2）。
     if (handheld) {
+        input_hold_buttons(2, &both);
         uint8_t *e = hid_pad_entry(p, HID_NPAD_ID_HANDHELD);
         hid_lifo_write_sample(e + HID_NPAD_HANDHELD_LIFO, both, llx, lly, rrx, rry, HID_ATTR_CONNECTED);
         // 掌机样式只用 handheld 六轴 Lifo；左手柄优先，缺失时退回右手柄。
@@ -723,6 +730,10 @@ static void hid_push_input_sample(void) {
         // 这样抬腿跑步（左）和按压/拉开健身环（右）不会被合并成同一套数据。
         uint8_t *p1 = hid_pad_entry(p, HID_NPAD_ID_PLAYER1);
         uint8_t *p2 = hid_pad_entry(p, HID_NPAD_ID_PLAYER2);
+        // 右手柄（Ring-Con / A、Plus）写 Player1，左手柄（腿带 / Minus）写 Player2；
+        // 两个通道独立保持，详见函数头部的说明。
+        input_hold_buttons(1, &rbtn);
+        input_hold_buttons(0, &lbtn);
         hid_lifo_write_sample(p1 + HID_NPAD_JOY_RIGHT_LIFO, rbtn, 0, 0, rrx, rry, HID_ATTR_JOY_RIGHT);
         // 六轴：右手的 Ring-Con 侧写 sixaxis_right；左腿的固定带侧写
         // sixaxis_dual_left + sixaxis_left（SDK 对 JoyDual 左半的 handle 是 0x105/0x10105）。
@@ -736,6 +747,7 @@ static void hid_push_input_sample(void) {
             hid_sixaxis_lifo_write(p2 + HID_NPAD_SIXAXIS_LEFT_LIFO, &lm);
         }
     } else {
+        input_hold_buttons(2, &both);
         uint8_t *e = hid_pad_entry(p, HID_NPAD_ID_PLAYER1);
         hid_lifo_write_sample(e + HID_NPAD_JOY_DUAL_LIFO, both, llx, lly, rrx, rry, HID_ATTR_JOY_DUAL);
         // Dual：与 yuzu SixAxis::OnUpdate 一致，把两只手柄的样本同时写进

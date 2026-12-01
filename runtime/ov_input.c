@@ -197,12 +197,12 @@ static void npad_states(Cpu *c, uint32_t want) {
     int supported = id_supported(id);
     // Split 模式下不要求 styles 掩码包含 0x4/0x10：游戏通常只声明 JoyDual，
     // 但在 SetNpadJoyAssignmentModeSingle 之后按 JoyRight/JoyDual 轮询状态。
-    // 兼容：若游戏仍用切换前缓存的旧重载（id=0 的 JoyDual、id=1 的 JoyLeft），
-    // 也返回 live 合并状态，避免菜单输入突然失效；样式/分配模式门控仍由
-    // GetNpadStyleSet/GetNpadJoyAssignment 决定。
-    int want_live = connected_style == want ||
-                    (split && id == 0 && want == STYLE_JOY_DUAL) ||
-                    (split && id == 1 && want == STYLE_JOY_LEFT);
+    // 兼容（《健身环大冒险》按键被吞问题）：安装指南的说明窗口、标题菜单等
+    // 通用 UI 代码可能仍用切换前的 FullKey/JoyDual/JoyLeft 等旧重载去轮询
+    // Player1/Player2。只要该 id 在当前拆分布局里存在，就返回 live 状态，
+    // 否则这些路径会一直读到“未连接→无按键”，表现为 A/Plus 时灵时不灵。
+    // 样式/分配模式门控仍由 GetNpadStyleSet/GetNpadJoyAssignment 决定。
+    int want_live = connected_style == want || (split && (id == 0 || id == 1));
     int live = want && enabled && supported && want_live && (split || (styles & want));
     plat_mutex_unlock(&lock);
     if (live) {
@@ -248,6 +248,26 @@ static void npad_states(Cpu *c, uint32_t want) {
             s.buttons = lb | rb;              // 两侧按键都保留
             s.lx = lx; s.ly = ly;
             s.rx = rx; s.ry = ry;
+        }
+        // 《健身环大冒险》适配：防漏读按键保持（见 input.h / input_hold_buttons）。
+        // 必须放在所有合并之后：物理蓝牙 Joy-Con 的按键是在上面的
+        // ringcon_hid_merge_side 里才并进 s.buttons 的。按来源分通道，避免右手柄
+        // 的 A 被镜像到左手柄（Player2）状态上。
+        input_hold_buttons(split && id == 0 ? 1 : split && id == 1 ? 0 : 2, &s.buttons);
+        // 《健身环大冒险》诊断：打印“游戏实际读到的按键”（只在掩码变化时打印，
+        // 总限 40 行）。与 ringcon_hid.c 的 "button down" 对照即可区分：
+        //   有 button down、没有这一行 -> 按键没有走到游戏读取的这条 Npad 路径；
+        //   两行都有但页面不动       -> 门控在页面状态机（消息窗口/静立标定）。
+        if (s.buttons) {
+            static uint64_t last_mask;
+            uint64_t prev = __atomic_exchange_n(&last_mask, s.buttons, __ATOMIC_RELAXED);
+            static volatile int32_t btn_logs;
+            if (s.buttons != prev && plat_xadd32(&btn_logs, 1) < 40)
+                rt_log("[HLE_INFO] hid: game read buttons=%#llx via GetNpadStates(id=%#x, want=%s)",
+                       (unsigned long long)s.buttons, id,
+                       want == STYLE_JOY_DUAL ? "JoyDual" : want == STYLE_JOY_LEFT ? "JoyLeft"
+                       : want == STYLE_JOY_RIGHT ? "JoyRight" : want == STYLE_HANDHELD ? "Handheld"
+                                                                                   : "FullKey");
         }
     }
     static volatile int32_t split_logs;

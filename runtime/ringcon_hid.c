@@ -91,6 +91,27 @@
 // 2π：motion_feed 要 rad/s，而 Joy-Con 解算出来的是 revolutions/s。
 #define RINGCON_TWO_PI 6.283185307179586476925286766559
 
+// ---- 六轴静止零偏自适应校准（《健身环大冒险》绑腿静立标定的关键） ----
+//
+// 原装 Joy-Con 的陀螺仪即使完全静止也有约 0.002..0.006 rev/s 的零偏。MotionFusion
+// 会把它逐帧积分进 angle，方向矩阵 dir 也会绕重力轴缓慢偏航（实测站立约 100 s 后
+// dir.diag 从 1.0 漂到 0.49、angle 累计到 0.4 rev）。游戏的“静立标定”页面用
+// SixAxisSensorState 的 accel/gyro/dir 做静默判定，这段漂移会让页面误以为腿还在动。
+//
+// 处理办法（左右手柄各自独立）：
+//   1) 静止判定：| |acc|-1g | < 0.20g（不是失重/甩动），相邻报告 |dAcc| < 0.015g，
+//      且三轴原始 |gyro| < 0.025 rev/s；
+//   2) 零偏估计：静止时 gyro_bias[i] += alpha*(gyro[i]-gyro_bias[i])；初始收敛用
+//      alpha=0.10，收敛后用 0.02（约 1 s 时间常数）持续跟踪温漂；
+//   3) 去偏 + 死区：交给 motion_feed 之前减去 gyro_bias，残余 |g| < 0.008 rev/s 归零；
+//   4) 首次收敛时对该侧重置一次 MotionFusion：angle 从 0 重新积分、dir 按当前重力
+//      重新对齐，把启动阶段累积的漂移清零（之后不再重复重启）。
+#define RINGCON_GYRO_REST_RPS 0.025f    // 静止判定的原始角速度上限（rev/s）
+#define RINGCON_GYRO_DEAD_RPS 0.008f    // 去偏后的死区（rev/s）
+#define RINGCON_ACC_REST_DG 0.015f      // 静止判定的相邻加速度差上限（g）
+#define RINGCON_ACC_REST_BAND 0.20f     // 静止判定的 | |acc|-1g | 上限（g）
+#define RINGCON_GYRO_BIAS_SAMPLES 40    // 连续静止多少条报告后认为零偏收敛
+
 // 每 0x30 报告解析一次六轴，但只在有报告时更新融合；60 Hz 足够游戏使用。
 
 typedef struct {
@@ -105,6 +126,17 @@ typedef struct {
     int logged_imu;                 // 每侧第一次 0x30 报告时打印原始/换算后的六轴（诊断）
     uint64_t next_log_ns;           // 周期性诊断日志的时间点
     uint64_t next_button_log_ns;    // 按键“按下沿”诊断日志的时间点（确认 UI 输入是否到达游戏）
+
+    // 六轴静止零偏自适应校准（只由该手柄自己的设备线程访问，不需要加锁）。
+    //   gyro_bias      ：学习到的静态零偏，单位 rev/s（与 gyro_value 的输出一致）；
+    //   last_acc       ：上一条 0x30 报告的加速度（g），用来算相邻样本差 |dAcc|；
+    //   gyro_static_run：连续满足静止条件的报告数；
+    //   gyro_bias_ready：1 = 零偏已收敛，可以放心去偏、并重置一次姿态融合。
+    double gyro_bias[3];
+    double last_acc[3];    // 用 double：与 feed_motion 里的 acc[3] 同类型，可直接 memcpy
+    int have_last_acc;
+    int gyro_static_run;
+    int gyro_bias_ready;
 
     // 摇杆 SPI 校准：center 是 0..4095 的中心，min/max 是“向下/向上的有效行程”。
     uint16_t stick_center[2], stick_min[2], stick_max[2];
@@ -818,7 +850,61 @@ static void feed_motion(JoyDev *d, const uint8_t *r, uint64_t now_ns) {
                (double)ax, (double)ay, (double)az, (double)gx, (double)gy, (double)gz);
     }
     double acc[3] = {ax, ay, az};
-    double gyro[3] = {gx * RINGCON_TWO_PI, gy * RINGCON_TWO_PI, gz * RINGCON_TWO_PI};
+    double gyro_rev[3] = {gx, gy, gz};   // rev/s：静止判定与零偏估计都用这个单位
+
+    // ---- 静止零偏自适应校准（每个手柄独立；常量说明见文件顶部） ----
+    // 静止判定使用“相邻报告差”而不是单纯阈值，避免把缓慢转动误判成静止：
+    //   |dAcc| < 0.015 g 且 | |acc|-1 g | < 0.20 g 且三轴 |gyro| < 0.025 rev/s。
+    int is_static = 0;
+    if (d->have_last_acc) {
+        double dx = acc[0] - d->last_acc[0];
+        double dy = acc[1] - d->last_acc[1];
+        double dz = acc[2] - d->last_acc[2];
+        double dacc = sqrt(dx * dx + dy * dy + dz * dz);
+        double an = sqrt(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]);
+        double gmax = fmax(fabs(gyro_rev[0]), fmax(fabs(gyro_rev[1]), fabs(gyro_rev[2])));
+        if (dacc < RINGCON_ACC_REST_DG && fabs(an - 1.0) < RINGCON_ACC_REST_BAND &&
+            gmax < RINGCON_GYRO_REST_RPS)
+            is_static = 1;
+    }
+    memcpy(d->last_acc, acc, sizeof acc);
+    d->have_last_acc = 1;
+
+    if (is_static) {
+        if (d->gyro_static_run < 1000000) d->gyro_static_run++;
+        // 首次收敛快（0.10），收敛后慢（0.02），持续跟踪温度带来的缓慢漂移。
+        double alpha = d->gyro_bias_ready ? 0.02 : 0.10;
+        for (int i = 0; i < 3; i++)
+            d->gyro_bias[i] += alpha * (gyro_rev[i] - d->gyro_bias[i]);
+        if (!d->gyro_bias_ready && d->gyro_static_run >= RINGCON_GYRO_BIAS_SAMPLES) {
+            d->gyro_bias_ready = 1;
+            double mag = sqrt(d->gyro_bias[0] * d->gyro_bias[0] +
+                              d->gyro_bias[1] * d->gyro_bias[1] +
+                              d->gyro_bias[2] * d->gyro_bias[2]);
+            rt_log("[HLE_INFO] ringcon-hid: Joy-Con %s gyro static bias settled after %d reports: "
+                   "bias=(%.4f, %.4f, %.4f) rev/s (|bias|=%.4f, deadzone %.4f); "
+                   "MotionFusion restarted to clear the startup drift",
+                   side_name(d->side), d->gyro_static_run,
+                   d->gyro_bias[0], d->gyro_bias[1], d->gyro_bias[2], mag,
+                   (double)RINGCON_GYRO_DEAD_RPS);
+            // 把启动阶段（零偏尚未学会时）积分出来的 angle 和 dir 偏航清零，让游戏
+            // 从“当前真实重力方向”重新开始；只在首次收敛时执行一次。
+            if (g_motion[d->side]) motion_restart(g_motion[d->side]);
+        }
+    } else {
+        d->gyro_static_run = 0;   // 一旦有真实运动就重新计数（零偏本身保留）
+    }
+
+    // 去偏 + 死区：始终减去当前零偏估计（未收敛时从 0 逐步逼近），残余角速度
+    // 小于 0.008 rev/s（约 2.9°/s）时归零，防止 angle/dir 在静立时继续缓慢漂移。
+    for (int i = 0; i < 3; i++) {
+        double g = gyro_rev[i] - d->gyro_bias[i];
+        if (fabs(g) < RINGCON_GYRO_DEAD_RPS) g = 0.0;
+        gyro_rev[i] = g;
+    }
+
+    double gyro[3] = {gyro_rev[0] * RINGCON_TWO_PI, gyro_rev[1] * RINGCON_TWO_PI,
+                      gyro_rev[2] * RINGCON_TWO_PI};
     if (g_motion[d->side]) motion_feed(g_motion[d->side], acc, gyro, now_ns);
 }
 
@@ -1009,6 +1095,12 @@ static void device_thread(void *arg) {
             }
             d->logged_first_report = 0;
             d->logged_imu = 0;          // 重连后重新打印首个 IMU 样本（核对轴/符号）
+            // 重新连接后陀螺仪的静态零偏可能不同（温度/装配差异），必须重新学习；
+            // 否则会把上一次手柄的零偏继续减掉，静立标定反而更不稳。
+            memset(d->gyro_bias, 0, sizeof d->gyro_bias);
+            d->have_last_acc = 0;
+            d->gyro_static_run = 0;
+            d->gyro_bias_ready = 0;
             d->next_log_ns = kern_now_ns() + 5000000000ull;
             d->next_ring_try_ns = kern_now_ns() + 5000000000ull;
             publish_connected(side, side == RINGCON_SIDE_RIGHT ? d->ring_enabled : 0);
@@ -1042,6 +1134,11 @@ static void device_thread(void *arg) {
             d->ring_enabled = 0;
             d->logged_first_report = 0;
             d->logged_imu = 0;          // 断开重连后重新打印首个 IMU 样本
+            // 零偏状态同样清零：新连接是一颗“新”陀螺仪，需要重新做静止校准。
+            memset(d->gyro_bias, 0, sizeof d->gyro_bias);
+            d->have_last_acc = 0;
+            d->gyro_static_run = 0;
+            d->gyro_bias_ready = 0;
             close_dev(d);
             plat_wait_ns(500000000ull);
             continue;
