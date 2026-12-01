@@ -25,10 +25,24 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cfg.h"
 #include "host.h"
 #include "ipc.h"
 #include "platform/platform.h"
 #include "ringcon_hid.h"   // 原装蓝牙 Ring-Con 的实时压力值
+
+// 《健身环大冒险》适配：高频手柄诊断默认关闭，只有 XC3_HID_DIAG=1（环境变量或 xc3.ini
+// 的同名键）才输出。hidbus 的轮询写入线程每秒都会检查一次 diag，格式化一整行 11 槽位
+// 环形缓冲会让这个 125 Hz 线程多做一次字符串/整数格式化并写日志；设备连接/错误等
+// 一次性日志不受影响。
+static int hid_diag_on(void) {
+    static int on = -1;   // -1 = 还没读过配置
+    if (on < 0) {
+        const char *e = cfg_get("XC3_HID_DIAG");
+        on = e && *e && strcmp(e, "0") && strcmp(e, "off") && strcmp(e, "OFF");
+    }
+    return on;
+}
 
 #define HIDBUS_SHARED_SIZE 0x1000u
 #define HIDBUS_MAX_DEVICES 0x13u
@@ -432,8 +446,11 @@ static uint64_t sdk_module_base(void) {
 }
 
 // 每 1000 ms 打一行（force=1 时立即打）。index 必须等于 BusHandle.internal_index。
+// 《健身环大冒险》适配：默认不输出（XC3_HID_DIAG=1 才输出），避免轮询线程周期性地
+// 扫描 11 个槽位并格式化日志；开启后仍保持原来的 1 秒限频。
 static void hidbus_diag_slot(const HidbusSlot *slot, unsigned index, int force) {
     static volatile int64_t last_ms;
+    if (!hid_diag_on()) return;   // 默认关闭，见函数上方说明
     uint64_t now = plat_now_ms();
     int64_t last = __atomic_load_n(&last_ms, __ATOMIC_RELAXED);
     if (!force && last && now - (uint64_t)last < 1000) return;

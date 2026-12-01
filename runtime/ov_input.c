@@ -19,6 +19,18 @@
 #include "platform/platform.h"
 #include "ringcon_hid.h"   // 原装蓝牙 Joy-Con (L)/(R) 的按键/摇杆/六轴
 
+// 《健身环大冒险》适配：高频手柄诊断默认关闭，只有 XC3_HID_DIAG=1（环境变量或 xc3.ini
+// 的同名键）才输出。[LegCheck] 每读一次左手六轴都会调用 six_leg_diag()，关闭后连
+// 逐样本差值的 sqrt 统计都不做，只保留设备连接/状态切换等一次性日志。
+static int hid_diag_on(void) {
+    static int on = -1;   // -1 = 还没读过配置
+    if (on < 0) {
+        const char *e = cfg_get("XC3_HID_DIAG");
+        on = e && *e && strcmp(e, "0") && strcmp(e, "off") && strcmp(e, "OFF");
+    }
+    return on;
+}
+
 typedef struct { int64_t sampling; uint64_t buttons; int32_t lx, ly, rx, ry; uint32_t attributes, pad; } NpadState;
 typedef struct { int64_t sampling; int32_t x, y, dx, dy, wx, wy; uint32_t buttons, attributes; } MouseState;
 typedef struct { int64_t sampling; uint32_t modifiers, attributes; uint64_t keys[4]; } KeyboardState;
@@ -787,6 +799,9 @@ static int six_native_side(uint32_t handle, int side) {
 static void six_leg_diag(uint32_t handle, const MotionState *s, int n, int live) {
     static volatile int32_t reads;
     static volatile int64_t next_summary_ns;
+    // 《健身环大冒险》适配：诊断默认关闭（XC3_HID_DIAG=1 开启）。关闭时直接返回，
+    // 下面的时钟读取、逐样本差值统计（最多 15 次 sqrt）与整行格式化都不再执行。
+    if (!hid_diag_on()) return;
     uint64_t now = kern_now_ns();
     int idx = (int)plat_xadd32(&reads, 1);
     if (idx >= 5) {

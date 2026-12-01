@@ -119,6 +119,14 @@ struct RtThread {
     // 因此用原子读写（不需要 G 锁），这样主线程完全阻塞时其他线程仍能给出一致采样。
     uint32_t last_svc;         // 最新的 SVC 号（见 svc.c 的 svc_body）
     uint64_t last_svc_pc;      // 该 SVC 的 Guest PC（main+offset，可直接查 gen 代码）
+    // 《健身环大冒险》适配：等虚拟核心的累计耗时。
+    // 之前只能开 XC3_CORE_DIAG（每条等待都做分类/采样，开销大）才能看到“谁在等核心”；
+    // 3D 主界面掉帧需要常态数据，所以在 core_take 的慢路径只记两个时钟：
+    //   cw_t0 = 本次开始排队的时刻（0 = 当前没在等）；
+    //   cw_ns / cw_n = 本统计窗口内累计等待纳秒 / 次数（每 600 帧由 kern_core_diag_frame 汇总并清零）。
+    // 写者是线程自己（core_take），读者只在持有内核锁 G 时遍历，正常路径没有任何额外加锁。
+    uint64_t cw_t0, cw_ns;
+    uint32_t cw_n;
 };
 
 static PlatMutex G = PLAT_MUTEX_INIT;
@@ -612,6 +620,44 @@ static int eff_prio(const RtThread *o) {
 // The priority the virtual cores go by: raw with XC3_ASYNC_PREEMPT=0, as before.
 static int prio_of(const RtThread *t) { return g_ap > 0 ? eff_prio(t) : t->prio; }
 
+// ---- 《健身环大冒险》适配：主线程“等核心”期间的临时优先级提升（默认开启） ----
+// 现场机制（《健身环大冒险》专有，和《异度神剑3》的线程布局不同）：
+//   - 主线程 0x1001 的核心掩码是 0x1，只能跑虚拟 Core 0，优先级 p44；
+//   - 纯 Job 工作线程 0x100c/0x100d 启动后被放宽为 0x7（也能跑 Core 0），同样是 p44；
+//   - 主线程等 Job 完成事件时会让出 Core 0；worker 完成收尾并 signal 完成事件后仍会继续
+//     执行一段 Guest 代码，此时主线程被唤醒，但 core_offer() 只能把 Core 0 给它；
+//   - core_kick() 只抢“严格更差”的持有者（op[i] <= wp[k] 直接跳过，优先级相等也不抢），
+//     于是主线程必须等 worker 自己阻塞/让出核心，等待时间在一个任务阶段内没有上界。
+// Horizon 的调度器对同优先级线程做时间片轮转，不会这样无限等待；这里用“等待期间按
+// 高 1 级计算”（p44 -> p43）近似这一语义：
+//   - 只在“主线程已排进 g_core_wait、cur_core < 0”时生效（见 wait_prio）；
+//   - 主线程拿到核心后立即恢复原始优先级，不改变任何 Guest 字段，也不放宽任何线程的
+//     核心掩码，因此不会引入新的并发（旧实验里“永久放宽掩码”才导致启动界面闪烁和
+//     main+0xfe9c10 的并发竞争）；
+//   - 被抢占的持有者仍然只在检查点（SVC / 间接调用）让出，和现有的异步抢占语义一致。
+// XC3_MAIN_CORE_BOOST=0（环境变量或 xc3.ini）可关闭，用于对比验证。
+static int g_main_boost = -1;   // -1 = 还没读配置
+static int main_boost_on(void) {
+    if (g_main_boost < 0) {
+        const char *e = cfg_get("XC3_MAIN_CORE_BOOST");
+        g_main_boost = !(e && (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "OFF")));
+        // 只打一次（第一次被调度路径调用时），方便对照 XC3_MAIN_CORE_BOOST=0 的日志。
+        rt_log("[HLE_INFO] kernel: main thread displaces equal-priority core holders while it waits for a core "
+               "(XC3_MAIN_CORE_BOOST=%d)", g_main_boost);
+    }
+    return g_main_boost;
+}
+
+// 等待者的“调度优先级”：主线程等核心时临时高 1 级（见上）。只在比较等待者时使用；
+// 持有者的优先级仍用 prio_of()，保持“只有更差的持有者才让出”的原有语义。
+static int wait_prio(const RtThread *w) {
+    int p = prio_of(w);
+    if (p > 1 && main_boost_on() && w == __atomic_load_n(&g_main, __ATOMIC_RELAXED) &&
+        __atomic_load_n(&w->cur_core, __ATOMIC_RELAXED) < 0)
+        p--;
+    return p;
+}
+
 // TLR+0x100 disable_count, +0x102 interrupt_flag (any thread may read them; the flag is set from outside as the
 // kernel does).
 static volatile uint16_t *ap_tlr(const RtThread *t) { return (volatile uint16_t *)(t->tlr + 0x100); }
@@ -969,6 +1015,40 @@ static void dg_sample(RtThread *t) {
 
 // perf_present, every present: a line for a present over 25 ms, the 60-present summary.
 void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns) {
+    // 《健身环大冒险》适配：每 120 个 Present 汇总一次“谁在为虚拟核心排队、排了多久”。
+    // core_take 的慢路径只在开始/结束各读一次时钟，这里（持有 G）遍历线程表汇总并清零，
+    // 正常路径没有日志和格式化开销。窗口取 120 帧而不是异步抢占统计的 600 帧：3D 主界面
+    // 掉到 8.5 fps 时 600 帧要 70 秒，一次测试可能一行都打不出来；120 帧在 8.5 fps 下约
+    // 14 秒、60 fps 下约 2 秒，足够定位且不会刷屏。判读方法：
+    //   - main 的等待时间接近帧间隔 → 主线程确实被核心调度卡住（本次 wait_prio 提升
+    //     针对的就是这种场景，可用 XC3_MAIN_CORE_BOOST=0 对比）；
+    //   - main 接近 0、某个 worker 很大 → 瓶颈在 worker 拿不到核心，继续按该线程的
+    //     掩码/优先级分析（掩码受限会同时打印 mask-limited 警告）；
+    //   - 全部接近 0 → 掉帧不是虚拟核心调度造成的，应转向 Guest 计算量或 GPU 方向。
+    if (frame && frame % 120 == 0) {
+        struct { uint32_t h; int prio; uint64_t ns; uint32_t n; } top[2] = {{0}};
+        uint64_t all_ns = 0, main_ns = 0;
+        uint32_t all_n = 0, main_n = 0;
+        lock();
+        for (RtThread *tt = g_all; tt; tt = tt->all) {
+            uint32_t n = tt->cw_n;
+            if (!n && !tt->cw_ns) continue;
+            all_ns += tt->cw_ns, all_n += n;
+            if (tt->is_main) main_ns = tt->cw_ns, main_n = n;
+            for (int i = 0; i < 2; i++) {   // 只保留等待时间最长的两个线程
+                if (tt->cw_ns <= top[i].ns) continue;
+                for (int k = 1; k > i; k--) top[k] = top[k - 1];
+                top[i].h = tt->handle, top[i].prio = tt->prio, top[i].ns = tt->cw_ns, top[i].n = n;
+                break;
+            }
+            tt->cw_ns = 0, tt->cw_n = 0;
+        }
+        unlock();
+        rt_log("kernel: frame %llu: core waits: main %u waits %.2f ms, worst %#x p%d %u waits %.2f ms, "
+               "%#x p%d %u waits %.2f ms; all %u waits %.2f ms",
+               (unsigned long long)frame, main_n, main_ns / 1e6, top[0].h, top[0].prio, top[0].n, top[0].ns / 1e6,
+               top[1].h, top[1].prio, top[1].n, top[1].ns / 1e6, all_n, all_ns / 1e6);
+    }
     if (g_ap > 0 && frame && frame % 600 == 0) {   // XC3_ASYNC_PREEMPT counters since the start
         lock();
         uint64_t v[8] = {g_ap_sent, g_ap_taken, g_ap_host, g_ap_pc, g_ap_deferred, g_ap_fail, g_ap_spin_ok, g_sync36};
@@ -1067,7 +1147,7 @@ static void core_grant(int c) {
     int bpri = 0;
     for (RtThread **p = &g_core_wait; *p; p = &(*p)->cnext) {
         if (!core_allowed(*p, c)) continue;
-        int pr = prio_of(*p);
+        int pr = wait_prio(*p);   // 主线程等核心期间按高 1 级参与核心分配（见 wait_prio）
         if (!b || pr < bpri || (pr == bpri && (*p)->cseq < b->cseq)) {
             b = *p;
             bp = p;
@@ -1115,7 +1195,9 @@ static void core_put(RtThread *t) {
 static int core_better_waiter(const RtThread *t, int c) {
     int tp = prio_of(t);
     for (const RtThread *w = g_core_wait; w; w = w->cnext)
-        if (core_allowed(w, c) && prio_of(w) < tp) return 1;
+        // 等待者用 wait_prio：主线程等核心期间视为高 1 级（见 wait_prio 的说明），
+        // 这样同优先级的 p44 Job worker 也会在下一个检查点让出 Core 0。
+        if (core_allowed(w, c) && wait_prio(w) < tp) return 1;
     return 0;
 }
 
@@ -1128,7 +1210,7 @@ static void core_kick(void) {
     int wp[64], op[NCORE], n = 0, claimed = 0;
     for (int i = 0; i < NCORE; i++) op[i] = g_core_owner[i] ? prio_of(g_core_owner[i]) : 0;
     for (RtThread *p = g_core_wait; p && n < 64; p = p->cnext) {
-        int i = n++, pp = prio_of(p);
+        int i = n++, pp = wait_prio(p);   // 主线程等核心期间按高 1 级排序/认领（见 wait_prio）
         for (; i > 0 && (wp[i - 1] > pp || (wp[i - 1] == pp && w[i - 1]->cseq > p->cseq)); i--) {
             w[i] = w[i - 1];
             wp[i] = wp[i - 1];
@@ -1160,6 +1242,16 @@ static void core_kick(void) {
         }
         __atomic_store_n(&o->preempt, 1, __ATOMIC_RELEASE);
     }
+}
+
+// 《健身环大冒险》适配：结算一次“等虚拟核心”的耗时（core_take 慢路径开始计时）。
+// 只在拿到核心时累加两个整数，不打印日志；每 120 帧由 kern_core_diag_frame 汇总，
+// 用来回答“3D 主界面掉帧时，主线程/哪个线程真的在为虚拟核心排队”。
+static void cw_end(RtThread *t) {
+    if (!t->cw_t0) return;
+    t->cw_ns += kern_now_ns() - t->cw_t0;
+    t->cw_n++;
+    t->cw_t0 = 0;
 }
 
 static void core_take(RtThread *t) {
@@ -1210,6 +1302,7 @@ static void core_take(RtThread *t) {
         }
     }
     acct(t, S_CORE);
+    t->cw_t0 = kern_now_ns();   // 开始为虚拟核心排队（见 cw_end 的说明）
     t->cseq = ++g_wseq;
     t->cnext = g_core_wait;
     g_core_wait = t;
@@ -1240,6 +1333,7 @@ static void core_take(RtThread *t) {
             dg_sample(t);
         }
     }
+    cw_end(t);   // 拿到虚拟核心：结算本次排队耗时（每 600 帧汇总一次）
     if (g_diag > 0) dg_done(t);
     if (t->grant_at) {
         uint64_t d = kern_now_ns() - t->grant_at;

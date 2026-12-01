@@ -71,12 +71,26 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cfg.h"
 #include "host.h"
 #include "input.h"    // input_poll：把宿主键盘/手柄合并成 Switch npad 按键与摇杆
 #include "ipc.h"
 #include "ov.h"       // ov_handheld()：把当前运行模式（docked/handheld）映射成 Npad 样式
 #include "platform/platform.h"
 #include "ringcon_hid.h"   // 原装蓝牙 Joy-Con (L)/(R) 的按键/摇杆
+
+// 《健身环大冒险》适配：安装指南 / 腿部校准的周期探针默认关闭，只有 XC3_HID_DIAG=1
+// （环境变量或 xc3.ini 的同名键）才输出。这些探针在标定页每帧被调用（内部限频后仍会
+// 每 500 ms 格式化一整行状态），装带/校准完成后就不该再产生后台日志开销。
+// 观察器安装、致命错误等一次性日志不受影响。
+static int hid_diag_on(void) {
+    static int on = -1;   // -1 = 还没读过配置
+    if (on < 0) {
+        const char *e = cfg_get("XC3_HID_DIAG");
+        on = e && *e && strcmp(e, "0") && strcmp(e, "off") && strcmp(e, "OFF");
+    }
+    return on;
+}
 
 #define HID_SHARED_SIZE 0x40000u   // nn::hid::detail::SharedMemoryFormat（yuzu 静态断言 0x40000）
 #define HID_PERM_RW 3u
@@ -994,7 +1008,8 @@ static void obs_leg_calibration(Cpu *c) {
     plat_xadd32(&g_ig.cal_page_calls, 1);   // 供 [InstallGuide] 心跳区分“两条观测链”
     uint64_t now = kern_now_ns();
     static volatile int64_t next_ns;
-    if (now >= (uint64_t)__atomic_load_n(&next_ns, __ATOMIC_RELAXED)) {
+    // 《健身环大冒险》适配：诊断默认关闭（XC3_HID_DIAG=1 开启），跳到下面直接执行原函数。
+    if (hid_diag_on() && now >= (uint64_t)__atomic_load_n(&next_ns, __ATOMIC_RELAXED)) {
         __atomic_store_n(&next_ns, (int64_t)(now + 500000000ull), __ATOMIC_RELAXED);
         uint64_t page = arg_x(c, 0);
         uint64_t helper = 0, manager = 0;
@@ -1084,6 +1099,9 @@ static void hid_install_guide_tick(void) {
                     last_cs = 0xFFFFFFFFu, last_calls = 0xFFFFFFFFu, last_cal_calls = 0xFFFFFFFFu;
     uint64_t now = kern_now_ns();
     int64_t n = next_ns;
+    // 《健身环大冒险》适配：诊断默认关闭（XC3_HID_DIAG=1 开启）。关闭时连 500 ms 的
+    // 状态采样与字符串格式化都不做，只保留观察器本身（它不产生日志）。
+    if (!hid_diag_on()) return;
     if (n && (int64_t)now < n) return;
     next_ns = (int64_t)now + 500000000ll;   // 500 ms 采样一次
 
