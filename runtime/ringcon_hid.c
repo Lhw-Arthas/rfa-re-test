@@ -34,6 +34,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #include "host.h"
 #include "input.h"
@@ -463,7 +464,7 @@ static int joy_init(JoyDev *d) {
 }
 
 // ---- 设备枚举 / 打开 --------------------------------------------------------------------
-// 打开一个 HID 接口句柄用于真实收发（第二步，仅对确认过的 Joy-Con 调用）。
+// 打开一个 HID 接口句柄用于真实收发（仅对路径匹配确认过的 Joy-Con 调用）。
 //   - GENERIC_READ | GENERIC_WRITE：收发 Report 0x01/0x21（初始化子命令）与 0x30 输入报告；
 //   - FILE_SHARE_READ | FILE_SHARE_WRITE：允许 Steam、手柄工具或另一个 xc3 实例同时持有
 //     句柄，不会因为我们已经打开而让它们失败，反之亦然；
@@ -481,6 +482,38 @@ static HANDLE open_hid_path(const wchar_t *path, DWORD *err) {
     return h;
 }
 
+// 把 Windows 设备接口路径按 ASCII 转小写（只用于字符串匹配）。
+// 路径里的字母都是 ASCII，不需要完整的 Unicode 大小写折叠。
+// 返回 0 = 路径超出固定缓冲区（宁可跳过，也不截断后误匹配）；1 = 成功。
+static int path_lower_copy(const wchar_t *src, wchar_t *dst, size_t cap) {
+    size_t n = wcslen(src);
+    if (n + 1 > cap) return 0;
+    for (size_t i = 0; i <= n; i++) {
+        wchar_t c = src[i];
+        dst[i] = (c >= L'A' && c <= L'Z') ? (wchar_t)(c - L'A' + L'a') : c;
+    }
+    return 1;
+}
+
+// 判断接口路径是否为目标的 Joy-Con HID 顶层接口（左手 PID 0x2006 / 右手 0x2007）。
+// 设备管理器实测的两种真实路径格式：
+//   USB:      \\?\hid#vid_057e&pid_2006#...
+//   蓝牙 HID: \\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002057e_pid&2006\...
+// 蓝牙路径的 VID 带 0002 前缀（vid&0002057e），并且部分 Windows 蓝牙栈上
+// HidD_GetAttributes 会返回 VendorID = 0，因此匹配只看路径字符串，不看设备属性。
+// 必须以 "\\?\hid#" 开头：SetupAPI 还会枚举到父级 bthenum 等节点，它们没有
+// HID 报告通道，打开只会失败或收不到 0x30 报告。
+// 匹配规则：路径转小写后同时包含 "057e" 与 "2006"/"2007" 两个子串。
+static int is_joycon_iface(const wchar_t *path, uint16_t pid) {
+    wchar_t low[1024];
+    if (!path_lower_copy(path, low, sizeof low / sizeof low[0])) return 0;
+    static const wchar_t prefix[] = L"\\\\?\\hid#";   // 即 \\?\hid#
+    if (wcsncmp(low, prefix, sizeof prefix / sizeof prefix[0] - 1) != 0) return 0;
+    // VID 0x057E：USB 写作 "vid_057e"，蓝牙写作 "vid&0002057e"，两者都包含 "057e"。
+    if (!wcsstr(low, L"057e")) return 0;
+    return wcsstr(low, pid == JOYCON_L_PID ? L"2006" : L"2007") != NULL;
+}
+
 // 在 SetupAPI 里找 VID=0x057E、PID=0x2006/0x2007 的 HID 接口，打开第一个可用的。
 static int open_joycon(JoyDev *d) {
     // 已经持有通信句柄时绝不枚举（device_thread 也只在 d->h == NULL 时才调用本函数）。
@@ -495,6 +528,7 @@ static int open_joycon(JoyDev *d) {
     uint16_t want_pid = side_pid(d->side);
     uint64_t now = kern_now_ns();
     static uint64_t last_fail_log[2];
+    static uint64_t last_match_log[2];   // “matched HID interface”日志的限流时间点（每侧独立）
     int ok = 0;
 
     for (DWORD i = 0; !ok; i++) {
@@ -515,36 +549,25 @@ static int open_joycon(JoyDev *d) {
             continue;
         }
 
-        // 第一步：零权限属性探测（dwDesiredAccess = 0）。
-        // 不能按 "vid_057e&pid_2006" 字面量匹配设备路径：Windows 蓝牙 HID 的接口路径
-        // 在不同蓝牙栈/驱动上格式不统一，上一版的路径预过滤把真实 Joy-Con 全部过滤掉了。
-        // 这里改为先用“只查询属性”的方式打开接口：
-        //   - 不请求任何读写权限，所以即使某个 HID 设备（例如被独占的键鼠）拒绝读写，
-        //     这次打开也不会失败，更不会产生任何日志或警告；
-        //   - HidD_GetAttributes 走 IOCTL_HID_GET_DEVICE_ATTRIBUTES（FILE_ANY_ACCESS），
-        //     零权限句柄即可读取 VID/PID；
-        //   - 不匹配就立刻 CloseHandle 静默跳过，绝不干扰其他程序对该设备的使用；
-        //   - 同步句柄（不带 FILE_FLAG_OVERLAPPED），整个探测耗时以微秒计。
-        HANDLE probe = CreateFileW(detail->DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                   NULL, OPEN_EXISTING, 0, NULL);
-        if (probe == INVALID_HANDLE_VALUE) {
+        // 《健身环大冒险》适配：直接按设备接口路径匹配 Joy-Con，不再使用
+        // HidD_GetAttributes（原因见 is_joycon_iface 的说明：蓝牙路径的 VID 带
+        // 0002 前缀，且部分蓝牙栈返回 VendorID = 0）。路径转小写后要求：
+        //   1) 以 "\\?\hid#" 开头（跳过父级 bthenum 等节点）；
+        //   2) 同时包含 "057e" 与 "2006"（左手）/ "2007"（右手）。
+        if (!is_joycon_iface(detail->DevicePath, want_pid)) {
             free(detail);
-            continue;                      // 探测都打不开：静默跳过，不刷日志
-        }
-        HIDD_ATTRIBUTES probe_attr;
-        memset(&probe_attr, 0, sizeof probe_attr);
-        probe_attr.Size = sizeof probe_attr;
-        int match = HidD_GetAttributes(probe, &probe_attr) &&
-                    probe_attr.VendorID == JOYCON_VID && probe_attr.ProductID == want_pid;
-        CloseHandle(probe);
-        if (!match) {
-            free(detail);
-            continue;                      // 不是目标 Joy-Con：静默跳过
+            continue;                      // 不是目标 Joy-Con 的 HID 接口：静默跳过
         }
 
-        // 第二步：确认是目标 Joy-Con（VID 0x057E + PID 0x2006/0x2007）后，才用
-        // GENERIC_READ | GENERIC_WRITE 正式打开通信句柄。只有真正的 Joy-Con 才会走到
-        // 这里，因此即使被 Steam / BetterJoy 独占，日志也只会指向真正需要的那台设备。
+        // 命中目标接口：打印一次匹配日志（每侧 10 秒限流，避免手柄被其他程序
+        // 占用时每秒刷屏），然后直接打开读写句柄。这里绝不能再做属性过滤：
+        // 蓝牙 Joy-Con 的 VendorID 可能为 0，属性判断会把刚匹配到的设备又丢弃。
+        if (now - last_match_log[d->side] > 10000000000ull) {
+            last_match_log[d->side] = now;
+            rt_log("[HLE_INFO] ringcon-hid: matched HID interface %ls (Joy-Con %s)",
+                   detail->DevicePath, side_name(d->side));
+        }
+
         DWORD err = 0;
         HANDLE h = open_hid_path(detail->DevicePath, &err);
         free(detail);
@@ -568,14 +591,8 @@ static int open_joycon(JoyDev *d) {
             continue;
         }
 
-        HIDD_ATTRIBUTES attr;
-        memset(&attr, 0, sizeof attr);
-        attr.Size = sizeof attr;
-        if (!HidD_GetAttributes(h, &attr) || attr.VendorID != JOYCON_VID || attr.ProductID != want_pid) {
-            CloseHandle(h);
-            continue;
-        }
-
+        // 不再用 HidD_GetAttributes 复核 VID/PID：蓝牙 Joy-Con 的 VendorID 可能返回 0，
+        // 上面已按路径确认过身份，这里直接校验 HID 报告能力即可。
         PHIDP_PREPARSED_DATA prep = NULL;
         HIDP_CAPS caps;
         int caps_ok = HidD_GetPreparsedData(h, &prep) && prep &&
@@ -609,9 +626,12 @@ static int open_joycon(JoyDev *d) {
         // 丢掉可能残留的初始化报告（上一次打开时的旧 0x30/0x21）。
         while (dev_read(d, d->in_buf, d->in_len, 0) > 0) {}
         ok = 1;
-        rt_log("[HLE_INFO] ringcon-hid: opened native Joy-Con %s (VID %#x PID %#x, in=%u out=%u bytes)",
-               side_name(d->side), (unsigned)JOYCON_VID, (unsigned)want_pid, (unsigned)d->in_len,
-               (unsigned)d->out_len);
+        // 打开成功：立即打印连接日志（Left / Right 由 side_name 给出），随后
+        // device_thread 会马上执行 joy_init：SET_REPORT_MODE(0x30) -> ENABLE_IMU(1)
+        // -> SPI 摇杆/IMU 校准 -> 右手柄 Ring-Con MCU 外部设备初始化。
+        rt_log("[HLE_INFO] ringcon-hid: connected native Joy-Con %s (opened HID interface, VID %#x PID %#x, "
+               "in=%u out=%u bytes)", side_name(d->side), (unsigned)JOYCON_VID, (unsigned)want_pid,
+               (unsigned)d->in_len, (unsigned)d->out_len);
     }
 
     SetupDiDestroyDeviceInfoList(set);
