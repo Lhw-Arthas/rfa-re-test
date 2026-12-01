@@ -2211,6 +2211,153 @@ static void job_inflight_note(uint64_t job, uint32_t f8) {
     }
 }
 
+// ---- 《健身环大冒险》适配：slot 已投递但 Job worker 未被唤醒（f8=1, q118>=1）----
+//
+// 2026-12-01 停帧现场（E:\rft-install\testgame\logs\xc3.log 第 757-799 行）：
+//   - 主线程 0x1001 睡在 slot 0x1351cf390 的完成事件（slot+0x168，事件字=1）上；
+//   - slot+0xf8 == 1：f_7000f415e0 已经把 job 投进 slot 环形队列并置“已投递”，
+//     但 worker 始终没有进入 f_7000f41630 把状态推进到 2/9；
+//   - slot+0x118 == 1：slot 自己的环形队列里确实还有 1 个待处理 job；
+//   - slot+0x128 -> 0x171558ab0（"ActorCalcList" 任务），任务环 c0=5 / c4=0：
+//     5 个 Actor 计算条目已经入队，一个都没被 worker 取走；
+//   - 所有 Job worker（本作原始优先级 p44）都睡在 ReceiveMessageQueue 的条件变量
+//     （W_CONDVAR）上，主线程在 W_ADDRESS 上等 slot 完成事件。
+// 结论：主线程投递 job 之后，负责叫醒 worker 的那次条件变量 signal 丢了。
+// 这时绝不能沿用 job_event_ready 的 f8=0/9 完成信号补发：那会让主线程直接跳过
+// 5 个尚未执行的 Actor 条目，UI/控制器状态机（f_70000fe510 -> f_700010d1c0）
+// 永远不会前进。正确做法是给 worker 的条件变量补一次广播，让 ReceiveMessageQueue
+// 的等待返回，worker 重新检查消息队列/槽位后自然会取走 q118 里的 job 并执行全部条目，
+// 最后由 worker 自己正常 signal slot 完成事件。
+//
+// 安全边界（宁可少做，不可误伤）：
+//   1) 只处理“主线程明确睡在 slot+0x168 完成事件、事件字=1”的现场（kern_job_poll
+//      已经做过这层过滤），并且 slot 的 f8/q118/task 布局必须通过只读校验；
+//   2) 任务必须处于运行态（task+0x18=1/2）、任务自旋锁空闲（task+0x1c=0）、且任务
+//      环里确实还有未取走条目（c4 < c0）——三者缺一不发；
+//   3) 同一 slot 的该形态必须连续存在 >= 2 ms 才动手。正常帧里 f8=1 只存在几微秒，
+//      2 ms 轮询第一次只记录，第二次（>= 2 ms）才广播，不会干扰正常投递；
+//   4) 广播只使用与 SVC 0x1D（SignalProcessWideKey）完全相同的 lock_acquire_for()
+//      交接方式，绝不直接 wake()——直接 wake 会让等待者在没有拿到 user-mode 锁的
+//      情况下从 WaitProcessWideKeyAtomic 返回，破坏游戏的锁协议；同时绝不改写
+//      slot/task 的任何 Guest 字段；
+//   5) 候选 key 只取“原始优先级 == JOB_WORKER_PRIO(44) 且处于 W_CONDVAR”的线程：本作
+//      Job worker 都是 p44；主线程自己睡在 W_ADDRESS，不会被这里碰到。每个 key 按
+//      广播语义唤醒其上的全部等待者（与游戏自己 signal 的行为一致），上限 8 个 key /
+//      16 个线程，防止异常现场把整个等待队列掀翻；
+//   6) 前 8 次打印 [HLE_INFO] job-wake 日志，之后静默（与 job rescue 的限速一致）。
+//
+// 顺带审计（用户要求）：本 runtime 里条件变量的等待/广播是 SVC 0x1C/0x1D，
+// SignalToAddress 是 0x35、WaitForAddress 是 0x34。0x1C 的既有顺序已经是
+// “先写 key=1 -> lock_handoff 释放用户锁 -> 仍在 G 之下把线程挂进 g_wait ->
+// plat_cond_wait 才释放 G”，而 0x1D 必须先拿 G 才能 pick 等待者，所以两者之间
+// 不存在可插入的丢失唤醒窗口（kernel.c 的 0x1C 注释已记录这个顺序的来由）。
+// 这里不重复改动那条热路径，只复用同一套 lock_acquire_for 协议。
+#define JOB_WORKER_PRIO 44   // 本作 Job worker 线程的原始优先级（日志里的 p44，与 MAIN_PRIO 相同）
+static uint64_t g_nudge_job;        // 正在观察的 slot（0 = 没有）
+static uint64_t g_nudge_since_ms;   // 第一次看到 f8=1/q118>=1 形态的时间（毫秒）
+static uint64_t g_nudge_last_ms;    // 上次实际广播的时间（毫秒）
+static volatile int32_t g_nudge_logs;
+
+static void lock_acquire_for(RtThread *t, uint64_t addr, uint32_t tag);   // 定义在文件后部
+
+// 只读校验：“slot 已投递、worker 尚未开始处理”。返回 1 时填出任务与任务环计数。
+static int job_post_stalled(uint64_t job, uint64_t *task_out, uint32_t *c0_out, uint32_t *c4_out) {
+    uint32_t f8 = 0, q118 = 0;
+    if (!dbg_u32(job + 0xf8, &f8) || f8 != 1) return 0;      // 只认“已投递、未开始”
+    if (!dbg_u32(job + 0x118, &q118) || q118 == 0) return 0; // slot 队列里必须有 job
+    uint64_t task = 0;
+    if (!dbg_u64(job + 0x128, &task) || task == 0) return 0; // 当前关联的任务
+    if ((task & 7) || !plat_mem_readable(task, 0x140)) return 0;
+    uint64_t tvt = 0, hvt = 0;
+    // 任务对象和事件包装对象的第一个 qword 都应是模块内 vtable：排除 slot+0x128
+    // 恰好是普通堆指针的误判（与 job_event_ready 使用同一证据）。
+    if (!dbg_u64(task, &tvt) || tvt - 0x7000000000ull >= 0x40000000ull) return 0;
+    if (!dbg_u64(task + 0x28, &hvt) || hvt - 0x7000000000ull >= 0x40000000ull) return 0;
+    uint32_t state = 0, lock = 1, c0 = 0, c4 = 0;
+    // 0 = 刚构造/尚未开跑（f8=1 的 worker 还没进入 f_7000f41630 时就可能是 0），
+    // 1/2 = f_7000f403a0 的执行/汇总态。>2 不是有效任务状态，直接拒绝。
+    if (!dbg_u32(task + 0x18, &state) || state > 2) return 0;
+    if (!dbg_u32(task + 0x1c, &lock) || lock != 0) return 0;                    // 任务自旋锁必须空闲
+    if (!dbg_u32(task + 0xc0, &c0) || !dbg_u32(task + 0xc4, &c4)) return 0;
+    if (c4 >= c0) return 0;   // 没有“已入队但未被取走”的条目：不是本次形态
+    if (task_out) *task_out = task;
+    if (c0_out) *c0_out = c0;
+    if (c4_out) *c4_out = c4;
+    return 1;
+}
+
+// 持有 G：对 key 做一次与 SVC 0x1D 相同的广播。返回唤醒/交接的线程数。
+// lock_acquire_for 的语义：用户锁空闲 -> 直接把锁交给该线程并 wake()（wake() 内部
+// 会调用 core_offer()，被唤醒线程当场拿到一个允许的空闲虚拟核心）；锁被占 ->
+// 该线程转成 W_LOCK 排到锁等待队列，由锁的持有者在 lock_handoff 时叫醒。
+static int job_nudge_broadcast_locked(uint64_t key, uint32_t *handles, int max_handles) {
+    int woke = 0;
+    for (RtThread *w; woke < 8 && (w = pick(W_CONDVAR, key)) != NULL;) {
+        if (handles && woke < max_handles) handles[woke] = w->handle;
+        lock_acquire_for(w, w->waddr, w->wtag);
+        woke++;
+    }
+    int left = 0;
+    for (RtThread *w = g_wait; w && !left; w = w->next) left = w->wkind == W_CONDVAR && w->wkey == key;
+    if (!left) __atomic_store_n((uint32_t *)(uintptr_t)key, 0, __ATOMIC_SEQ_CST);  // 与 SVC 0x1D 一致
+    return woke;
+}
+
+// 持有 G：找出空闲 Job worker 的条件变量 key，逐个广播。返回被唤醒/交接的线程数。
+static int job_nudge_workers_locked(uint32_t *handles, int max_handles) {
+    uint64_t keys[8];
+    int nk = 0, nw = 0;
+    for (RtThread *w = g_wait; w && nk < 8; w = w->next) {
+        // 只认本作 Job worker：原始优先级 44，且正睡在条件变量上（ReceiveMessageQueue）。
+        // 主线程自己也是 p44，但它睡在 W_ADDRESS，不会被这个过滤命中。
+        if (w == __atomic_load_n(&g_main, __ATOMIC_RELAXED)) continue;
+        if (w->wkind != W_CONDVAR || w->prio != JOB_WORKER_PRIO) continue;
+        // 防御：key/锁地址必须仍可读，否则下面的广播会写坏宿主内存。
+        if (!w->wkey || !plat_mem_readable(w->wkey, 4)) continue;
+        if (!w->waddr || !plat_mem_readable(w->waddr, 4)) continue;
+        int seen = 0;
+        for (int i = 0; i < nk; i++)
+            if (keys[i] == w->wkey) { seen = 1; break; }
+        if (!seen) keys[nk++] = w->wkey;
+    }
+    for (int i = 0; i < nk && nw < max_handles; i++)
+        nw += job_nudge_broadcast_locked(keys[i], handles + nw, max_handles - nw);
+    return nw;
+}
+
+// 2 ms 周期的判定与执行入口（宿主看门狗或任意 unlock() 之后调用，不持有 G）。
+// 同一 slot 的 f8=1/q118>=1 形态必须连续存在 >= 2 ms 才广播。
+static void job_nudge_poll(uint64_t job) {
+    uint64_t task = 0;
+    uint32_t c0 = 0, c4 = 0;
+    if (!job_post_stalled(job, &task, &c0, &c4)) {
+        g_nudge_job = 0;   // 形态消失：下一次重新计时
+        return;
+    }
+    uint64_t now = plat_now_ms();
+    if (g_nudge_job != job) {   // 新现场：先记录首次出现时间，下一次轮询再决定
+        g_nudge_job = job;
+        g_nudge_since_ms = now;
+        g_nudge_last_ms = 0;
+        return;
+    }
+    if (now - g_nudge_since_ms < 2) return;                       // 正常帧的微秒级投递窗口
+    if (g_nudge_last_ms && now - g_nudge_last_ms < 2) return;     // 限速：2 ms 内最多广播一次
+    uint32_t handles[16];
+    int woke;
+    lock();
+    woke = job_nudge_workers_locked(handles, 16);
+    unlock();
+    if (!woke) return;
+    if (woke > 16) woke = 16;   // 一次广播最多记录 16 个句柄；多出的只计入唤醒数
+    g_nudge_last_ms = now;
+    for (int i = 0; i < woke; i++)
+        if (plat_xadd32(&g_nudge_logs, 1) < 8)
+            rt_log("[HLE_INFO] job-wake: nudged idle worker thread %#x for slot %#llx "
+                   "(f8=1, q118=1, c4 < c0; ring c0=%u c4=%u, task=%#llx)",
+                   handles[i], (unsigned long long)job, c0, c4, (unsigned long long)task);
+}
+
 // 《健身环大冒险》适配：worker slot 完成事件丢失的主动补救（宿主看门狗，每 2 ms 调用）。
 // kernel.h 有对外声明；boot.c 的 idle_watch 以 2 ms 周期调用，命中时才短暂拿 G，
 // 其他情况下只做几次无锁原子读和可读性检查，开销可以忽略。
@@ -2249,6 +2396,14 @@ void kern_job_poll(void) {
     // 按 slot 逻辑写 job+0xf8 会破坏游戏数据。任务事件由 WaitForAddress 的“全员入睡”
     // 快路径和 4 秒死锁看门狗处理。
     if (task_event_layout(waddr, NULL)) return;
+    // 《健身环大冒险》适配：f8=1 且 q118>=1 = job 已进入 slot 队列，但 worker 没被
+    // 叫醒（条件变量 signal 丢失）。这里只给空闲 Job worker 补一次条件变量广播；
+    // 绝不能补发完成事件——那会让 q118 里尚未执行的 Actor 条目被整体跳过。
+    // 详见 job_nudge_poll 上方的现场与安全边界说明；XC3_JOB_RESCUE=0 时同样只观察。
+    if (waiting_job && f8 == 1) {
+        if (job_rescue_enabled()) job_nudge_poll(waiting_job);
+        return;
+    }
     uint64_t job = 0;
     if (!job_event_ready(waddr, &job) || !job_rescue_enabled()) return;
     // 注意：job_signal_event 的 -1（任务仍有真正的执行者）不是错误，下一次 2 ms 轮询会重试；
