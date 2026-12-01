@@ -1009,17 +1009,17 @@ static void rp_frame_log(void) {
     uint64_t rec = 0, drain = 0, subs = 0;
     vk_sync_replay_stats(&rec, &drain, &subs);
     double n = (double)rp_subs, ns = subs ? (double)subs : n;   // 分段统计比 vk_sync 少当前这一次提交
-    double sum_ms = (double)(rp_ns[VKEXEC_T_MIRROR_BEGIN] + rp_ns[VKEXEC_T_USNAP_BEGIN] + rp_ns[VKEXEC_T_WALK] +
-                             rp_ns[VKEXEC_T_PASS_END] + rp_ns[VKEXEC_T_BARRIER] + rp_ns[VKEXEC_T_MIRROR_END] +
-                             rp_ns[VKEXEC_T_USNAP_END]) / 1e6 / n;
+    double sum_ms = (double)(rp_ns[VKEXEC_T_MIRROR_BEGIN] + rp_ns[VKEXEC_T_TEXSNAP] + rp_ns[VKEXEC_T_USNAP_BEGIN] +
+                             rp_ns[VKEXEC_T_WALK] + rp_ns[VKEXEC_T_PASS_END] + rp_ns[VKEXEC_T_BARRIER] +
+                             rp_ns[VKEXEC_T_MIRROR_END] + rp_ns[VKEXEC_T_USNAP_END]) / 1e6 / n;
     double total_ms = (double)rec / 1e6 / ns;
-    rt_log("perf: replay attribution per submit over %llu submits: record %.2f ms = mirror begin %.2f + usnap begin "
-           "%.2f + ops %.2f (splits %.2f, descriptor binds %.2f) + pass end %.2f + barrier %.2f + mirror end %.2f + "
-           "usnap end %.2f + begin/other %.2f; recorder drain %.2f ms",
+    rt_log("perf: replay attribution per submit over %llu submits: record %.2f ms = mirror begin %.2f + tex snap "
+           "%.2f + usnap begin %.2f + ops %.2f (splits %.2f, descriptor binds %.2f) + pass end %.2f + barrier %.2f + "
+           "mirror end %.2f + usnap end %.2f + begin/other %.2f; recorder drain %.2f ms",
            (unsigned long long)rp_subs, total_ms, rp_ns[VKEXEC_T_MIRROR_BEGIN] / 1e6 / n,
-           rp_ns[VKEXEC_T_USNAP_BEGIN] / 1e6 / n, rp_ns[VKEXEC_T_WALK] / 1e6 / n, rp_ns[VKEXEC_T_SPLIT] / 1e6 / n,
-           rp_ns[VKEXEC_T_BIND] / 1e6 / n, rp_ns[VKEXEC_T_PASS_END] / 1e6 / n, rp_ns[VKEXEC_T_BARRIER] / 1e6 / n,
-           rp_ns[VKEXEC_T_MIRROR_END] / 1e6 / n, rp_ns[VKEXEC_T_USNAP_END] / 1e6 / n,
+           rp_ns[VKEXEC_T_TEXSNAP] / 1e6 / n, rp_ns[VKEXEC_T_USNAP_BEGIN] / 1e6 / n, rp_ns[VKEXEC_T_WALK] / 1e6 / n,
+           rp_ns[VKEXEC_T_SPLIT] / 1e6 / n, rp_ns[VKEXEC_T_BIND] / 1e6 / n, rp_ns[VKEXEC_T_PASS_END] / 1e6 / n,
+           rp_ns[VKEXEC_T_BARRIER] / 1e6 / n, rp_ns[VKEXEC_T_MIRROR_END] / 1e6 / n, rp_ns[VKEXEC_T_USNAP_END] / 1e6 / n,
            total_ms > sum_ms ? total_ms - sum_ms : 0, drain / 1e6 / ns);
     memset(rp_ns, 0, sizeof rp_ns);
     rp_subs = 0;
@@ -1160,7 +1160,11 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     x_here = 1;
     if (n) {
         vk_mem_mirror_begin();
-        if (prof) tb = kern_now_ns(), vk_exec_stat(VKEXEC_T_MIRROR_BEGIN, tb - ta);
+        if (prof) ta = kern_now_ns(), vk_exec_stat(VKEXEC_T_MIRROR_BEGIN, ta - tb);
+        // 《健身环大冒险》优化：把上一提交实际检查过的纹理存储批量快照一次（见 vk_texture.c /
+        // vk_memory.c）；本提交内后续的 make_fresh_snap 便不再进内核查询脏页。
+        vk_texture_submit_begin();
+        if (prof) tb = kern_now_ns(), vk_exec_stat(VKEXEC_T_TEXSNAP, tb - ta);
         vk_usnap_begin(handles, n, fence);
         if (prof) ta = kern_now_ns(), vk_exec_stat(VKEXEC_T_USNAP_BEGIN, ta - tb);
     }

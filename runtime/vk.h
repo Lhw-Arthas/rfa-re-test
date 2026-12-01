@@ -283,6 +283,10 @@ int vk_mem_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
 // The same answer from per-epoch write-watch snapshots of 2 MiB regions: no system call once the regions were queried in
 // this epoch (a guest submission). For checks that may see writes made during the epoch one epoch late.
 int vk_mem_changed_snap(uint64_t addr, uint64_t size, uint32_t since, uint32_t epoch, uint32_t *now);
+// 《健身环大冒险》优化：提交级批量写监视快照。ranges: n 个 [lo, hi)（上一提交检查过的纹理存储，
+// 已由 vk_texture.c 夹到池边界）；按 2 MiB 快照区合并相邻区间，每段只调用一次 GetWriteWatch，
+// 脏页写进代数组并把这些区标记为 epoch 已快照。返回时同提交内这些纹理的检查零系统调用。
+void vk_mem_snap_active(const uint64_t (*ranges)[2], int n, uint32_t epoch);
 // Since the last call: write-watch checks, snapshot queries, untracked answers, and the CPU time spent in them.
 void vk_mem_snap_stats(uint64_t *checks, uint64_t *calls, uint64_t *untracked, uint64_t *ns);
 
@@ -401,6 +405,9 @@ void vk_texture_census(VkTexCensus *s);
 void vk_texture_shutdown(void);                     // vk_mem_shutdown calls it
 void vk_texture_new_submit(void);                   // a queue submit starts: draw bindings check storage again
 uint32_t vk_texture_epoch(void);                    // the write-watch snapshot epoch vk_texture_new_submit started
+// 《健身环大冒险》优化：每个提交开始（vk_exec_record）调用一次。把上一提交实际检查过的纹理存储区间
+// 批量交给写监视（vk_mem_snap_active），同一提交内后续的 make_fresh_snap 因此不再进内核查脏页。
+void vk_texture_submit_begin(void);
 VkSampler vk_sampler_by_id(int id);                 // VK_NULL_HANDLE for an empty slot
 VkSampler vk_sampler_for(const samp_par *s);        // cached by content
 int vk_sampler_params(int id, samp_par *out);       // parameters of a sampler slot; 0 for an empty slot

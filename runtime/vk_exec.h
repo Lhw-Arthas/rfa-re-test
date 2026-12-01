@@ -161,6 +161,7 @@ void vk_exec_frame_log(const tex_t *presented, uint64_t frame);
 // 下一次运行日志就能直接判定该优化哪一段。各阶段互不重叠；SPLIT 与 BIND 是 WALK 的子集，单独列出。
 enum {
     VKEXEC_T_MIRROR_BEGIN,   // vk_mem_mirror_begin：每次提交开始时的镜像池写监视预快照
+    VKEXEC_T_TEXSNAP,        // vk_texture_submit_begin：活跃纹理存储的批量写监视快照（vk_mem_snap_active）
     VKEXEC_T_USNAP_BEGIN,    // vk_usnap_begin：uniform 块快照
     VKEXEC_T_WALK,           // op 流遍历（含逐 draw/pass 的 CPU 工作，以及中途 split 的排空）
     VKEXEC_T_SPLIT,          // 其中：vk_sync_split（提交一个命令缓冲分段并等录制器排空）

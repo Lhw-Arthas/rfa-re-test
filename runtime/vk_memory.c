@@ -807,7 +807,8 @@ int vk_mem_changed_snap(uint64_t addr, uint64_t size, uint32_t since, uint32_t e
     if (excl) {
         plat_mutex_unlock_shared(&gen_lock);
         plat_mutex_lock(&gen_lock);
-        n_snap_calls += snap_regions(r0, r1, epoch);
+        uint64_t nq = snap_regions(r0, r1, epoch);
+        __atomic_add_fetch(&n_snap_calls, nq, __ATOMIC_RELAXED);
     }
     int untracked = 0, changed = 0;
     for (uint64_t r = r0; r <= r1; r++) untracked |= snap_untracked[r];
@@ -828,6 +829,68 @@ int vk_mem_changed_snap(uint64_t addr, uint64_t size, uint32_t since, uint32_t e
     if (excl) plat_mutex_unlock(&gen_lock);
     else plat_mutex_unlock_shared(&gen_lock);
     return untracked ? -1 : changed;
+}
+
+// 《健身环大冒险》优化：提交开始时一次性批量化写监视快照。
+// 输入是上一提交里 make_fresh_snap 实际检查过的纹理存储区间 [lo, hi)；把它们换算成
+// 2 MiB 快照区，排序后合并相邻/重叠区段，每段只调用一次 snap_regions（一次
+// GetWriteWatch 连续覆盖多个 2 MiB 区），把脏页写进 gen_chunk/gen_grp 并把 snap_at
+// 标成本 epoch。同一提交内随后的 make_fresh_snap 看到所在区已在 epoch 内快照过，就完全
+// 不再进内核（零 GetWriteWatch），只做 64 页组摘要扫描。
+// 合并是安全的：快照粒度就是 2 MiB 区，多查询相邻区只会多消费一些脏页位，不会漏页。
+// 调用串行化在 vk_sync_submit 的 sub_lock 下，runs 用静态数组避免每提交 malloc。
+#define SNAP_BATCH_MAX 8192
+typedef struct { uint64_t r0, r1; } SnapRun;
+static SnapRun snap_runs[SNAP_BATCH_MAX];   // 调用方串行（sub_lock）：静态缓冲即可
+
+static int snap_run_cmp(const void *x, const void *y) {
+    const SnapRun *a = x, *b = y;
+    return a->r0 < b->r0 ? -1 : a->r0 > b->r0 ? 1 : a->r1 < b->r1 ? -1 : a->r1 > b->r1;
+}
+
+// 窗口统计：批量快照的段数、覆盖的 2 MiB 区字节数、查询次数和总耗时。每 60 帧打印一行，
+// 用来核对“88 ms/帧”是否真的降下来了，以及每次批量到底扫了多大范围（而不是靠猜）。
+static uint64_t nb_runs, nb_bytes, nb_calls, nb_ns, nb_log_at;
+
+void vk_mem_snap_active(const uint64_t (*ranges)[2], int n, uint32_t epoch) {
+    if (!n || !epoch) return;
+    int nr = 0;
+    for (int i = 0; i < n && nr < SNAP_BATCH_MAX; i++) {
+        uint64_t lo = ranges[i][0], hi = ranges[i][1];
+        if (hi <= lo) continue;
+        uint64_t r0 = lo >> SNAP_SHIFT, r1 = (hi - 1) >> SNAP_SHIFT;
+        if (r1 >= SNAP_REGIONS) continue;   // 超出快照地址上限的纹理走旧的懒惰路径（会保守重传）
+        snap_runs[nr++] = (SnapRun){r0, r1};
+    }
+    if (!nr) return;
+    qsort(snap_runs, (size_t)nr, sizeof *snap_runs, snap_run_cmp);
+    uint64_t t0 = qpc(), calls = 0, runs = 0, bytes = 0;
+    plat_mutex_lock(&gen_lock);
+    for (int i = 0; i < nr;) {
+        uint64_t r0 = snap_runs[i].r0, r1 = snap_runs[i].r1;
+        int j = i + 1;
+        while (j < nr && snap_runs[j].r0 <= r1 + 1) {   // 相邻/重叠的区段并成一次查询
+            if (snap_runs[j].r1 > r1) r1 = snap_runs[j].r1;
+            j++;
+        }
+        calls += snap_regions(r0, r1, epoch);
+        runs++, bytes += (r1 - r0 + 1) << SNAP_SHIFT;
+        i = j;
+    }
+    plat_mutex_unlock(&gen_lock);
+    uint64_t dt = qpc() - t0;
+    __atomic_add_fetch(&n_snap_calls, calls, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&n_snap_ns, dt, __ATOMIC_RELAXED);
+    if (rt_trace & RT_TRACE_PERF) {
+        nb_runs += runs, nb_bytes += bytes, nb_calls += calls, nb_ns += dt;
+        uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) / 60;
+        if (f != nb_log_at) {
+            nb_log_at = f;
+            rt_log("perf: texture batch snapshots: %llu runs over %.1f MiB, %llu queries in %.2f ms",
+                   (unsigned long long)nb_runs, nb_bytes / 1048576.0, (unsigned long long)nb_calls, nb_ns / 1e6);
+            nb_runs = nb_bytes = nb_calls = nb_ns = 0;
+        }
+    }
 }
 
 void vk_mem_snap_stats(uint64_t *checks, uint64_t *calls, uint64_t *untracked, uint64_t *ns) {

@@ -111,6 +111,14 @@ static uint64_t n_checks;    // draw-binding storage checks (make_fresh_snap) si
 // 《健身环大冒险》性能归因：同一窗口内 make_fresh_snap 的总耗时（ns，含检查触发的重新上传）。
 // 它和 n_checks 一起打印，用来直接回答“8160 次检查到底占 replay 的多少毫秒”，而不是靠猜。
 static uint64_t n_check_ns;
+// 《健身环大冒险》优化：提交级批量写监视快照的“活跃纹理区间”表。
+// make_fresh_snap 每检查一张镜像纹理，就把它的（已夹到池边界的）存储区间记进 actv；
+// 下一个提交开始时 vk_texture_submit_begin 把 actv 交给 vk_mem_snap_active 一次性查询
+// （合并相邻 2 MiB 区，见 vk_memory.c），随后同一提交内的纹理检查直接走已刷新的
+// gen_grp[]，零 GetWriteWatch 系统调用。全部字段受 tex_lock 保护。
+#define TEX_ACTIVE_MAX 4096
+static uint64_t actv[TEX_ACTIVE_MAX][2];   // [lo, hi)：上一提交实际检查过的纹理存储
+static int nactv;
 // tex_gen per storage address (hashed): a slot resolves through the entries at its own address only (slot_resolve), so
 // a slot's resolution stays valid while its address's generation does. XC3 finalizes and initializes transient
 // textures every frame: about 90 tex_gen and 160 slots_gen bumps per frame in the monsters fight, one every 16 draws,
@@ -743,12 +751,64 @@ static void make_fresh(Tex *e) {
 // make_fresh for draw bindings: the page check answers from this submission's write-watch snapshot (vk_memory.c
 // vk_mem_changed_snap) instead of a system call per texture. A write the snapshot of the texture's region missed (made
 // after it, during this replay) keeps its write-watch bit and is caught by the next submission's snapshot.
+//
+// 《健身环大冒险》修正：写监视区间必须夹到纹理实际所在的池里。RFA 有一个描述符声明的
+// L.size 远大于它真正被池 backing 的字节数（损坏/未按 NVN 布局初始化的 texture builder），
+// 旧代码把整个声明范围交给 GetWriteWatch：它在几百 MB 的虚拟区间上遍历页表，单次 10+ ms，
+// 而池外那些页根本不属于这张纹理、也不会被采样。夹到池边界后查询只覆盖真实存储，
+// 语义不变（upload()/storage_readable 本来就用同一池边界判定这张纹理可读的范围）。
+static void watch_span(const Tex *e, uint64_t *lo, uint64_t *hi, int *clamped) {
+    uint64_t a = e->pub.addr, n = e->t.L.size;
+    *clamped = 0;
+    const pool_t *p = e->t.pool;
+    if (p && p->mem && a >= (uint64_t)(uintptr_t)p->mem && a - (uint64_t)(uintptr_t)p->mem < p->size) {
+        uint64_t avail = p->size - (a - (uint64_t)(uintptr_t)p->mem);
+        if (n > avail) {
+            static volatile int32_t n_clamp;
+            log_limited(&n_clamp, "texture %#llx: declared storage %.1f KiB exceeds the %.1f KiB left in its pool; "
+                        "the draw-binding write watch is limited to the pool",
+                        (unsigned long long)a, n / 1024.0, avail / 1024.0);
+            n = avail;
+            *clamped = 1;
+        }
+    }
+    *lo = a, *hi = a + n;
+    if (*hi < *lo) *hi = UINT64_MAX;   // 声明的尺寸溢出地址空间：只监视到上限，绝不回绕
+}
+
 static void make_fresh_snap(Tex *e) {
     if (!e->pub.mirrored || e->pub.gpu_owned) return;
     uint64_t t0 = kern_now_ns();   // 《健身环大冒险》归因：整个检查（含检查触发的重新上传）
     uint32_t now;
     n_checks++;
-    int ch = vk_mem_changed_snap(e->pub.addr, e->t.L.size, e->uploaded ? e->wgen : 0, submit_epoch, &now);
+    uint64_t lo, hi;
+    int clamped;
+    watch_span(e, &lo, &hi, &clamped);   // 夹到池边界（见上）
+    uint64_t span = hi > lo ? hi - lo : 0;
+    if (clamped && span) {
+        // 声明尺寸超出池：多数情况是损坏/未初始化的 NVN 布局，storage_readable() 会判定不可读，
+        // upload() 本来也拒绝上传——为它做（可能几百 MB 的）写监视查询纯属浪费，正是
+        // GetWriteWatch 单次 10+ ms 的来源之一。直接跳过本次检查；每次重新判定，映射恢复后
+        // 自动恢复。否则只监视池内的部分：NVN 纹理存储不可能合法地跨越自己的内存池，
+        // 池外的页不属于这张纹理、也永远不会被它采样。
+        if (!storage_readable(&e->t)) {
+            static volatile int32_t n_unreadable;
+            log_limited(&n_unreadable, "texture %#llx fmt %#x %ux%u: declared storage is not readable; "
+                        "draw-binding write check skipped while the mapping stays like this",
+                        (unsigned long long)e->pub.addr, (unsigned)e->t.d.format, e->t.d.width, e->t.d.height);
+            span = 0;
+        }
+    }
+    // 记入“活跃纹理”表：下一提交开始时批量查询这些区间，本提交内随后的检查就不必再进内核。
+    if (span && nactv < TEX_ACTIVE_MAX)
+        actv[nactv][0] = lo, actv[nactv][1] = hi, nactv++;
+    int ch;
+    if (!span) {
+        now = e->uploaded ? e->wgen : 0;
+        ch = 0;
+    } else {
+        ch = vk_mem_changed_snap(lo, span, e->uploaded ? e->wgen : 0, submit_epoch, &now);
+    }
     e->wgen = now;
     int first = !e->uploaded;
     if (first) {
@@ -761,14 +821,32 @@ static void make_fresh_snap(Tex *e) {
     n_check_ns += dt;
     // 《健身环大冒险》诊断：单次检查 >= 2 ms 时记录前 16 次（限流）。正常检查是微秒级；出现这种行
     // 说明该纹理所在的 2 MiB 区被频繁写，或它自己正被 CPU 反复写而每帧重传——日志可直接给出地址、
-    // 格式、尺寸和原因，便于对照 vk_texture.c 的重传统计继续收敛。
+    // 格式、声明尺寸、实际监视尺寸和原因，便于对照 vk_texture.c 的重传统计继续收敛。
     if (dt >= 2000000 && (rt_trace & RT_TRACE_PERF)) {
         static volatile int32_t n_slow;
-        log_limited(&n_slow, "slow draw-binding texture check: %#llx fmt %#x %ux%u levels %u, %.1f KiB: %.2f ms (%s)",
+        log_limited(&n_slow, "slow draw-binding texture check: %#llx fmt %#x %ux%u levels %u, declared %.1f KiB, "
+                    "watched %.1f KiB: %.2f ms (%s)",
                     (unsigned long long)e->pub.addr, (unsigned)e->t.d.format, e->t.d.width, e->t.d.height,
-                    (unsigned)e->t.d.levels, e->t.L.size / 1024.0, dt / 1e6,
+                    (unsigned)e->t.d.levels, e->t.L.size / 1024.0, span / 1024.0, dt / 1e6,
                     first ? "first upload" : ch > 0 ? "written, re-upload" : ch < 0 ? "untracked, re-upload" : "unchanged");
     }
+}
+
+// 《健身环大冒险》优化（声明见 vk.h）：每个提交开始时调用一次，把上一提交实际检查过的
+// 纹理存储区间批量交给写监视；合并相邻 2 MiB 区后每段只做一次 GetWriteWatch。
+// 只在 replay 线程、sub_lock 下调用，所以静态的 prev 缓冲是安全的。
+void vk_texture_submit_begin(void) {
+    static uint64_t prev[TEX_ACTIVE_MAX][2];
+    int np;
+    uint32_t ep;
+    lock();
+    np = nactv;
+    if (np > TEX_ACTIVE_MAX) np = TEX_ACTIVE_MAX;
+    if (np) memcpy(prev, actv, sizeof actv[0] * (size_t)np);
+    nactv = 0;
+    ep = submit_epoch;
+    unlock();
+    if (np) vk_mem_snap_active((const uint64_t (*)[2])prev, np, ep);
 }
 
 // ---------------------------------------------------------------- aliases (XC3_TEX_ALIAS)

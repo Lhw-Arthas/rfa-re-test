@@ -183,11 +183,19 @@ typedef struct {
     int connected;
     uint64_t buttons;
     int32_t stick_x, stick_y;
-    int ring_valid;                 // 右手柄：已经采到过 Ring-Con 压力值
+    int ring_valid;                 // 右手柄：Ring-Con 零点已确认，可以发布力度
     int ring_ready;                 // 右手柄：Ring-Con 轮询配置成功
     int16_t ring_raw;               // 最近一次原始压力值
-    int16_t ring_idle;              // 第一次采到的静止值（归一化零点）
+    int16_t ring_idle;              // 稳定静止窗口的均值（归一化零点）
     int16_t ring_min, ring_max;     // 动态跟踪的最小/最大值
+    // 《健身环大冒险》适配：idle 零点防误锁。旧实现把“第一帧压力值”直接当零点，如果玩家
+    // 在第一次采样时正握着/推着健身环，零点就被锁到了施力值上，之后游戏的推压方向/幅度
+    // 全部错位（实机表现：首次启动推压无反应，重启后玩家手松开了就正常）。
+    // 现在要求最近 5 帧原始值稳定（极差 < 40）且都落在合理静止区间 1800..3600，取均值锁零点。
+    int16_t ring_cal[5];            // 最近 5 帧候选原始值（环形缓冲）
+    int ring_cal_n;                 // 已收集帧数（0..5）
+    int ring_cal_pos;               // 下一次写入位置
+    int ring_cal_logs;              // “尚未锁定”诊断日志次数（限流）
     uint32_t reports;               // 收到的 0x30 报告数（诊断）
 } SideState;
 
@@ -520,13 +528,13 @@ static uint8_t mcu_crc8(const uint8_t *data, unsigned n) {
 static int ring_setup(JoyDev *d) {
     uint8_t rep[0x30];
     // 《健身环大冒险》适配：MCU 会话只在“第一次”建立（0x22 打开 + 0x21 配置
-    // Standby）。之后每 5 秒的重试只做 0x59 查询，理由（三份实机日志对比）：
+    // Standby）。之后每 1 秒的重试只做 0x59 查询，理由（三份实机日志对比）：
     //   1) 每轮重试都重新 0x22 会把 MCU 复位，Ring-Con 的外部设备枚举永远来不及
     //      完成，日志里就是“SET_MCU_STATE/CONFIG 都成功，但 0x59 一直没答复”；
     //   2) 这段初始化阻塞期间旧代码不读 0x30 报告，右手柄按键/体感/力度全部丢；
     //   3) pineapple 的 IsRingConnected 也是先 EnableRingCon 一次，再连续查询
     //      0x59 最多 42 次，不会每次查询前重新上电。
-    // 连续 6 轮（约 30 秒）都查不到设备时才重新初始化 MCU（见下方失败分支），
+    // 连续 6 轮都查不到设备时才重新初始化 MCU（见下方失败分支），
     // 兼顾“晚插入健身环”的热插拔。
     if (!d->mcu_ready) {
         uint8_t on = 1;
@@ -535,7 +543,7 @@ static int ring_setup(JoyDev *d) {
             rt_log("[RingCon] right: SET_MCU_STATE(1) ok (reply %02x %02x %02x %02x)",
                    rep[0], rep[1], rep[2], rep[3]);
         else {
-            rt_log("[RingCon] right: SET_MCU_STATE(1) failed; will retry in 5 s");
+            rt_log("[RingCon] right: SET_MCU_STATE(1) failed; will retry in 1 s");
             return 0;
         }
         // MCU 上电/复位后需要时间稳定：立即发送 0x21 在实机上会被丢弃。
@@ -554,7 +562,7 @@ static int ring_setup(JoyDev *d) {
             rt_log("[RingCon] right: SET_MCU_CONFIG(Standby) ok (reply %02x %02x %02x %02x)",
                    rep[0], rep[1], rep[2], rep[3]);
         else {
-            rt_log("[RingCon] right: SET_MCU_CONFIG(Standby) failed; will retry in 5 s");
+            rt_log("[RingCon] right: SET_MCU_CONFIG(Standby) failed; will retry in 1 s");
             return 0;
         }
         // 等待 MCU 状态字进入 Standby；不等待时紧接着的 0x59 会得到“未应答”。
@@ -564,10 +572,10 @@ static int ring_setup(JoyDev *d) {
 
     // 外部设备可能刚上电还没准备好：按 yuzu IsRingConnected 的做法最多查询 42 次；
     // 若连续 6 次连匹配的 0x21 回复都没有（没有 Ring-Con / MCU 没起来），提前放弃，
-    // 避免没有健身环时右手柄线程被初始化阻塞太久（之后每 5 秒仍会重试）。
+    // 避免没有健身环时右手柄线程被初始化阻塞太久（之后每 1 秒仍会重试）。
     int found = 0, misses = 0, raw_logs = 0;
     // 首次找设备：42 次 × 400 ms（与 pineapple IsRingConnected 一致），期间收到的
-    // 0x30 报告由 send_sub_n 正常解析。后续每 5 秒的重试只需要较短窗口
+    // 0x30 报告由 send_sub_n 正常解析。后续每 1 秒的重试只需要较短窗口
     // （8 次 × 200 ms），避免右手柄线程长时间停在查询里；即使停住，报告也不会丢。
     const int max_tries = d->ring_fail_run > 0 ? 8 : 42;
     const int window = d->ring_fail_run > 0 ? 2 : 4;
@@ -596,10 +604,10 @@ static int ring_setup(JoyDev *d) {
     }
     if (!found) {
         d->ring_fail_run++;
-        // 连续 6 轮（约 30 s）都找不到设备：很可能是 MCU/外部总线状态异常，
+        // 连续 6 轮都找不到设备：很可能是 MCU/外部总线状态异常，
         // 下一轮重新走 0x22 -> 0x21（重置会话），然后继续用 0x59 查询。
         if (d->ring_fail_run >= 6) d->mcu_ready = 0;
-        rt_log("[RingCon] right: no external device answered 0x59 after MCU setup; will retry in 5 s "
+        rt_log("[RingCon] right: no external device answered 0x59 after MCU setup; will retry in 1 s "
                "(consecutive failures=%d%s)", d->ring_fail_run,
                d->mcu_ready ? "" : "; MCU will be re-initialized on the next attempt");
         return 0;
@@ -663,7 +671,7 @@ static int joy_init(JoyDev *d) {
             rt_log("[HLE_INFO] ringcon-hid: Ring-Con detected on the right Joy-Con (MCU polling enabled)");
         else
             rt_log("[HLE_WARN] ringcon-hid: right Joy-Con is up, but no Ring-Con answered on the external bus; "
-                   "will retry every 5 s");
+                   "will retry every 1 s");
     }
     return 1;
 }
@@ -1080,6 +1088,7 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
     int first_ring = 0;
     int ring_moved = 0;
     int16_t idle = 0;
+    int cal_wait = 0, cal_lo = 0, cal_hi = 0;
 
     plat_mutex_lock(&g_lock);
     SideState *st = &g_side[d->side];
@@ -1091,21 +1100,43 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
     st->reports++;
     if (ring_now) {
         if (!st->ring_valid) {
-            // 第一次压力值作为静止零点；量程先按 ±800 估计，之后随真实极值扩展。
-            int32_t lo = (int32_t)force - RINGCON_DEFAULT_RANGE;
-            int32_t hi = (int32_t)force + RINGCON_DEFAULT_RANGE;
-            st->ring_valid = 1;
-            st->ring_idle = force;
-            st->ring_min = (int16_t)(lo < -32768 ? -32768 : lo);
-            st->ring_max = (int16_t)(hi > 32767 ? 32767 : hi);
-            first_ring = 1;
+            // 《健身环大冒险》适配：idle 零点防误锁（说明见 SideState 的 ring_cal 字段）。
+            // 只有最近 5 帧原始压力值极差 < 40、且全部落在合理静止区间 1800..3600 时，
+            // 才把 5 帧均值锁成零点；否则继续等待（玩家正捏着/推着健身环时不会误锁）。
+            st->ring_cal[st->ring_cal_pos] = force;
+            st->ring_cal_pos = (st->ring_cal_pos + 1) % 5;
+            if (st->ring_cal_n < 5) st->ring_cal_n++;
+            if (st->ring_cal_n == 5) {
+                int sum = 0, lo = st->ring_cal[0], hi = st->ring_cal[0];
+                for (int i = 0; i < 5; i++) {
+                    int v = st->ring_cal[i];
+                    if (v < lo) lo = v;
+                    if (v > hi) hi = v;
+                    sum += v;
+                }
+                if (hi - lo < 40 && lo >= 1800 && hi <= 3600) {
+                    int base = (sum + 2) / 5;   // 5 帧均值（四舍五入），作为静止零点
+                    int32_t vlo = base - RINGCON_DEFAULT_RANGE;
+                    int32_t vhi = base + RINGCON_DEFAULT_RANGE;
+                    st->ring_valid = 1;
+                    st->ring_idle = (int16_t)base;
+                    st->ring_min = (int16_t)(vlo < -32768 ? -32768 : vlo);
+                    st->ring_max = (int16_t)(vhi > 32767 ? 32767 : vhi);
+                    first_ring = 1;
+                } else if (st->ring_cal_logs < 4) {
+                    // 限流诊断：说明是“抖动太大”还是“不在静止区间”。等待期间不发布力度，
+                    // 玩家松手后窗口自然变干净并锁定。
+                    st->ring_cal_logs++;
+                    cal_wait = 1, cal_lo = lo, cal_hi = hi;
+                }
+            }
         } else {
             if (force < st->ring_min) st->ring_min = force;
             if (force > st->ring_max) st->ring_max = force;
         }
         st->ring_raw = force;
         idle = st->ring_idle;
-        ring_moved = force > st->ring_idle + 150 || force < st->ring_idle - 150;
+        ring_moved = st->ring_valid && (force > st->ring_idle + 150 || force < st->ring_idle - 150);
     }
     st->ring_ready = d->ring_enabled;
     plat_mutex_unlock(&g_lock);
@@ -1126,6 +1157,9 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
     if (first_ring)
         rt_log("[HLE_INFO] ringcon-hid: Ring-Con idle force=%d (range starts at ±%d); squeeze/pull now registers",
                idle, RINGCON_DEFAULT_RANGE);
+    if (cal_wait)
+        rt_log("[HLE_INFO] ringcon-hid: Ring-Con idle zero not locked yet: last 5 raw samples %d..%d "
+               "(need 1800..3600 with spread < 40); let the ring rest", cal_lo, cal_hi);
     // 《健身环大冒险》诊断：安装指南的说明页（cSequenceState_LegConSlow 里的
     // cCalibrationState_Explain，见 main+0x461230 / main+0x463670）在真机上是
     // “读完说明后按 A 关闭消息窗口”才进入下一步。若按键按下了但页面不推进，
@@ -1237,15 +1271,15 @@ static void device_thread(void *arg) {
             d->gyro_static_run = 0;
             d->gyro_bias_ready = 0;
             d->next_log_ns = kern_now_ns() + 5000000000ull;
-            d->next_ring_try_ns = kern_now_ns() + 5000000000ull;
+            d->next_ring_try_ns = kern_now_ns() + 1000000000ull;   // 《健身环大冒险》：1 s 后重试（原 5 s，首次启动太慢）
             publish_connected(side, side == RINGCON_SIDE_RIGHT ? d->ring_enabled : 0);
         }
 
-        // Ring-Con 可能晚于 Joy-Con 上电/卡入滑轨：每 5 秒重试一次外部设备初始化。
+        // Ring-Con 可能晚于 Joy-Con 上电/卡入滑轨：每 1 秒重试一次外部设备初始化。
         if (side == RINGCON_SIDE_RIGHT && !d->ring_enabled) {
             uint64_t now = kern_now_ns();
             if (now >= d->next_ring_try_ns) {
-                d->next_ring_try_ns = now + 5000000000ull;
+                d->next_ring_try_ns = now + 1000000000ull;
                 if (ring_setup(d)) {
                     d->ring_enabled = 1;
                     rt_log("[HLE_INFO] ringcon-hid: Ring-Con detected on the right Joy-Con (MCU polling enabled)");
