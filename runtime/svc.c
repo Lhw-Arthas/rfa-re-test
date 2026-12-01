@@ -148,6 +148,17 @@ static void get_info(Cpu *c, uint64_t pc) {
 static void svc_body(Cpu *c, uint32_t imm, uint64_t pc);
 
 void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
+    // 《健身环大冒险》perf 归因：给“最外层 SVC”计时，归入 PERF_OCC_OS。SVC 里的阻塞等待
+    // （WaitSynchronization、SleepThread、互斥量/条件变量等）都发生在 svc_body 内，因此一并计入；
+    // 嵌套 SVC（host_depth 非 0）属于外层 host 调用的一部分，不重复计。正常游玩 rt_trace 没有
+    // PERF 位，这条分支不会被走到，热路径没有额外时钟读取。
+    int occ_slot = -1;
+    uint64_t occ_t0 = 0;
+    if (c->thread && kern_host_track && !*kern_host_depth(c->thread) &&
+        __builtin_expect((rt_trace & RT_TRACE_PERF) != 0, 0)) {
+        occ_slot = perf_occ_slot(plat_thread_id());
+        if (occ_slot >= 0) occ_t0 = perf_begin();
+    }
     kern_checkpoint();
     if (__builtin_expect(!kern_host_track || !c->thread, 1)) {
         svc_body(c, imm, pc);
@@ -157,6 +168,7 @@ void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
     int *d = kern_host_depth(t);
     __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
     svc_body(c, imm, pc);
+    if (occ_slot >= 0) perf_occ_add(occ_slot, PERF_OCC_OS, kern_now_ns() - occ_t0);
     int n = *d - 1;
     __atomic_store_n(d, n, __ATOMIC_RELAXED);
     if (!n && kern_preempt_pending(t)) kern_host_left(t);

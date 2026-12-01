@@ -39,6 +39,35 @@ void perf_end(int kind, uint64_t t0);           // counts render-thread time onl
 void perf_replay(uint64_t t0);                  // replay (NVN -> Vulkan recording) time on any thread, waits inside it included
 void perf_replay_thread(void);                  // the calling thread replays for the render thread: perf_end counts its waits
 void perf_main_thread(void);                    // the calling thread is the guest main thread (XC3_PROFILE_MAIN)
+
+// ---- 《健身环大冒险》perf 归因：把“呈现线程两帧之间的墙钟”拆成 Guest 执行 / host 调用 ----
+//
+// 背景（务必先读）：perf 行里的 “render busy avg” 并不是渲染线程忙了多久，而是
+//     (窗口时长 - pacing 等待) / 帧数
+// 也就是呈现线程（调用 nvnQueuePresentTexture 的 Guest 线程）两次 Present 之间的间隔。
+// 3D 主界面掉到 8 fps 时它约 119 ms，而 replay（宿主回放线程的录制）只有 5 ms、GPU 约 10 ms、
+// fence/pacing/drain 均为 0%，剩下的约 114 ms 用已有计数解释不了。
+//
+// 归属方法：hostfn.c 与 svc.c 在“最外层 host 调用 / SVC”前后各读一次时钟（嵌套调用不重复计），
+// 按下面的类别累计到三个槽位：呈现线程（prof_render_tid）、Guest 主线程（prof_main_tid）、
+// 其它 Guest 线程（Job worker 等）。第三个槽是“线程时间”，多线程并行时会超过帧间隔，不能
+// 与呈现线程的分解相加，但能发现 NVN 录制/提交发生在工作线程上的情况。perf.c 每 60 个 Present
+// 打印一行；呈现线程的帧间隔减去它的 host 总时间就是 Guest lifted 代码的执行时间（其中可能包含
+// Guest 自旋和等虚拟核心——kernel.c 的 “core waits” 行会单独给出呈现线程自己的核心等待）。
+// 只在 XC3_TRACE=perf 时启用；正常游玩每个 host 调用只多一次 rt_trace 判断。
+enum {
+    PERF_OCC_NVN_REC,      // nvn:nvnCommandBuffer*：游戏调用 NVN 录制命令（宿主侧写 op 流）
+    PERF_OCC_NVN_SUBMIT,   // nvn:nvnQueueSubmitCommands：提交（内部再拆 prepare / 后端入队）
+    PERF_OCC_NVN_WAIT,     // nvn:nvnSyncWait / nvnWindowAcquireTexture：等 GPU fence 或 pacing
+    PERF_OCC_NVN_PRESENT,  // nvn:nvnQueuePresentTexture：上屏（异步回放时只入队，可能等 frame bound）
+    PERF_OCC_OS,           // SVC（nn::os 等内核调用；其中的阻塞等待也算在这里）
+    PERF_OCC_HOST_OTHER,   // 其它 host 函数（内存池/纹理/音频/文件/memcpy 覆盖……）
+    PERF_OCC_N
+};
+int perf_occ_slot(uint32_t tid);                 // 0 = 呈现线程, 1 = 主线程, 2 = 其它 Guest 线程, -1 = 不统计
+void perf_occ_add(int slot, int cat, uint64_t ns);                         // hostfn.c / svc.c：一次最外层调用
+void perf_occ_submit(int slot, int64_t prepare_ns, int64_t backend_ns);    // nvn_api_core.c：提交内部分段
+void hostfn_occ_report(uint64_t frames);         // hostfn.c：打印本窗口 host 调用耗时前几名（每 60 帧）
 // Events per 60-frame window: graphics pipelines finished by the background workers, draws skipped while pending,
 // first texture uploads and re-uploads after CPU writes, draws skipped while a shader translates in the background,
 // draws that waited for their pending pipeline and got it, draws into a target the previous frame did not render that

@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "host.h"
+#include "platform/platform.h"   // plat_thread_id: 《健身环大冒险》perf 归因按 host 线程区分统计槽位
 
 #define MAX_HOSTFN 4096   // dispatch.c holds HOST_CAP / 2 host functions
 #define MAX_ADDED 64
@@ -37,6 +38,10 @@ typedef struct {
     uint64_t original;   // observers: the guest definition rt_original calls
     uint64_t calls;
     int blocking;        // runs with the virtual core given up (hostfn_blocking)
+    // 《健身环大冒险》perf 归因（XC3_TRACE=perf）：按注册名预先分好类别；occ_ns 是本窗口内
+    // “最外层调用”的累计墙钟纳秒，由 hostfn_occ_report 每 60 帧读取并清零。
+    int8_t occ_cat;      // host.h 的 PERF_OCC_*
+    uint64_t occ_ns;
 } Slot;
 static Slot slots[MAX_HOSTFN];
 static int nslots;
@@ -86,6 +91,24 @@ static void hostfn_entry(Cpu *c);
 
 static uint64_t slot_addr(int i) { return RT_HOSTFN_BASE + 16ull * (uint64_t)i; }
 
+// 《健身环大冒险》perf 归因：按注册名给 host 函数分类（只在注册时算一次）。
+// NVN 的录制/提交/等待/上屏各成一类，其它（内存池、纹理、音频、文件、memcpy 覆盖……）
+// 归为 other；内核 SVC 不经过这里，在 svc.c 里单独计为 PERF_OCC_OS。
+static int8_t occ_category(const char *name) {
+    if (!strncmp(name, "nvn:", 4)) {
+        const char *n = name + 4;
+        if (!strncmp(n, "nvnCommandBuffer", 16)) return PERF_OCC_NVN_REC;   // 录制命令（写 op 流）
+        if (!strcmp(n, "nvnQueueSubmitCommands")) return PERF_OCC_NVN_SUBMIT;
+        if (!strcmp(n, "nvnSyncWait") || !strcmp(n, "nvnWindowAcquireTexture") ||
+            !strcmp(n, "nvnQueueAcquireTexture"))
+            return PERF_OCC_NVN_WAIT;
+        if (!strcmp(n, "nvnQueuePresentTexture") || !strcmp(n, "nvnWindowPresentTexture"))
+            return PERF_OCC_NVN_PRESENT;
+        return PERF_OCC_HOST_OTHER;
+    }
+    return PERF_OCC_HOST_OTHER;
+}
+
 uint64_t hostfn_register(const char *name, GuestFn fn) {
     if (sealed) rt_fatal("hostfn_register(%s) after hostfn_seal", name);
     if (!name || !fn) rt_fatal("hostfn_register: empty entry");
@@ -94,7 +117,8 @@ uint64_t hostfn_register(const char *name, GuestFn fn) {
     if (nslots == MAX_HOSTFN) rt_fatal("hostfn_register: more than %d host functions", MAX_HOSTFN);
     uint64_t a = slot_addr(nslots);
     if (a >= RT_RET_HOST) rt_fatal("hostfn_register: host-function window full");
-    slots[nslots] = (Slot){.name = name, .fn = fn, .blocking = !strncmp(name, "_ZN2nn2fs", 9)};
+    slots[nslots] = (Slot){.name = name, .fn = fn, .blocking = !strncmp(name, "_ZN2nn2fs", 9),
+                           .occ_cat = occ_category(name)};
     rt_register_host(a, hostfn_entry);
     nslots++;
     return a;
@@ -122,11 +146,26 @@ __attribute__((noinline, noreturn, cold)) static void bad_entry(Cpu *c) {
 
 // kern_host_track: the call counted in the thread's host depth. Not a tail call, so the host stack holds this frame
 // while fn runs; longjmp out of fn (ExitThread) leaves the depth raised on a thread that ends.
-__attribute__((noinline)) static void hostfn_tracked(Cpu *c, GuestFn fn) {
+__attribute__((noinline)) static void hostfn_tracked(Cpu *c, Slot *s) {
     void *t = c->thread;
     int *d = kern_host_depth(t);
+    // 《健身环大冒险》perf 归因：只给“最外层” host 调用计时（嵌套调用是外层调用的一部分，重复计会
+    // 让 host 总时间超过帧间隔），并按 perf_occ_slot 分到呈现线程 / 主线程 / 其它 Guest 线程三个
+    // 槽位（第三槽是“线程时间”，多线程并行时会超过帧间隔，不与呈现线程的分解相加）。
+    // 正常游玩 rt_trace 没有 PERF 位，这里只多一次判断；开 perf 时每次最外层调用多两次时钟读取。
+    int occ_slot = -1;
+    uint64_t occ_t0 = 0;
+    if (!*d && __builtin_expect((rt_trace & RT_TRACE_PERF) != 0, 0)) {
+        occ_slot = perf_occ_slot(plat_thread_id());
+        if (occ_slot >= 0) occ_t0 = perf_begin();
+    }
     __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
-    fn(c);
+    s->fn(c);
+    if (occ_slot >= 0) {
+        uint64_t ns = kern_now_ns() - occ_t0;
+        perf_occ_add(occ_slot, s->occ_cat, ns);
+        __atomic_fetch_add(&s->occ_ns, ns, __ATOMIC_RELAXED);
+    }
     int n = *d - 1;
     __atomic_store_n(d, n, __ATOMIC_RELAXED);
     if (!n && kern_preempt_pending(t)) kern_host_left(t);
@@ -135,10 +174,10 @@ __attribute__((noinline)) static void hostfn_tracked(Cpu *c, GuestFn fn) {
 // nn::fs: the call waits for the disk and the OS, and on the Switch it is an IPC request that blocks its thread, so
 // the thread gives its virtual core up for it. XC3_CORE_DIAG found the game's loader threads (priority 58) holding
 // a core through CloseFile and CreateCacheStorage while job workers and better threads waited 2-6 ms for it.
-__attribute__((noinline)) static void hostfn_blocking(Cpu *c, GuestFn fn) {
+__attribute__((noinline)) static void hostfn_blocking(Cpu *c, Slot *s) {
     int away = kern_core_away();
-    if (kern_host_track && c->thread) hostfn_tracked(c, fn);
-    else fn(c);
+    if (kern_host_track && c->thread) hostfn_tracked(c, s);
+    else s->fn(c);
     kern_core_back(&away);
 }
 
@@ -162,19 +201,25 @@ static void hostfn_entry(Cpu *c) {
                (unsigned long long)c->x[2], (unsigned long long)c->x[3],
                (unsigned long long)c->x[4], (unsigned long long)c->x[5],
                (unsigned long long)c->x[6], (unsigned long long)c->x[7]);
-        if (s->blocking) hostfn_blocking(c, s->fn);
-        else if (kern_host_track && c->thread) hostfn_tracked(c, s->fn);
+        if (s->blocking) hostfn_blocking(c, s);
+        else if (kern_host_track && c->thread) hostfn_tracked(c, s);
         else s->fn(c);
         rt_log("[HLE_TRACE] RETURN %s x0=%#llx x1=%#llx", s->name,
                (unsigned long long)c->x[0], (unsigned long long)c->x[1]);
         return;
     }
     if (s->blocking) {
-        hostfn_blocking(c, s->fn);
+        hostfn_blocking(c, s);
         return;
     }
     if (__builtin_expect(kern_host_track && c->thread, 0)) {
-        hostfn_tracked(c, s->fn);
+        hostfn_tracked(c, s);
+        return;
+    }
+    // 《健身环大冒险》perf：没有 host 深度跟踪（XC3_ASYNC_PREEMPT=0）时也要计时；走同一个包装，
+    // 它自己维护 host_depth，正常游玩时 rt_trace 无 PERF 位，这条分支不会被走到。
+    if (__builtin_expect((rt_trace & RT_TRACE_PERF) != 0 && c->thread, 0)) {
+        hostfn_tracked(c, s);
         return;
     }
     __attribute__((musttail)) return s->fn(c);
@@ -214,6 +259,30 @@ void hostfn_report(void) {
     qsort(order, n, sizeof *order, by_calls);
     rt_log("host calls: %llu in %d of %d host functions", (unsigned long long)hostfn_calls(), n, nslots);
     for (int i = 0; i < n; i++) rt_log("  %10llu  %s", (unsigned long long)order[i]->calls, order[i]->name);
+}
+
+// 《健身环大冒险》perf：打印本窗口 host 调用耗时最长的几个函数（毫秒/帧），由 perf.c 的 occ_report
+// 每 60 帧调用一次。统计的是所有 Guest 线程的最外层调用（呈现线程 / 主线程 / Job worker 都算，
+// 并行的线程时间会叠加），正常游玩没有数据。写者可能仍在并发累计：读取用原子交换，个别计数会
+// 落到下一窗口，不影响判读。
+void hostfn_occ_report(uint64_t frames) {
+    if (!frames) return;
+    struct Top { const char *name; uint64_t ns; } top[4] = {{0}};
+    int ntop = 0;
+    for (int i = 0; i < nslots; i++) {
+        uint64_t ns = __atomic_exchange_n(&slots[i].occ_ns, 0, __ATOMIC_RELAXED);
+        if (!ns) continue;
+        int k = ntop < 4 ? ntop++ : 3;   // 满 4 个时替换最小的一项
+        while (k > 0 && top[k - 1].ns < ns) top[k] = top[k - 1], k--;
+        top[k] = (struct Top){slots[i].name, ns};
+    }
+    if (!ntop) return;
+    char b[512];
+    int o = 0;
+    for (int i = 0; i < ntop && o < (int)sizeof b - 160; i++)
+        o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %.2f ms", i ? "; " : "", top[i].name,
+                      top[i].ns / 1e6 / (double)frames);
+    rt_log("perf: host call time per frame (all guest threads, outermost, thread time): %s", b);
 }
 
 uint64_t rt_call(Cpu *c, uint64_t fn, int n, ...) {

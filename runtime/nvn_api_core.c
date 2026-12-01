@@ -722,8 +722,17 @@ NVN_API(nvnQueueSubmitCommands) {
         uint64_t local[32], *hs = n <= 32 ? local : malloc(sizeof *hs * (size_t)n);
         if (!hs) rt_fatal("nvn: out of memory (submit of %d handles)", n);
         plat_mutex_lock(&submit_lock);
+        // 《健身环大冒险》perf 归因：把提交拆成两段——“prepare”（遍历录制解析 deferred bind、
+        // 必要时克隆录制副本，纯宿主 CPU）和“backend”（uniform 快照 vk_usnap_take + 回放入队，
+        // 队列满时会等待）。这两段都发生在游戏线程（呈现线程/主线程）上，不包含在 replay 统计里，
+        // 正是 “render busy 114 ms” 需要确认的宿主侧嫌疑之一。
+        int occ_slot = (rt_trace & RT_TRACE_PERF) ? perf_occ_slot(plat_thread_id()) : -1;
+        uint64_t occ_t0 = occ_slot >= 0 ? perf_begin() : 0, occ_t1 = 0;
         nvn_submit_prepare_async(h, hs, n);
+        if (occ_slot >= 0) occ_t1 = kern_now_ns();
         f = gfx_backend()->submit(hs, n);
+        if (occ_slot >= 0)
+            perf_occ_submit(occ_slot, (int64_t)(occ_t1 - occ_t0), (int64_t)(kern_now_ns() - occ_t1));
         plat_mutex_unlock(&submit_lock);
         if (hs != local) free(hs);
     } else {

@@ -98,6 +98,81 @@ void perf_replay(uint64_t t0) {
     if (__atomic_load_n(&perf_on, __ATOMIC_RELAXED)) plat_add64(&replay_ns, d);
 }
 
+// ---- 《健身环大冒险》perf 归因：呈现线程 / Guest 主线程的时间分桶（背景见 host.h 的说明）----
+// hostfn.c 与 svc.c 对“最外层 host 调用 / SVC”计时并调用 perf_occ_add；这里按线程槽位累计，
+// 每 60 个 Present 由 occ_report 换算成“每帧毫秒”，再用帧间隔减去得到 Guest 执行时间。
+// 槽位：0 = 呈现线程（调用 nvnQueuePresentTexture 的线程），1 = Guest 主线程，2 = 其它 Guest
+// 线程（Job worker 等，按“线程时间”累加，多线程并行时会超过帧间隔，不能与 0 的分解相加）。
+// 注意：occ_ns[0] 不是“渲染线程 CPU”；帧间隔 = (窗口时长 - pacing) / 帧数，所以 guest 一列
+// 包含 Guest 自旋和等虚拟核心。
+#define OCC_SLOTS 3
+static volatile int64_t occ_ns[OCC_SLOTS][PERF_OCC_N];              // 本窗口 host 调用墙钟累计（纳秒）
+static volatile int64_t occ_sub_prep[OCC_SLOTS], occ_sub_back[OCC_SLOTS];   // NVN 提交内部：prepare / 后端
+static uint64_t occ_cpu_ns[2];                                      // 上次采样时呈现/主线程的累计 CPU 时间
+
+// 返回该 host 线程属于哪个统计槽位：0 呈现线程、1 主线程、2 其它 Guest 线程、-1 不统计。
+// 只在 XC3_TRACE=perf 时返回非负值；呈现线程优先，二者相同时只记一份，避免重复。
+int perf_occ_slot(uint32_t tid) {
+    if (!(rt_trace & RT_TRACE_PERF)) return -1;
+    if (tid == prof_render_tid) return 0;
+    if (tid == prof_main_tid) return 1;
+    return 2;
+}
+
+void perf_occ_add(int slot, int cat, uint64_t ns) {
+    if ((unsigned)slot >= OCC_SLOTS || (unsigned)cat >= PERF_OCC_N || !ns) return;
+    plat_add64(&occ_ns[slot][cat], (int64_t)ns);
+}
+
+void perf_occ_submit(int slot, int64_t prepare_ns, int64_t backend_ns) {
+    if ((unsigned)slot >= OCC_SLOTS) return;
+    plat_add64(&occ_sub_prep[slot], prepare_ns);
+    plat_add64(&occ_sub_back[slot], backend_ns);
+}
+
+// 每 60 个 Present 打印一次（与 perf 行同一节奏）：帧间隔 = Guest 计算 + host 调用各分类。
+// n: 本窗口帧数；span: 本窗口时长（纳秒）。读并清零用原子交换：并发线程最多丢掉一次加法。
+static void occ_report(uint64_t frame, uint64_t n, uint64_t span) {
+    if (!n || !span) return;
+    double nf = (double)n;
+    int64_t cat[OCC_SLOTS][PERF_OCC_N];
+    int64_t prep[OCC_SLOTS], back[OCC_SLOTS];
+    double host[OCC_SLOTS] = {0};
+    for (int s = 0; s < OCC_SLOTS; s++) {
+        for (int k = 0; k < PERF_OCC_N; k++) {
+            cat[s][k] = plat_xchg64(&occ_ns[s][k], 0);
+            host[s] += (double)cat[s][k] / 1e6 / nf;
+        }
+        prep[s] = plat_xchg64(&occ_sub_prep[s], 0);
+        back[s] = plat_xchg64(&occ_sub_back[s], 0);
+    }
+    double interval = (double)span / 1e6 / nf;
+    double guest = interval - host[0];
+    if (guest < 0) guest = 0;   // 极端情况下计时跨过采样点会让差值为负，夹到 0
+    // 两个线程的 CPU 时间（两次采样之差）：远小于帧间隔说明该线程大部分时间被阻塞/让出。
+    double cpu[2] = {0, 0};
+    uint32_t tid[2] = {prof_render_tid, prof_main_tid};
+    for (int s = 0; s < 2; s++) {
+        if (!tid[s]) continue;
+        uint64_t c = plat_thread_cpu_ns(tid[s]);
+        // 第一次采样只建立基线（否则会把线程启动以来的 CPU 时间都算进一帧）；
+        // tid 被复用导致计数回绕时也只重置基线。
+        if (c && occ_cpu_ns[s] && c > occ_cpu_ns[s]) cpu[s] = (double)(c - occ_cpu_ns[s]) / 1e6 / nf;
+        if (c) occ_cpu_ns[s] = c;
+    }
+    rt_log("perf: occupancy frame %llu over %llu presents: interval %.2f ms = guest %.2f + host %.2f "
+           "(nvn record %.2f, nvn submit %.2f [prepare %.2f, backend %.2f], nvn wait %.2f, present %.2f, svc %.2f, "
+           "other %.2f); render tid %u cpu %.1f ms/frame; main tid %u cpu %.1f ms/frame, host %.2f ms/frame; "
+           "other guest threads host %.2f ms/frame (thread time)",
+           (unsigned long long)frame, (unsigned long long)n, interval, guest, host[0],
+           cat[0][PERF_OCC_NVN_REC] / 1e6 / nf, cat[0][PERF_OCC_NVN_SUBMIT] / 1e6 / nf, prep[0] / 1e6 / nf,
+           back[0] / 1e6 / nf, cat[0][PERF_OCC_NVN_WAIT] / 1e6 / nf, cat[0][PERF_OCC_NVN_PRESENT] / 1e6 / nf,
+           cat[0][PERF_OCC_OS] / 1e6 / nf, cat[0][PERF_OCC_HOST_OTHER] / 1e6 / nf, (unsigned)tid[0], cpu[0],
+           (unsigned)tid[1], cpu[1], host[1], host[2]);
+    // hostfn.c 的 Top 列表：本窗口最耗时的 host 函数（同一批最外层计时数据）。
+    hostfn_occ_report(n);
+}
+
 static volatile int64_t counts[PERF_CNT_N];   // running totals: the perf log and the flight recorder take differences
 
 void perf_count(int kind) {
@@ -301,6 +376,11 @@ void perf_present(uint64_t frame) {
     int64_t oneshot = win[PERF_CNT_ONESHOT_WAIT];
     uint64_t shader_keys, shader_xlated;
     gfx_shader_counts(&shader_keys, &shader_xlated);
+    // 注意：“render busy avg” 的计时起止点是两次 perf_present（Present 调用）之间，计算为
+    //   (窗口时长 - pacing 等待) / 帧数
+    // 即呈现线程两次 Present 的墙钟间隔，不是渲染线程的 CPU 时间。它减去 replay/GPU/fence 后
+    // 剩下的部分并不等于“渲染线程在 host 里”；真实归属见紧接着的 “perf: occupancy” 行
+    // （Guest 执行 vs NVN 录制/提交/等待/上屏 vs SVC vs 其它 host 调用）。
     if (n && span)
         rt_log("perf: frame %llu: interval avg %.2f ms max %.2f ms (%.1f fps); render thread blocked: pacing %.0f%% fence %.0f%% drain %.0f%% pipeline build %.0f%% shader xlate %.0f%% texture %.0f%% (astc %.0f%%); pipelines built in background %lld, draws skipped pending %lld, waited %lld, waiting for a shader %lld, one-shot waited %lld; textures uploaded %lld re-uploaded %lld; slowest frame: xlate %.1f ms texture %.1f ms (astc %.1f) pipeline %.1f ms fence %.1f ms; shaders: %llu keys, %llu translated; render busy avg %.2f ms; replay avg %.2f ms; ab %llu/%llu; world %.1f s",
                (unsigned long long)frame, sum / 1e6 / n, max / 1e6, n * 1e9 / sum, 100.0 * wait_ns[PERF_PACE] / span,
@@ -313,6 +393,7 @@ void perf_present(uint64_t frame) {
                (span > wait_ns[PERF_PACE] ? span - wait_ns[PERF_PACE] : 0) / 1e6 / n,
                plat_xchg64(&replay_ns, 0) / 1e6 / n, (unsigned long long)ab_b, (unsigned long long)n, frame_step_world_us() / 1e6);
     if (n && span) perf_gpu_line(frame, sum / 1e6 / n, (double)wait_ns[PERF_PACE] / span, n);
+    occ_report(frame, n, span);   // 《健身环大冒险》perf：帧间隔 = Guest 执行 + 宿主调用分类归因
     sum = max = n = ab_b = 0;
     memset(wait_ns, 0, sizeof wait_ns);
     win_start = now;

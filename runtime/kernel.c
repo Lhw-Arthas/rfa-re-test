@@ -1015,6 +1015,11 @@ static void dg_sample(RtThread *t) {
 
 // perf_present, every present: a line for a present over 25 ms, the 60-present summary.
 void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns) {
+    // 《健身环大冒险》perf 归因：每个 Present 都记住呈现线程（调用 nvnQueuePresentTexture 的 Guest
+    // 线程）。原来只有 XC3_CORE_DIAG / trace=sched 打开时才设置 g_render，perf 运行下无法把
+    // “核心等待”归到呈现线程身上；这里只在变化时原子写一次（诊断读取者可能不持有 G）。
+    if (tcur && __atomic_load_n(&g_render, __ATOMIC_RELAXED) != tcur)
+        __atomic_store_n(&g_render, tcur, __ATOMIC_RELAXED);
     // 《健身环大冒险》适配：每 120 个 Present 汇总一次“谁在为虚拟核心排队、排了多久”。
     // core_take 的慢路径只在开始/结束各读一次时钟，这里（持有 G）遍历线程表汇总并清零，
     // 正常路径没有日志和格式化开销。窗口取 120 帧而不是异步抢占统计的 600 帧：3D 主界面
@@ -1027,14 +1032,18 @@ void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns) {
     //   - 全部接近 0 → 掉帧不是虚拟核心调度造成的，应转向 Guest 计算量或 GPU 方向。
     if (frame && frame % 120 == 0) {
         struct { uint32_t h; int prio; uint64_t ns; uint32_t n; } top[2] = {{0}};
-        uint64_t all_ns = 0, main_ns = 0;
-        uint32_t all_n = 0, main_n = 0;
+        uint64_t all_ns = 0, main_ns = 0, render_ns = 0;
+        uint32_t all_n = 0, main_n = 0, render_n = 0;
+        RtThread *rt = __atomic_load_n(&g_render, __ATOMIC_RELAXED);
         lock();
         for (RtThread *tt = g_all; tt; tt = tt->all) {
             uint32_t n = tt->cw_n;
             if (!n && !tt->cw_ns) continue;
             all_ns += tt->cw_ns, all_n += n;
             if (tt->is_main) main_ns = tt->cw_ns, main_n = n;
+            // 《健身环大冒险》perf：呈现线程自己等核心的时间——如果它接近帧间隔，
+            // 8 fps 就是虚拟核心调度造成的，而不是 Guest 计算量。
+            if (tt == rt) render_ns = tt->cw_ns, render_n = n;
             for (int i = 0; i < 2; i++) {   // 只保留等待时间最长的两个线程
                 if (tt->cw_ns <= top[i].ns) continue;
                 for (int k = 1; k > i; k--) top[k] = top[k - 1];
@@ -1044,10 +1053,11 @@ void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns) {
             tt->cw_ns = 0, tt->cw_n = 0;
         }
         unlock();
-        rt_log("kernel: frame %llu: core waits: main %u waits %.2f ms, worst %#x p%d %u waits %.2f ms, "
-               "%#x p%d %u waits %.2f ms; all %u waits %.2f ms",
-               (unsigned long long)frame, main_n, main_ns / 1e6, top[0].h, top[0].prio, top[0].n, top[0].ns / 1e6,
-               top[1].h, top[1].prio, top[1].n, top[1].ns / 1e6, all_n, all_ns / 1e6);
+        rt_log("kernel: frame %llu: core waits: main %u waits %.2f ms, render %u waits %.2f ms, worst %#x p%d %u waits "
+               "%.2f ms, %#x p%d %u waits %.2f ms; all %u waits %.2f ms",
+               (unsigned long long)frame, main_n, main_ns / 1e6, render_n, render_ns / 1e6,
+               top[0].h, top[0].prio, top[0].n, top[0].ns / 1e6, top[1].h, top[1].prio, top[1].n, top[1].ns / 1e6,
+               all_n, all_ns / 1e6);
     }
     if (g_ap > 0 && frame && frame % 600 == 0) {   // XC3_ASYNC_PREEMPT counters since the start
         lock();
