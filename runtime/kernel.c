@@ -387,6 +387,13 @@ static int core_allowed(const RtThread *t, int c) { return (int)((t->mask >> c) 
 #define JOB_SLOT_A 0x1350ce390ull          // 观察到的 Job slot 对象 A（仅作句柄变化的兼容兜底）
 #define JOB_SLOT_B 0x1351cf390ull          // 观察到的 Job slot 对象 B（仅作句柄变化的兼容兜底）
 #define JOB_SLOT_WINDOW 0x1000ull          // “附近布局”的判定窗口（4 KiB）
+// 《健身环大冒险》适配（2026-12-01）：启动画面零闪烁门控。
+// 前 ~660 个 Present 帧是启动 Logo / 片头视频阶段：单核 Job worker 已经足够跑通，
+// 此时若把 0x100c/0x100d 永久放宽到 0x7，worker 会跑到渲染/音频核心上与它们并发，
+// 产生可见的画面闪烁（并触发 main+0xfe9c10 的并发竞争）。因此放宽必须等到
+// “渲染帧数 > 660”、进入主场景循环后才生效；门控通过后仍然永久放宽，保证主场景
+// 的 ActorCalcList / RenderDisplay 任务不会因单核掩码而卡死。
+#define RELAX_GATE_FRAMES 660u
 
 // 持有 G 调用。t->handle 在 thr_link 里由 h_new() 分配，早于 relax_worker_mask；
 // SetThreadCoreMask 路径上 handle 也已就绪。
@@ -401,6 +408,10 @@ static int is_pure_job_worker(const RtThread *t) {
 
 static void relax_worker_mask(RtThread *t) {
     if (!is_pure_job_worker(t)) return;         // 其他线程：一律不动，维持原始掩码
+    // 《健身环大冒险》适配：只有跨过第 660 个 Present 帧（片头视频结束、进入主场景循环）
+    // 后才允许永久放宽。gfx_stats().frames 由图形后端在每次 Present 时原子递增；
+    // 启动画面期间这里直接返回，保持 0x100c/0x100d 的原始单核掩码，画面零闪烁。
+    if (gfx_stats().frames <= (uint64_t)RELAX_GATE_FRAMES) return;
     uint64_t app = t->mask & ((1ull << NCORE) - 1);
     if (app == ((1ull << NCORE) - 1)) return;   // 已经是 0x7：无需放宽
     uint64_t old = t->mask;
@@ -412,12 +423,41 @@ static void relax_worker_mask(RtThread *t) {
     }
 }
 
+// 《健身环大冒险》适配：启动期门控解除后的“补放宽”扫描。
+// relax_worker_mask 只在“线程创建（thr_link）”和“SetThreadCoreMask”两个时机被调用；
+// 0x100c/0x100d 通常在前 660 帧的启动阶段就已创建，当时被 RELAX_GATE_FRAMES 挡下，
+// 之后不会再有 SetThreadCoreMask 调用。因此由 kern_job_poll()（每个 SVC 入口和每次
+// unlock 之后都会调用）在跨过第 660 帧后补一次全线程扫描，把这两个线程的掩码放宽。
+// 快路径只读一个原子标志（g_relax_swept）：扫描只发生一次，之后各 SVC 不再有额外开销。
+static volatile int32_t g_relax_swept;      // 0 = 尚未补放宽；1 = 已扫描过（含没有任何候选线程）
+
+static void relax_job_workers_sweep(void) {   // 不持有 G；命中门限时短暂拿 G
+    if (__atomic_load_n(&g_relax_swept, __ATOMIC_RELAXED)) return;       // 已补过：快路径直接返回
+    if (gfx_stats().frames <= (uint64_t)RELAX_GATE_FRAMES) return;       // 仍在启动画面：继续等待
+    lock();
+    if (!__atomic_load_n(&g_relax_swept, __ATOMIC_RELAXED)) {            // 双重检查：并发调用只扫描一次
+        int n = 0;
+        for (RtThread *t = g_all; t; t = t->all) {                       // g_all 的增删都在 G 下，遍历安全
+            uint64_t before = t->mask;
+            relax_worker_mask(t);                                        // 内部再次校验句柄/优先级与帧数门控
+            if (t->mask != before) n++;
+        }
+        __atomic_store_n(&g_relax_swept, 1, __ATOMIC_RELAXED);
+        if (n)
+            rt_log("[HLE_INFO] kernel: frame %llu > %u (startup video over), relaxed %d pure job-worker "
+                   "core mask(s) 0x100c/0x100d to 0x7",
+                   (unsigned long long)gfx_stats().frames, RELAX_GATE_FRAMES, n);
+    }
+    unlock();
+}
+
 // ---- 《健身环大冒险》适配：job-wake 停帧现场的“定向、临时”核心掩码放宽 ----
 // 背景（2026-12-01 决定性实验）：全局 XC3_RELAX_WORKER_MASK=1 能打破第 825 帧的
 // Job 死锁（Job worker 被单核掩码 0x2/0x4 钉死，抢不到空闲核心），但永久放宽所有
 // p40+ 单核线程会在启动界面产生可见闪烁，并触发 main+0xfe9c10 的并发空指针竞争
 // （多个 worker 同时访问 NVN 录制/资源）。因此除纯 Job 工作线程（句柄
-// 0x100c/0x100d，创建时由 relax_worker_mask 永久放宽为 0x7）外，默认路径保持每个
+// 0x100c/0x100d，跨过第 660 帧后由 relax_worker_mask / relax_job_workers_sweep
+// 永久放宽为 0x7）外，默认路径保持每个
 // 线程的原始掩码不变；只有 job-wake 救援确认“slot 已投递、worker 未被唤醒
 // （f8=1/q118>=1 且任务环 c4<c0）持续 >= 2 ms”时，才在唤醒现场对那一个 p44 worker
 // 临时放宽：
@@ -2445,6 +2485,10 @@ static int task_event_layout(uint64_t addr, uint64_t *task_out);
 static volatile int32_t g_job_rescue_logs;
 
 void kern_job_poll(void) {
+    // 《健身环大冒险》适配：启动画面（<= 660 帧）期间 0x100c/0x100d 保持原始单核掩码，
+    // 避免永久放宽导致片头视频闪烁；跨过 660 帧进入主场景循环后在这里补一次放宽。
+    // 该函数在每个 SVC 入口 / 每次 unlock 之后都会调用，快路径只有一条原子读。
+    relax_job_workers_sweep();
     RtThread *m = __atomic_load_n(&g_main, __ATOMIC_RELAXED);
     if (!m) return;
     uint32_t wk = __atomic_load_n(&m->wkind, __ATOMIC_RELAXED);

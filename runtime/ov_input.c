@@ -30,9 +30,10 @@ _Static_assert(sizeof(ControllerSupportResult) == 8, "controller support result 
 //   JoyLeft=1<<3=0x08, JoyRight=1<<4=0x10。
 // 《健身环大冒险》在硬件上强制双 Joy-Con（右手 Ring-Con + 左手腿部固定带），因此默认是 JoyDual；
 // 之前默认 FullKey 会让 SDK 查询 JoyDual 状态时返回 ResultNpadNotConnected(0x58cca)。
-// 游戏随后会调用 SetNpadJoyAssignmentModeSingle：本文件按 ipc_hid.c 的 Split 状态
-// 把 Player1/JoyLeft(0x8) 与 Player2/JoyRight(0x10) 都视为已连接，GetNpadStates
-// 的 JoyLeft/JoyRight 两条状态填充同一份宿主输入（保证左右按键都能响应）。
+// 游戏随后会调用 SetNpadJoyAssignmentModeSingle(id=0, Right)：本文件按 ipc_hid.c
+// 的 Ring-Con 拆分状态把 Player1/JoyRight(0x10)（右手/Ring-Con）与
+// Player2/JoyDual(0x4) 左半（左手/腿部固定带）都视为已连接，GetNpadStates 的
+// JoyRight/JoyDual 两条状态填充同一份宿主输入（保证左右按键都能响应）。
 enum {
     STYLE_FULL_KEY = 1,
     STYLE_HANDHELD = 2,
@@ -53,10 +54,11 @@ static uint32_t pad_id(void) { return ov_handheld() ? 0x20u : 0u; }
 static uint32_t pad_style(void) { return ov_handheld() ? STYLE_HANDHELD : STYLE_JOY_DUAL; }
 
 // 《健身环大冒险》适配：当前模式下某个 NpadId 是否算“已连接”。
-// Single 模式（SetNpadJoyAssignmentModeSingle）下 Player1(0)=JoyLeft、
-// Player2(1)=JoyRight，两者都属于当前虚拟手柄；即使游戏的 SetSupportedNpadIdType
-// 只列了 Player1，也必须让 id=1 可用，否则 GetNpadStyleSet(id=1)/GetNpadStates(id=1)
-// 会返回未连接，连接向导仍会认为右手柄缺失。
+// Ring-Con 拆分（SetNpadJoyAssignmentModeSingle(id=0, Right)）下
+// Player1(0)=JoyRight（右手/Ring-Con）、Player2(1)=JoyDual 左半（左手/腿部固定带），
+// 两者都属于当前虚拟手柄；即使游戏的 SetSupportedNpadIdType 只列了 Player1，
+// 也必须让 id=1 可用，否则 GetNpadStyleSet(id=1)/GetNpadStates(id=1) 会返回未连接，
+// 控制器管理器会一直认为左手柄缺失。
 static int id_supported(uint32_t id) {
     if (ov_handheld()) return allowed && id == 0x20u;
     if (hid_npad_split_active()) return id == 0 || id == 1;
@@ -76,7 +78,8 @@ static void ov_initialize_npad(Cpu *c) {
     enabled = 1;
     plat_mutex_unlock(&lock);
     rt_log("hid: controllers initialized (base %s controller; assignment mode follows "
-           "SetNpadJoyAssignmentMode*, Single will split into Player1 JoyLeft + Player2 JoyRight)",
+           "SetNpadJoyAssignmentMode*, Single(0, Right) will split into Player1 JoyRight + "
+           "Player2 JoyDual left half)",
            ov_handheld() ? "handheld" : "dual Joy-Con (JoyDual)");
 }
 
@@ -101,11 +104,13 @@ static void ov_supported_styles(Cpu *c) {
 
 // NpadStyleSet GetNpadStyleSet(const NpadIdType &id)
 //
-// 《健身环大冒险》适配：Single 模式下不能再返回 JoyDual(0x4)：
-//   id 0 -> JoyLeft(0x8)，id 1 -> JoyRight(0x10)。
-// 游戏用这个接口确认“左右独立 Joy-Con 都已连接”；返回 0x4 会让连接向导
-// 认为没有可用的拆分 Joy-Con。Split 模式不要求 SetSupportedNpadStyleSet 的
-// 掩码包含 0x8/0x10（游戏通常只声明 JoyDual），否则会在自己的掩码上再次卡住。
+// 《健身环大冒险》适配：Ring-Con 拆分模式下的样式必须与共享内存一致：
+//   id 0 -> JoyRight(0x10)（右手/Ring-Con 单手柄）；
+//   id 1 -> JoyDual(0x4)（左手/腿部固定带的 JoyDual 左半）。
+// 游戏用这个接口确认左右手柄都已连接；id=1 不能返回 0（未连接），也不应
+// 返回 JoyLeft(0x8)：游戏的 SDK 类型字节按 style_tag 位序号计算，JoyDual(0x4)
+// 才对应“左滑轨”类型 2。Split 模式不要求 SetSupportedNpadStyleSet 的掩码
+// 包含 0x4/0x10（游戏通常只声明 JoyDual），否则会在自己的掩码上再次卡住。
 static void ov_style_set(Cpu *c) {
     uint32_t id = *need_id(c, 0, "GetNpadStyleSet");
     int split = hid_npad_split_active();
@@ -141,8 +146,8 @@ static void ov_style_set(Cpu *c) {
 //   x0 = NpadControllerColor* 输出：NpadColor body{r,g,b,a} + NpadColor button{r,g,b,a}
 //   x1 = const NpadIdType*（u32*）
 //   返回 w0 = Result（0 = ResultSuccess）
-// 颜色与 ipc_hid.c 写进共享内存的完全一致：Single 模式下 id=0 左手电光蓝、
-// id=1 右手电光红；Dual/Handheld 仍返回左手蓝。
+// 颜色与 ipc_hid.c 写进共享内存的完全一致：Ring-Con 拆分下 id=0 右手电光红、
+// id=1（JoyDual 左半）电光蓝；Dual/Handheld 仍返回左手蓝。
 // 注意 NpadColor 在内存里是 4 个独立字节（不是小端 u32），颜色编码是 0xAARRGGBB，
 // 因此这里按字节写 1E 90 FF FF（蓝）、FF 3C 28 FF（红）与 00 00 00 FF（黑）。
 static void ov_controller_color(Cpu *c) {
@@ -155,7 +160,7 @@ static void ov_controller_color(Cpu *c) {
     // 在这里调用同一组探针：打印 Guest 帧链 + 首次调用时扫描 main 里的 hidbus 虚表槽。
     // 只读诊断，内部有次数/一次性保护，不改变颜色返回值。
     hid_probe_controller_query(c);
-    int right = hid_npad_split_active() && id == 1;
+    int right = hid_npad_split_active() && id == 0;   // Ring-Con 拆分下 Player1 是右手
     static const uint8_t left_pair[8] = {0x1E, 0x90, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0xFF};
     static const uint8_t right_pair[8] = {0xFF, 0x3C, 0x28, 0xFF, 0x00, 0x00, 0x00, 0xFF};
     if (out) memcpy(out, right ? right_pair : left_pair, sizeof left_pair);
@@ -170,11 +175,12 @@ static void ov_controller_color(Cpu *c) {
 // int GetNpadStates(<State> *out, int count, const NpadIdType &id): the newest state only.
 // want: the style of the overload。
 //
-// 《健身环大冒险》适配：Single 模式下游戏会分别请求
-//   GetNpadStates<NpadJoyLeftState>(id=0)  -> JoyLeft(0x8)
-//   GetNpadStates<NpadJoyRightState>(id=1) -> JoyRight(0x10)
+// 《健身环大冒险》适配：Ring-Con 拆分下游戏会分别请求
+//   GetNpadStates<NpadJoyRightState>(id=0) -> JoyRight(0x10)（右手/Ring-Con）
+//   GetNpadStates<NpadJoyDualState>(id=1)  -> JoyDual(0x4) 左半（左手/腿部固定带）
 // 两者都返回同一个宿主“虚拟手柄”的合并按键/摇杆（方向键在左手、A/B/R/ZR 在右手，
-// 但复制到两条状态里，保证游戏轮询哪一边都能立即响应）。属性按侧设置连接位。
+// 但复制到两条状态里，保证游戏轮询哪一边都能立即响应）。属性按侧设置连接位；
+// Player2 的 JoyDual 只带左连接位（0x05），与共享内存里的 JoyDual 左半一致。
 static void npad_states(Cpu *c, uint32_t want) {
     NpadState *out = arg_p(c, 0);
     int max = (int)arg_x(c, 1);
@@ -186,31 +192,38 @@ static void npad_states(Cpu *c, uint32_t want) {
     NpadState s = {.sampling = ++sample};
     uint32_t connected_style = hid_npad_style_for_id(id);
     int supported = id_supported(id);
-    // Split 模式下不要求 styles 掩码包含 0x8/0x10：游戏通常只声明 JoyDual，
-    // 但在 SetNpadJoyAssignmentModeSingle 之后按 JoyLeft/JoyRight 轮询状态。
-    // 兼容：若游戏仍用旧的 GetNpadStates<NpadJoyDualState>(id=0)（切换前缓存的
-    // 重载），也返回 live 合并状态，避免菜单输入突然失效；样式/分配模式门控
-    // 仍由 GetNpadStyleSet/GetNpadJoyAssignment 决定。
+    // Split 模式下不要求 styles 掩码包含 0x4/0x10：游戏通常只声明 JoyDual，
+    // 但在 SetNpadJoyAssignmentModeSingle 之后按 JoyRight/JoyDual 轮询状态。
+    // 兼容：若游戏仍用切换前缓存的旧重载（id=0 的 JoyDual、id=1 的 JoyLeft），
+    // 也返回 live 合并状态，避免菜单输入突然失效；样式/分配模式门控仍由
+    // GetNpadStyleSet/GetNpadJoyAssignment 决定。
     int want_live = connected_style == want ||
-                    (split && want == STYLE_JOY_DUAL && id == 0);
+                    (split && id == 0 && want == STYLE_JOY_DUAL) ||
+                    (split && id == 1 && want == STYLE_JOY_LEFT);
     int live = want && enabled && supported && want_live && (split || (styles & want));
     plat_mutex_unlock(&lock);
     if (live) {
         s.attributes = ATTR_CONNECTED;
-        if (want == STYLE_JOY_DUAL)
-            s.attributes |= ATTR_LEFT_CONNECTED | ATTR_RIGHT_CONNECTED;   // 0x15
-        else if (want == STYLE_JOY_LEFT)
-            s.attributes |= ATTR_LEFT_CONNECTED;                          // 0x05
-        else if (want == STYLE_JOY_RIGHT)
-            s.attributes |= ATTR_RIGHT_CONNECTED;                         // 0x11
+        if (want == STYLE_JOY_DUAL) {
+            // Ring-Con 拆分下 Player2 是 JoyDual 的“左半”：只带左连接位。
+            if (split && id == 1)
+                s.attributes |= ATTR_LEFT_CONNECTED;                       // 0x05
+            else
+                s.attributes |= ATTR_LEFT_CONNECTED | ATTR_RIGHT_CONNECTED; // 0x15
+        } else if (want == STYLE_JOY_LEFT) {
+            s.attributes |= ATTR_LEFT_CONNECTED;                           // 0x05
+        } else if (want == STYLE_JOY_RIGHT) {
+            s.attributes |= ATTR_RIGHT_CONNECTED;                          // 0x11
+        }
         input_poll(&s.buttons, &s.lx, &s.ly, &s.rx, &s.ry);
     }
     static volatile int32_t split_logs;
-    if (live && split && (want == STYLE_JOY_LEFT || want == STYLE_JOY_RIGHT) &&
+    if (live && split && (want == STYLE_JOY_DUAL || want == STYLE_JOY_LEFT || want == STYLE_JOY_RIGHT) &&
         plat_xadd32(&split_logs, 1) < 8)
         rt_log("[HLE_INFO] hid: GetNpadStates(id=%#x, style=%s) -> live %s (buttons=%#llx stick L=(%d,%d) "
-               "R=(%d,%d))", id, want == STYLE_JOY_LEFT ? "JoyLeft" : "JoyRight",
-               want == STYLE_JOY_LEFT ? "P1 JoyLeft" : "P2 JoyRight",
+               "R=(%d,%d))", id, want == STYLE_JOY_DUAL ? "JoyDual(left half)"
+                                : want == STYLE_JOY_LEFT ? "JoyLeft" : "JoyRight",
+               id == 0 ? "P1 JoyRight(Ring-Con)" : "P2 JoyDual(left half)",
                (unsigned long long)s.buttons, s.lx, s.ly, s.rx, s.ry);
     *out = s;
     ret_x(c, 1);
@@ -380,7 +393,8 @@ static uint16_t motor(float a) { return rumble_motor(a, rumble_curve, rumble_str
 // 《健身环大冒险》适配：解析游戏传回来的振动/六轴 handle。
 // 返回值：-1 = 不属于当前连接的手柄；0 = 左；1 = 右；2 = FullKey/Handheld（无方向）。
 //   Dual      ：style index 5 (JoyDual)，id 0，byte2 区分左右振动设备；
-//   Single    ：style index 6 (JoyLeft, id 0) / 7 (JoyRight, id 1)，左右由样式决定；
+//   Ring-Con 拆分：style index 7 (JoyRight, id 0, 右手) /
+//                  style index 5 (JoyDual 左半, id 1, 左手)，左右由样式决定；
 //   Handheld  ：style index 4，id 0x20；
 //   FullKey   ：style index 3，id 0。
 // 旧代码只接受 style index 3/4，导致实测 handle 0x5（JoyDual）的六轴/振动全部被
@@ -392,11 +406,14 @@ static int handle_side(uint32_t v) {
         return -1;
     }
     if (hid_npad_split_active()) {
+        // Ring-Con 拆分：Player1(0) = 右手 JoyRight，Player2(1) = JoyDual 左半。
+        if (style == STYLE_INDEX_JOY_RIGHT && id == 0) return 1;   // 右手/Ring-Con 电机
+        if (style == STYLE_INDEX_JOY_DUAL && id == 1) return 0;    // 左手/腿部固定带电机
+        // 游戏可能在 SetNpadJoyAssignmentModeSingle 之前就拿到了旧 handle
+        // （JoyDual/FullKey id0，或旧拆分方向的 JoyLeft id0 / JoyRight id1）。
+        // 为不让体感/振动因此失效，拆分模式下继续接受这些旧 handle。
         if (style == STYLE_INDEX_JOY_LEFT && id == 0) return 0;
         if (style == STYLE_INDEX_JOY_RIGHT && id == 1) return 1;
-        // 游戏可能在 SetNpadJoyAssignmentModeSingle 之前就拿到了 JoyDual/FullKey 的
-        // 六轴或振动 handle，之后继续使用旧 handle。为不让体感/振动因此失效，
-        // 拆分模式下仍接受 style 5/3、id 0 的旧 handle，按 byte2 区分左右。
         if ((style == STYLE_INDEX_JOY_DUAL || style == STYLE_INDEX_FULL_KEY) && id == 0)
             return dev < 2 ? (int)dev : 2;
         return -1;
@@ -619,7 +636,7 @@ static void ov_vib_permit(Cpu *c) {
 // 旧代码只有一个全局 six_running，且要求 handle 的 byte2 == 2；本作实测 JoyDual
 // 六轴 handle 是 0x5/0x10005（byte2=0/1），旧检查永远失败，所以体感一直返回“静止”。
 // 现在用 handle_side 只按 style/id 匹配（六轴 API 不区分振动设备号），
-// Single 模式下 Player1/JoyLeft 与 Player2/JoyRight 都返回同一份宿主陀螺仪数据。
+// Ring-Con 拆分下 Player1/JoyRight 与 Player2/JoyDual(左半) 都返回同一份宿主陀螺仪数据。
 static volatile int32_t six_running[2];
 
 static int six_axis_side(const uint32_t *h, const char *fn) {

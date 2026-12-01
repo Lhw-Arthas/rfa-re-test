@@ -76,10 +76,12 @@ void hid_probe_controller_query(Cpu *c);
 void hid_observe_controller_dispatch(void);
 
 // 《健身环大冒险》适配：Npad 分配模式 / 样式查询（ipc_hid.c，供 ov_input.c 使用）。
-//   hid_npad_split_active()：1 = 游戏已调用 SetNpadJoyAssignmentModeSingle，
-//       左右 Joy-Con 拆成 Player1 JoyLeft(0x8) + Player2 JoyRight(0x10)；
+//   hid_npad_split_active()：1 = 游戏已按 Ring-Con 方式拆分：
+//       Player1(0) = JoyRight(0x10) 单手柄（右手/Ring-Con），
+//       Player2(1) = JoyDual(0x4) 左半（左手/腿部固定带）；
 //   hid_npad_style_for_id(id)：当前模式下该 NpadId 的 NpadStyleSet（0 表示未连接）；
-//   hid_npad_assignment_mode_for_id(id)：GetNpadJoyAssignment 的结果（0/1）。
+//   hid_npad_assignment_mode_for_id(id)：GetNpadJoyAssignment 的结果
+//       （拆分后必须是 Player1=1(Single)、Player2=0(Dual)，默认 0/0）。
 // 这些函数只读原子状态，不拿 HID 全局锁，可在输入热路径调用。
 int hid_npad_split_active(void);
 uint32_t hid_npad_style_for_id(uint32_t npad_id);
