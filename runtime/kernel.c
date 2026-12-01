@@ -1704,28 +1704,68 @@ void rt_spin_gate(Cpu *c, uint64_t head) {
 }
 
 // ---- 《健身环大冒险》适配：Guest LDXR/STXR 自旋锁的虚拟核心让出 ----
-// cpu.h 的 ldxN 在连续第 1024、2048、… 次访问同一地址时调用这里。生成代码里的
-// Job 自旋锁（gen/main f_7000f40420 的 task+0x1c）就是反复 LDXR 等待锁值变 0；
-// 如果自旋的工作线程（p44）一直占着宿主核心，而释放锁的线程（例如日志里的
-// 0x1012 p32 / 0x101e p43）反而拿不到虚拟核心，就会形成优先级反转，双方永远互等。
+// cpu.h 的 ldxN 每连续 EXCL_SPIN_SAMPLE（64）次访问同一地址调用这里（2026-12-02 由
+// 1024 降为 64）。生成代码里的 Job 自旋锁（gen/main f_7000f40420 的 task+0x1c）就是
+// 反复 LDXR 等待锁值变 0；如果自旋的工作线程（p44）一直占着宿主核心，而释放锁的线程
+// （例如日志里的 0x1012 p32 / 0x101e p43）反而拿不到虚拟核心，就会形成优先级反转。
 //
-// 策略与 rt_spin_gate 一致：只有当“同一地址已经连续自旋超过 50 µs”且“确实有线程
-// 在等核心”时，才让出虚拟核心、yield 宿主 CPU 并睡 10 µs，保证持锁线程至少能跑
-// 一个宿主时间片。让出不会破坏 LDXR/STXR 语义：期间若别人改了内存，随后的 STXR
-// CAS 会失败，Guest 本来就会重试。
+// 交接策略（只在“确实有线程在等虚拟核心”时生效）：
+//   1. 首次交接：同一地址连续 LDXR 达到 XC3_SPIN_GATE_LIMIT（默认 64，约 < 1 µs）就
+//      让出虚拟核心（core_put 直接把核心授予最合适的等待者并唤醒它），再 SwitchToThread
+//      把本宿主时间片交出去；不再像旧实现那样先自旋 1024 次、再等 50 µs 才肯交接。
+//   2. 退避：同一地址已经交接过之后，两次交接之间至少间隔 XC3_EXCL_WAIT_MIN_US（默认
+//      50 µs），避免把 core_put/core_take（内核锁 + 条件变量）的调度开销变成每条自旋
+//      指令都要付的代价。
+//   3. 短睡眠：同一地址连续交接两次以上仍未拿到锁时，才按 XC3_EXCL_WAIT_NS 睡一会儿
+//      （默认 0 = 不睡，只用 SwitchToThread）。旧实现固定 plat_wait_ns(10000)，在
+//      Windows 高分辨率定时器上实际会晚 0.1~0.5 ms 才醒，普通锁争用每帧会累加几十毫秒。
+// 让出不会破坏 LDXR/STXR 语义：期间若别人改了内存，随后的 STXR CAS 会失败，Guest 本来
+// 就会重试；虚拟核心由 core_grant 直接转交给等待者，不依赖自旋线程睡多久。
 //
 // 每 1 秒最多打印一条 [HLE_WARN]，带上锁地址、当前值、最后写入者和 Guest PC，
 // 这样即使游戏再次停帧，最后几行日志也能直接指出卡在哪个自旋锁上。
+static int g_excl_limit = -1;      // 连续 LDXR 达到多少次才尝试交接（XC3_SPIN_GATE_LIMIT）
+static uint64_t g_excl_min_ns;     // 首次交接之后两次交接的最小间隔（XC3_EXCL_WAIT_MIN_US）
+static uint64_t g_excl_wait_ns;    // 连续多次交接仍失败后的短睡眠（XC3_EXCL_WAIT_NS，0 = 不睡）
+static void excl_cfg_init(void) {
+    if (g_excl_limit >= 0) return;   // 多线程同时首次进入时最多重复解析一次，写入的值相同
+    const char *e = cfg_get("XC3_SPIN_GATE_LIMIT");
+    long v = e && *e ? atol(e) : 64;
+    if (v <= 0) v = 64;
+    if (v > (1L << 20)) v = 1L << 20;
+    const char *m = cfg_get("XC3_EXCL_WAIT_MIN_US");
+    long mu = m && *m ? atol(m) : 50;
+    const char *w = cfg_get("XC3_EXCL_WAIT_NS");
+    long long wn = w && *w ? atoll(w) : 0;
+    if (mu < 0) mu = 0;
+    if (wn < 0) wn = 0;
+    if (wn > 1000000) wn = 1000000;
+    g_excl_min_ns = (uint64_t)mu * 1000ull;
+    g_excl_wait_ns = (uint64_t)wn;
+    g_excl_limit = (int)v;   // 最后写入：其它线程看到 -1 时会自己重新解析
+    rt_log("[HLE_INFO] kernel: guest spin handoff: limit %d LDXR, re-handoff every %llu us, sleep %llu ns "
+           "(XC3_SPIN_GATE_LIMIT / XC3_EXCL_WAIT_MIN_US / XC3_EXCL_WAIT_NS)", g_excl_limit,
+           (unsigned long long)mu, (unsigned long long)wn);
+}
 void kern_excl_spin_wait(Cpu *c, uint64_t addr, uint64_t val) {
     if (!c) return;
     RtThread *t = tcur;
     if (!t || t->cur_core < 0) return;
+    excl_cfg_init();
+    // 没到 XC3_SPIN_GATE_LIMIT：立刻返回，不读时钟、不碰内核锁。
+    // cpu.h 每 64 次连续 LDXR 调用一次，默认配置下第一次调用正好达到阈值。
+    if (c->ex_spin_n < (uint64_t)g_excl_limit) return;
+    // 有线程在等虚拟核心：每个采样点（64 次 LDXR）都读一次时钟，用于首次交接和退避判断；
+    // 没有等待者：退回旧的 1024 次节奏，只保留“自旋卡死”诊断，避免把 QPC 读取放大 16 倍。
+    if (!__atomic_load_n(&g_core_wait, __ATOMIC_RELAXED) && (c->ex_spin_n & 1023u)) return;
     uint64_t now = kern_now_ns();
-    // 同一地址的一次连续自旋单独计时；地址变化即重新开始（普通原子 CAS 不会误触发）。
+    // 同一地址的一次连续自旋单独计时/计数；地址变化即重新开始（普通原子 CAS 不会误触发）。
     static _Thread_local uint64_t exw_addr, exw_since, exw_log;
+    static _Thread_local unsigned exw_ho;   // 本地址上已交接虚拟核心的次数（退避/短睡眠用）
     if (exw_addr != addr) {
         exw_addr = addr;
         exw_since = now;
+        exw_ho = 0;
     }
     uint64_t held = now - exw_since;
     if (held >= 1000000000ull && now - exw_log >= 1000000000ull) {
@@ -1744,13 +1784,19 @@ void kern_excl_spin_wait(Cpu *c, uint64_t addr, uint64_t val) {
                t->prio, (unsigned long long)c->ex_spin_n, site_s, own_s);
     }
     // 没有核心等待者时不让出：短时间的锁竞争不应该付出宿主调度开销。
-    if (held < 50000ull || !__atomic_load_n(&g_core_wait, __ATOMIC_RELAXED)) return;
+    if (!__atomic_load_n(&g_core_wait, __ATOMIC_RELAXED)) return;
+    // 首次交接在阈值处立即执行；之后同一地址按 XC3_EXCL_WAIT_MIN_US 退避，避免短锁竞争
+    // 反复付出 core_put/core_take（内核锁 + 条件变量）的调度开销。
+    if (exw_ho && held < g_excl_min_ns) return;
     t->sp_ho++;
     t->sp_site = addr;   // 让 sched 报表的“自旋等待”也能看到这把锁
-    int away = kern_core_away();
-    plat_yield();
-    plat_wait_ns(10000ull);
+    int away = kern_core_away();   // 交出虚拟核心：core_grant 直接把它转交给最合适的等待者
+    plat_yield();                  // SwitchToThread：把本宿主时间片交给刚被唤醒的等待者
+    // 只有同一地址连续交接 2 次以上仍未拿到锁，才考虑短睡眠。默认 0 = 不睡：Windows 的
+    // 高分辨率等待计时器会晚 0.1~0.5 ms 才醒来，放在普通锁争用路径上会直接放大帧时间。
+    if (exw_ho >= 2 && g_excl_wait_ns) plat_wait_ns(g_excl_wait_ns);
     kern_core_back(&away);
+    exw_ho++;
 }
 
 // ---- 《健身环大冒险》适配：0 µs Job 完成信号检查 ----

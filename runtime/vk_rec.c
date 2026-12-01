@@ -26,6 +26,7 @@ static VkCommandBuffer rec_cb;         // the part being recorded (set while the
 static int rec_live;                   // producer: rec_begin started the recorder for rec_cb
 static PlatThread *rec_thread;
 static int rec_prio;                   // the submitting thread's priority, which the recorder takes
+static int rec_spin_pauses = 64;       // 空闲时在 head 上忙等的 PAUSE 预算（XC3_REC_SPIN；见 rec_main）
 
 // Producer statistics, logged by rec_stats_log.
 static struct { uint64_t packets, words, drains, fallbacks, drain_ns, full_waits, parts, parts_on; } RS_;
@@ -55,7 +56,15 @@ static void rec_main(void *arg) {
     for (;;) {
         uint64_t h = __atomic_load_n(&head, __ATOMIC_ACQUIRE);
         if (t == h) {
-            for (int i = 0; i < 4096 && t == h; i++) _mm_pause(), h = __atomic_load_n(&head, __ATOMIC_ACQUIRE);
+            // 《健身环大冒险》perf（2026-12-02）：栈采样在 3D 主菜单把 80%+ 的运行样本压在
+            // 这个“等 head 变化”的忙等循环里（机器码：pause / mov r12,[head] / cmp eax,0xffe /
+            // inc eax / cmp rbx,r12 / je）。PAUSE 在较新的 Intel CPU 上约 140 周期，4096 次
+            // 约 0.2~0.6 ms；录制线程每次进入空闲都要烧掉这么多 CPU，与主线程/Job worker
+            // 抢宿主核心。现在默认只忙等 64 次（约 3~10 µs）就到 wake_ev 上睡眠：
+            // 生产者每次 pub()/wake() 都会在 sleeping 标志置位时 SetEvent，唤醒靠调度而不是
+            // 2 ms 超时，延迟远小于原来的空转。XC3_REC_SPIN 可调（0 = 不忙等，直接睡）。
+            const int budget = rec_spin_pauses;   // 创建录制线程前写好，读入局部量避免每圈重读
+            for (int i = 0; i < budget && t == h; i++) _mm_pause(), h = __atomic_load_n(&head, __ATOMIC_ACQUIRE);
             if (t == h) {
                 __atomic_store_n(&sleeping, 1, __ATOMIC_SEQ_CST);
                 h = __atomic_load_n(&head, __ATOMIC_SEQ_CST);
@@ -137,6 +146,14 @@ void rec_begin(VkCommandBuffer cb) {
         if (!mode && vk_caps.amd && !(set && *set))
             rt_log("vk_rec: no recorder thread on AMD GPUs (XC3_VK_RECORDER=1 turns it on)");
         if (mode) {
+            // 《健身环大冒险》perf（2026-12-02）：录制线程空闲时在 head 上的忙等预算改成可配置，
+            // 默认从 4096 次 PAUSE 降到 64 次。原因见 rec_main 里循环上方的注释。
+            const char *sp = cfg_get("XC3_REC_SPIN");
+            rec_spin_pauses = sp && *sp ? atoi(sp) : 64;
+            if (rec_spin_pauses < 0) rec_spin_pauses = 0;
+            if (rec_spin_pauses > 65536) rec_spin_pauses = 65536;   // 上限约 9 ms，避免误配置烧 CPU
+            rt_log("[HLE_INFO] vk_rec: recorder idle spin budget %d pauses (XC3_REC_SPIN; 4096 before 2026-12-02)",
+                   rec_spin_pauses);
             plat_event_init(&wake_ev, 0, 0);
             rec_prio = plat_thread_priority_get();
             rec_thread = plat_thread_new(rec_main, NULL, "vk recorder");

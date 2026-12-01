@@ -43,7 +43,9 @@ void kern_excl_note(uint64_t addr, uint64_t owner, uint64_t pc) __attribute__((w
 // 《健身环大冒险》适配：Guest 自旋锁让出虚拟核心。
 // 生成的 Job 工作线程在 gen/main f_7000f40420 的 task+0x1c 自旋锁上会连续执行 LDXR；
 // 如果它一直占着宿主核心空转，释放锁的更高优先级线程反而可能拿不到虚拟核心（优先级反转）。
-// cpu.h 的 ldxN 每连续 1024 次访问同一地址调用一次这里；实现见 runtime/kernel.c。
+// cpu.h 的 ldxN 每连续 EXCL_SPIN_SAMPLE（64）次访问同一地址调用一次这里；实现见 runtime/kernel.c。
+// 2026-12-02：采样周期由 1024 降到 64，长自旋在交接前不再白转几千圈；真正的交接阈值/退避在
+// kernel.c（XC3_SPIN_GATE_LIMIT 默认 64、XC3_EXCL_WAIT_MIN_US 默认 50 µs、XC3_EXCL_WAIT_NS 默认 0）。
 // weak 的理由同上：单元测试只编译 cpu.h/生成代码时允许符号缺失。
 void kern_excl_spin_wait(Cpu *c, uint64_t addr, uint64_t val) __attribute__((weak));
 #ifdef __cplusplus
@@ -142,6 +144,13 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
 #define ST64(a, v) (*(u64u *)(uintptr_t)(a) = (uint64_t)(v))
 
 // ---- exclusive monitor (emulated with compare-and-swap)
+// 《健身环大冒险》适配：LDXR 自旋门控的采样周期（必须是 2 的幂：代码用按位与判断）。
+// 每连续这么多次对同一地址的 LDXR 才调用一次 kern_excl_spin_wait；kernel.c 再用
+// XC3_SPIN_GATE_LIMIT 过滤真正的交接阈值，所以这里只是“检查的粒度”。
+// 2026-12-02：由 1024 降到 64，使一次长自旋在 < 1 µs 内就能触发第一次交接尝试。
+#ifndef EXCL_SPIN_SAMPLE
+#define EXCL_SPIN_SAMPLE 64u
+#endif
 #define EXCL(N, T)                                                                         \
     static inline uint64_t ldx##N(Cpu *c, uint64_t a) {                                    \
         T v = __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_ACQUIRE);                        \
@@ -154,12 +163,14 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
             c->ex_spin_n = 1;                                                              \
             c->ex_spin_pc = c->pc;                                                         \
         }                                                                                  \
-        /* 《健身环大冒险》适配：每连续 1024 次对同一地址的 LDXR，给 runtime 一次       \
-         * “让出虚拟核心”的机会（实现见 runtime/kernel.c 的 kern_excl_spin_wait）。      \
-         * 生成代码里的 Job 自旋锁（f_7000f40420 的 task+0x1c）就是反复 LDXR 等待的；   \
-         * 自旋者若一直占着核心，持锁的更高优先级线程反而拿不到核心。让出期间别人改内存 */ \
-        /* 会让随后的 STXR CAS 失败，Guest 本来就会重试，因此不改变指令语义。 */          \
-        if ((c->ex_spin_n & 1023u) == 0 && kern_excl_spin_wait)                            \
+        /* 《健身环大冒险》适配：每连续 EXCL_SPIN_SAMPLE（64）次对同一地址的 LDXR，给      \
+         * runtime 一次“让出虚拟核心”的机会（见 runtime/kernel.c 的 kern_excl_spin_wait）。 \
+         * 生成代码里的 Job 自旋锁（f_7000f40420 的 task+0x1c）就是反复 LDXR 等待的；     \
+         * 自旋者若一直占着核心，持锁的更高优先级线程反而拿不到核心。让出期间别人改内存   \
+         * 会让随后的 STXR CAS 失败，Guest 本来就会重试，因此不改变指令语义。              \
+         * 2026-12-02：采样由“每 1024 次”降到 64 次；是否真的交接由 kernel.c 的           \
+         * XC3_SPIN_GATE_LIMIT（默认 64）决定，第一次交接之后按时间退避。 */              \
+        if ((c->ex_spin_n & (EXCL_SPIN_SAMPLE - 1u)) == 0 && kern_excl_spin_wait)          \
             kern_excl_spin_wait(c, a, v);                                                  \
         c->excl_addr = a;                                                                  \
         c->excl_val = v;                                                                   \
