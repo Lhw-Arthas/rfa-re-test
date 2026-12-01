@@ -225,8 +225,19 @@ static const uint8_t *trim_report(const uint8_t *r, int *len) {
 // ---- 子命令与会话初始化 ----------------------------------------------------------------
 // 发送一个 Report 0x01 子命令并等待 0x21 回复。reply 可为 NULL。
 // report 0x21 的回复数据从 0x0F 开始；SPI 读取时前 5 字节是地址/长度头。
-// tries：最多读多少帧 0x21（每帧超时 100 ms）；普通命令 10 帧，Ring-Con 探测用 3 帧，
-//        避免没有外部设备时把手柄上线拖到十几秒。
+//
+// 等待策略（《健身环大冒险》实机修复）：
+//   tries 现在表示“最多等待多少个 100 ms 时间片”，而不是“最多读多少帧报告”。
+//   旧实现每读到一帧就消耗一次重试（不论是不是目标回复）：Joy-Con 正常以 60 Hz
+//   推送 0x30 报告，10 帧只要约 167 ms 就把窗口耗尽。实机日志显示 0x59 查询能立刻
+//   收到 Ring-Con 的 “00 20” 回复，但 37 字节的 0x5C（外部设备格式配置）需要 MCU
+//   与 Ring-Con 通信，0x21 回复明显更晚才到；回复还没到达时等待预算就被 0x30 帧
+//   吃光，于是 0x5C/0x5A 永远判失败，Ring-Con 轮询无法激活（force@39..40 一直
+//   还是 IMU 的原始值）。
+//   现在改为绝对截止时间：
+//     - 截止前收到的 0x30 帧直接丢弃，不消耗等待预算；
+//     - 只要在截止前收到“0x21 + 回显子命令号”的帧就算成功；
+//     - 为防止异常设备无限刷帧，累计丢弃 tries*32 帧后提前放弃。
 static int send_sub_n(JoyDev *d, uint8_t sub, const uint8_t *data, unsigned n,
                       uint8_t *reply, unsigned reply_cap, int tries) {
     if (n > 0x26 || d->out_len > sizeof d->out_buf || d->in_len > sizeof d->in_buf) return 0;
@@ -243,29 +254,38 @@ static int send_sub_n(JoyDev *d, uint8_t sub, const uint8_t *data, unsigned n,
 
     if (dev_write(d, o, d->out_len) < 0) return 0;
 
-    // 子命令不是每发必回：MCU 配置类命令在固件忙时可能先收到几个 0x30 报告。
-    // 只接受“0x21 + 回显子命令号”的那一帧。
     if (tries < 1) tries = 1;
-    for (int t = 0; t < tries; t++) {
-        int got = dev_read(d, d->in_buf, d->in_len, 100);
+    const uint64_t deadline = kern_now_ns() + (uint64_t)tries * 100000000ull;  // 100 ms × tries
+    int dropped = 0;
+    const int max_dropped = tries * 32;   // 0x30 报告最多丢这么多帧，防止异常设备占死线程
+    for (;;) {
+        uint64_t now = kern_now_ns();
+        if (now >= deadline) break;
+        uint64_t left_ms = (deadline - now) / 1000000ull;
+        DWORD wait_ms = left_ms < 1 ? 1 : left_ms > 100 ? 100 : (DWORD)left_ms;
+        int got = dev_read(d, d->in_buf, d->in_len, wait_ms);
         if (got < 0) return 0;
         if (got <= 0) continue;
         int len = got;
         const uint8_t *r = trim_report(d->in_buf, &len);
-        if (len < 0x10 || r[0] != 0x21 || r[0x0E] != sub) continue;
-        if (reply && reply_cap) {
-            unsigned copy = (unsigned)len > 0x0Fu ? (unsigned)len - 0x0Fu : 0;
-            if (copy > 0x30u) copy = 0x30u;        // 子命令数据区固定 0x30 字节
-            if (copy > reply_cap) copy = reply_cap;
-            memset(reply, 0, reply_cap);
-            memcpy(reply, r + 0x0F, copy);
+        if (len >= 0x10 && r[0] == 0x21 && r[0x0E] == sub) {
+            if (reply && reply_cap) {
+                unsigned copy = (unsigned)len > 0x0Fu ? (unsigned)len - 0x0Fu : 0;
+                if (copy > 0x30u) copy = 0x30u;    // 子命令数据区固定 0x30 字节
+                if (copy > reply_cap) copy = reply_cap;
+                memset(reply, 0, reply_cap);
+                memcpy(reply, r + 0x0F, copy);
+            }
+            return 1;
         }
-        return 1;
+        // 不是目标回复（通常是 0x30 六轴/按键报告）：丢弃并继续等。
+        if (++dropped > max_dropped) break;
     }
     return 0;
 }
 
-// 普通子命令：允许 10 帧回复窗口（约 1 秒），覆盖 HID 栈/固件的正常延迟。
+// 普通子命令：给约 1 秒的回复时间窗（10 × 100 ms；0x30 报告不消耗时间窗），
+// 覆盖 HID 栈/固件以及 Ring-Con MCU 的正常延迟。
 static int send_sub(JoyDev *d, uint8_t sub, const uint8_t *data, unsigned n,
                     uint8_t *reply, unsigned reply_cap) {
     return send_sub_n(d, sub, data, n, reply, reply_cap, 10);
@@ -429,8 +449,8 @@ static int ring_setup(JoyDev *d) {
     plat_wait_ns(70000000ull);
 
     // 外部设备可能刚上电还没准备好：按 yuzu IsRingConnected 的做法最多查询 42 次，
-    // 每次给 4 帧 0x21 回复窗口（覆盖 MCU 忙时先返回几帧 0x30 的情况）。
-    // 若连续 6 次连 0x21 回复都没有（没有 Ring-Con / MCU 没起来），提前放弃，
+    // 每次给约 400 ms 的回复窗口（tries=4 × 100 ms；期间收到的 0x30 报告不消耗窗口）。
+    // 若连续 6 次连匹配的 0x21 回复都没有（没有 Ring-Con / MCU 没起来），提前放弃，
     // 避免没有健身环时右手柄线程被初始化阻塞太久（之后每 5 秒仍会重试）。
     int found = 0, misses = 0, raw_logs = 0;
     for (int i = 0; i < 42 && !found && misses < 6; i++) {
@@ -461,6 +481,12 @@ static int ring_setup(JoyDev *d) {
         return 0;
     }
 
+    // 0x59 已经确认 Ring-Con 在外部总线上。实机上 MCU 刚完成设备枚举后立刻发送
+    // 37 字节的 0x5C 时，偶尔会完全不应答；给 MCU/外部总线约 80 ms 稳定时间，
+    // 再进入格式配置与轮询使能。
+    rt_log("[RingCon] right: external device id confirmed (Ring-Con); settling 80 ms before 0x5C");
+    plat_wait_ns(80000000ull);
+
     // Ring-Con 外部格式配置：37 字节固定报文（硬件协议常量，见参考实现
     // ringcon.cpp 的 ConfigureRing；这里按协议重排，不复制其源码结构）。
     static const uint8_t ring_format[37] = {
@@ -468,15 +494,22 @@ static int ring_setup(JoyDev *d) {
         0x00, 0x00, 0x00, 0x0A, 0x64, 0x0B, 0xE6, 0xA9, 0x22, 0x00, 0x00, 0x04, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0xA8, 0xE1, 0x34, 0x36};
     if (!send_sub(d, 0x5C, ring_format, sizeof ring_format, rep, sizeof rep)) {
-        rt_log("[RingCon] right: SET_EXTERNAL_FORMAT_CONFIG failed");
+        // send_sub_n 现在按时间窗等待（约 1 s）；仍然失败说明 MCU 没有接受/回复
+        // 格式配置，下一次 5 s 重试会重新走 0x22 -> 0x21 -> 0x59 会话。
+        rt_log("[RingCon] right: SET_EXTERNAL_FORMAT_CONFIG(0x5C) failed (no 0x21 echo within the reply window)");
         return 0;
     }
+    // 成功时把 MCU 的回复前 4 字节打印出来，便于实机核对（通常为 00 00 00 00）。
+    rt_log("[RingCon] right: SET_EXTERNAL_FORMAT_CONFIG(0x5C) ok (reply %02x %02x %02x %02x)",
+           rep[0], rep[1], rep[2], rep[3]);
     plat_wait_ns(30000000ull);
     static const uint8_t poll_enable[4] = {0x04, 0x01, 0x01, 0x02};
     if (!send_sub(d, 0x5A, poll_enable, sizeof poll_enable, rep, sizeof rep)) {
-        rt_log("[RingCon] right: ENABLE_EXTERNAL_POLLING failed");
+        rt_log("[RingCon] right: ENABLE_EXTERNAL_POLLING(0x5A) failed (no 0x21 echo within the reply window)");
         return 0;
     }
+    rt_log("[RingCon] right: ENABLE_EXTERNAL_POLLING(0x5A) ok (reply %02x %02x %02x %02x)",
+           rep[0], rep[1], rep[2], rep[3]);
     // 握手全部成功：这是用户要求的固定日志，方便在实机上一眼确认。
     rt_log("[HLE_INFO] ringcon-hid: Ring-Con MCU polling active!");
     return 1;

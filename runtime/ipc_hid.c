@@ -138,6 +138,29 @@
 #define HID_LIFO_ENTRIES 17u
 #define HID_LIFO_ENTRY_SIZE 0x30u
 
+// ===== 六轴传感器 Lifo（《健身环大冒险》腿部固定带检测的关键数据通道） =====
+//
+// IDA（main.i64）核对结果：游戏每帧在 sub_7100EFF2C0 里通过
+// nn::hid::GetSixAxisSensorStates 读取 16 条六轴样本，存进自己的每帧输入历史；
+// 腿部固定带 / 原地跑步检测（cSequenceState_LegConSlow 的“静音标定”分支）再从这个
+// 历史里取加速度帧间差与由 orientation 解算的膝角。除了上面被覆写的
+// detail::GetSixAxisSensorStates 之外，游戏的中间件也可能像真机应用一样直接读
+// HID 共享内存里的 SixAxisSensorLifo；而旧实现从未写过这 6 条 Lifo，SDK 初始化后
+// 它们全是 0，直接读取方永远等不到有效样本。
+//
+// NpadInternalState 里的 6 条 SixAxis Lifo 偏移可由现有 DeviceType=0x4188 反推：
+//   system_ext_lifo 结束于 0x1758，之后每条 = CommonHeader 0x20 +
+//   17 × (AtomicStorage.sampling_number 8 + SixAxisSensorState 0x60) = 0x708。
+#define HID_NPAD_SIXAXIS_FULLKEY_LIFO 0x1758u
+#define HID_NPAD_SIXAXIS_HANDHELD_LIFO 0x1E60u
+#define HID_NPAD_SIXAXIS_DUAL_LEFT_LIFO 0x2568u
+#define HID_NPAD_SIXAXIS_DUAL_RIGHT_LIFO 0x2C70u
+#define HID_NPAD_SIXAXIS_LEFT_LIFO 0x3378u
+#define HID_NPAD_SIXAXIS_RIGHT_LIFO 0x3A80u
+#define HID_SIXAXIS_ENTRIES 17u
+#define HID_SIXAXIS_ENTRY_SIZE 0x68u   // s64 AtomicStorage.sampling + MotionState 0x60
+#define HID_SIXAXIS_STATE_OFF 0x08u    // SixAxisSensorState 在条目内的偏移
+
 // 《健身环大冒险》适配：NpadInternalState 里的颜色字段（安装指南结束后的手柄确认界面
 // 会调用 nn::hid::GetNpadControllerColor，读的就是这些字段）。
 // 布局取自 pineapple-src/src/hid_core/resources/shared_memory_format.h 的 NpadInternalState：
@@ -369,6 +392,64 @@ static void hid_init_lifo(uint8_t *lifo, uint32_t connection_bits) {
     hid_poke32(state, 0x20, connection_bits);                            // connection_status
 }
 
+// ---- 六轴传感器 Lifo --------------------------------------------------------
+// 默认样本与 yuzu SixAxis::OnUpdate 的 default_motion_state 一致：
+// 静止平放、加速度 (0, 0, -1) G、方向矩阵单位阵、delta_time 5 ms、连接位为 1。
+// （MotionState 与 nn::hid::SixAxisSensorState 同布局，见 input.h 的静态断言。）
+static void hid_sixaxis_rest_state(MotionState *s) {
+    memset(s, 0, sizeof *s);
+    s->delta_ns = 5000000;               // 5 ms：yuzu 对六轴样本使用的固定周期
+    s->sampling = 1;
+    s->acc[2] = -1.0f;                   // 平放时的重力读数
+    s->dir[0] = 1.0f;                    // orientation 3x3 = 单位阵
+    s->dir[4] = 1.0f;
+    s->dir[8] = 1.0f;
+    s->attributes = 1;                   // SixAxisSensorAttribute::is_connected
+}
+
+// 保证一条六轴 Lifo 的头部合法。SDK 在 svcMapSharedMemory 之后会把整块共享内存
+// （包括六轴 Lifo 的 total/tail/count）清零；这里只在头部不合法时重建，
+// 绝不重置已经在递增的采样号。
+static void hid_sixaxis_lifo_ensure(uint8_t *lifo) {
+    if (hid_peek64(lifo, 0x08) == HID_SIXAXIS_ENTRIES) return;
+    MotionState rest;
+    hid_sixaxis_rest_state(&rest);
+    hid_poke64(lifo, 0x00, (uint64_t)kern_now_ns());   // timestamp
+    hid_poke64(lifo, 0x08, HID_SIXAXIS_ENTRIES);       // total_buffer_count
+    hid_poke64(lifo, 0x10, 0);                         // buffer_tail
+    hid_poke64(lifo, 0x18, 1);                         // buffer_count
+    uint8_t *ent = lifo + 0x20;
+    hid_poke64(ent, 0x00, 1);                          // AtomicStorage.sampling_number
+    memcpy(ent + HID_SIXAXIS_STATE_OFF, &rest, sizeof rest);
+}
+
+// 向一条六轴 Lifo 追加一条实时样本。布局与 yuzu ring_lifo.h 的
+// Lifo<SixAxisSensorState, 17>::WriteNextEntry 完全一致：
+//   CommonHeader 0x20 + 17 × { s64 sampling_number; SixAxisSensorState state; }
+// 写法：先填 next 条目（state.sampling_number 取上一条 +1），内存屏障后再发布
+// buffer_tail，guest 不会读到半写入的样本。
+static void hid_sixaxis_lifo_write(uint8_t *lifo, const MotionState *src) {
+    hid_sixaxis_lifo_ensure(lifo);
+    uint64_t tail = hid_peek64(lifo, 0x10) % HID_SIXAXIS_ENTRIES;
+    uint64_t count = hid_peek64(lifo, 0x18);
+    if (count > HID_SIXAXIS_ENTRIES) count = 0;   // 异常头部兜底
+    uint8_t *cur = lifo + 0x20 + tail * HID_SIXAXIS_ENTRY_SIZE;
+    int64_t sampling = (int64_t)hid_peek64(cur, HID_SIXAXIS_STATE_OFF) + 1;
+    if (sampling <= 0) sampling = 1;
+    uint64_t next = (tail + 1) % HID_SIXAXIS_ENTRIES;
+    uint8_t *ent = lifo + 0x20 + next * HID_SIXAXIS_ENTRY_SIZE;
+    MotionState copy = *src;
+    copy.sampling = sampling;                      // 状态内的 sampling_number 同样递增
+    if (!(copy.attributes & 1)) copy.attributes |= 1;
+    hid_poke64(ent, 0x00, (uint64_t)sampling);     // AtomicStorage.sampling_number
+    memcpy(ent + HID_SIXAXIS_STATE_OFF, &copy, sizeof copy);
+    if (count < HID_SIXAXIS_ENTRIES - 1) count++;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    hid_poke64(lifo, 0x00, (uint64_t)kern_now_ns());   // timestamp
+    hid_poke64(lifo, 0x18, count);                     // buffer_count
+    hid_poke64(lifo, 0x10, next);                      // 最后发布 buffer_tail
+}
+
 // 当前运行模式对应的 NpadIdType 在 10 个共享内存条目中的下标：
 //   docked   -> Player1 = 下标 0
 //   handheld -> Handheld = 下标 9（NpadIdType 0x20）
@@ -387,6 +468,12 @@ static void hid_fill_joy_dual_entry(uint8_t *e) {
     hid_init_lifo(e + HID_NPAD_JOY_DUAL_LIFO, HID_ATTR_JOY_DUAL);
     hid_init_lifo(e + HID_NPAD_JOY_LEFT_LIFO, HID_ATTR_JOY_LEFT);
     hid_init_lifo(e + HID_NPAD_JOY_RIGHT_LIFO, HID_ATTR_JOY_RIGHT);
+    // 六轴 Lifo：Dual 模式下游戏可能用 JoyDual 的两个传感器 handle（左/右），
+    // 也可能回退到 JoyLeft/JoyRight；四条的头部都先建好，实时样本由 8 ms 采样线程追加。
+    hid_sixaxis_lifo_ensure(e + HID_NPAD_SIXAXIS_DUAL_LEFT_LIFO);
+    hid_sixaxis_lifo_ensure(e + HID_NPAD_SIXAXIS_DUAL_RIGHT_LIFO);
+    hid_sixaxis_lifo_ensure(e + HID_NPAD_SIXAXIS_LEFT_LIFO);
+    hid_sixaxis_lifo_ensure(e + HID_NPAD_SIXAXIS_RIGHT_LIFO);
     // DeviceType: joycon_left(bit4) | joycon_right(bit5) = 0x30；
     // SystemProperties: is_vertical(bit11) | use_plus(bit13) | use_minus(bit14) |
     // use_directional_buttons(bit15) = 0xE800；电池 Full(4)。
@@ -407,6 +494,8 @@ static void hid_fill_joy_left_entry(uint8_t *e) {
     // 连接状态 = IsConnected | IsLeftConnected = 0x05（与旧 JoyDual 回退用的
     // joy_left 样本一致；游戏至少检查 bit0，左/右位让 SDK 知道是哪一侧）。
     hid_init_lifo(e + HID_NPAD_JOY_LEFT_LIFO, HID_ATTR_JOY_LEFT);
+    // 六轴：JoyLeft 样式的 handle 基准是 0x6，对应 sixaxis_left Lifo。
+    hid_sixaxis_lifo_ensure(e + HID_NPAD_SIXAXIS_LEFT_LIFO);
     hid_poke32(e, HID_NPAD_DEVICE_TYPE, HID_NPAD_DEVICE_JOY_LEFT);
     hid_poke64(e, HID_NPAD_SYSTEM_PROPERTIES, HID_NPAD_SYSTEM_PROPERTIES_VERTICAL);
     hid_fill_battery(e);
@@ -420,6 +509,8 @@ static void hid_fill_joy_right_entry(uint8_t *e) {
     hid_poke32(e, 0x00, HID_STYLE_JOY_RIGHT);
     hid_poke32(e, 0x04, 1);
     hid_init_lifo(e + HID_NPAD_JOY_RIGHT_LIFO, HID_ATTR_JOY_RIGHT);
+    // 六轴：JoyRight 样式的 handle 基准是 0x10007，对应 sixaxis_right Lifo。
+    hid_sixaxis_lifo_ensure(e + HID_NPAD_SIXAXIS_RIGHT_LIFO);
     hid_poke32(e, HID_NPAD_DEVICE_TYPE, HID_NPAD_DEVICE_JOY_RIGHT);
     hid_poke64(e, HID_NPAD_SYSTEM_PROPERTIES, HID_NPAD_SYSTEM_PROPERTIES_VERTICAL);
     hid_fill_battery(e);
@@ -443,6 +534,16 @@ static void hid_fill_joy_dual_half_entry(uint8_t *e, int left) {
     // 但部分查询/旧 handle 会回退到 JoyLeft/JoyRight Lifo。
     hid_init_lifo(e + (left ? HID_NPAD_JOY_LEFT_LIFO : HID_NPAD_JOY_RIGHT_LIFO),
                   left ? HID_ATTR_JOY_LEFT : HID_ATTR_JOY_RIGHT);
+    // 六轴：左半对应 sixaxis_dual_left + sixaxis_left，右半对应 dual_right + right。
+    // 第一代安装指南里左腿手柄是 Player2(JoyDual 左半)，游戏用 0x105/0x10105
+    // 读取它的实时六轴；这条 Lifo 就是为“直接读共享内存”的消费者准备的。
+    if (left) {
+        hid_sixaxis_lifo_ensure(e + HID_NPAD_SIXAXIS_DUAL_LEFT_LIFO);
+        hid_sixaxis_lifo_ensure(e + HID_NPAD_SIXAXIS_LEFT_LIFO);
+    } else {
+        hid_sixaxis_lifo_ensure(e + HID_NPAD_SIXAXIS_DUAL_RIGHT_LIFO);
+        hid_sixaxis_lifo_ensure(e + HID_NPAD_SIXAXIS_RIGHT_LIFO);
+    }
     hid_poke32(e, HID_NPAD_DEVICE_TYPE, left ? HID_NPAD_DEVICE_JOY_LEFT : HID_NPAD_DEVICE_JOY_RIGHT);
     hid_poke64(e, HID_NPAD_SYSTEM_PROPERTIES, HID_NPAD_SYSTEM_PROPERTIES_VERTICAL);
     hid_fill_battery(e);
@@ -488,6 +589,7 @@ static void hid_fill_active_pad(uint8_t *p) {
         hid_poke32(e, 0x00, HID_STYLE_HANDHELD);
         hid_poke32(e, 0x04, 0);                          // 掌机：Dual
         hid_init_lifo(e + HID_NPAD_HANDHELD_LIFO, HID_ATTR_CONNECTED);
+        hid_sixaxis_lifo_ensure(e + HID_NPAD_SIXAXIS_HANDHELD_LIFO);
         hid_poke32(e, HID_NPAD_DEVICE_TYPE, 0x0C);
         hid_poke64(e, HID_NPAD_SYSTEM_PROPERTIES, HID_NPAD_SYSTEM_PROPERTIES_VERTICAL);
         hid_fill_battery(e);
@@ -560,9 +662,13 @@ static void hid_lifo_write_sample(uint8_t *lifo, uint64_t buttons, int32_t lx, i
 //                 键盘/普通手柄作为兜底合并进两侧。这样游戏轮询哪一边都能立即看到输入，
 //                 而抬腿跑步（左）和按压/拉开健身环（右）不会被混成一套数据；
 //   Dual        ：写 Player1 JoyDual（左右手柄合并）。
-// 注意：NpadGenericState 本身不含六轴；六轴走 ov_input.c 的
-// detail::GetSixAxisSensorState/GetSixAxisSensorStates 覆盖，它再按 handle 的
-// style/id 选择原装左手柄或右手柄的独立 MotionFusion。
+// 注意：NpadGenericState 本身不含六轴。六轴有两条数据通道，二者都用同一份
+// MotionFusion 数据：
+//   1) ov_input.c 覆盖 detail::GetSixAxisSensorState/GetSixAxisSensorStates，
+//      游戏通过 nn::hid API 读取时直接拿到实时样本；
+//   2) 本函数下方的 hid_sixaxis_lifo_write 把同一批样本追加进 HID 共享内存的
+//      SixAxisSensorLifo（sixaxis_dual_left / left / right 等），供直接读
+//      共享内存的中间件使用——腿带/跑步检测的中间件会读这些 Lifo。
 static void hid_push_input_sample(void) {
     uint64_t hostb = 0;
     int32_t lx = 0, ly = 0, rx = 0, ry = 0;
@@ -578,6 +684,17 @@ static void hid_push_input_sample(void) {
     ringcon_hid_merge_side(RINGCON_SIDE_RIGHT, hostb, rx, ry, &rbtn, &rrx, &rry);
     uint64_t both = lbtn | rbtn;
 
+    // 《健身环大冒险》适配：读取两侧原装 Joy-Con 的最新六轴样本（与 API 覆盖
+    // detail::GetSixAxisSensorStates 使用同一套 MotionFusion）。在进入 g_lock 前读取，
+    // 避免持锁时再去拿 MotionFusion 的共享锁。
+    //   - API 路径：ov_input.c 的覆盖已经把这些样本返回给游戏；
+    //   - 共享内存路径：下面把它们追加进 HID 共享内存的 SixAxisSensorLifo，
+    //     供“直接读 Lifo”的中间件使用（腿部固定带检测需要实时加速度/姿态）。
+    uint64_t motion_now = kern_now_ns();
+    MotionState lm = {0}, rm = {0};
+    int have_l = ringcon_hid_motion_read(RINGCON_SIDE_LEFT, &lm, 1, motion_now) > 0;
+    int have_r = ringcon_hid_motion_read(RINGCON_SIDE_RIGHT, &rm, 1, motion_now) > 0;
+
     int handheld, split;
     plat_mutex_lock(&g_lock);
     uint8_t *p = g_hid.shared;
@@ -590,6 +707,9 @@ static void hid_push_input_sample(void) {
     if (handheld) {
         uint8_t *e = hid_pad_entry(p, HID_NPAD_ID_HANDHELD);
         hid_lifo_write_sample(e + HID_NPAD_HANDHELD_LIFO, both, llx, lly, rrx, rry, HID_ATTR_CONNECTED);
+        // 掌机样式只用 handheld 六轴 Lifo；左手柄优先，缺失时退回右手柄。
+        if (have_l || have_r)
+            hid_sixaxis_lifo_write(e + HID_NPAD_SIXAXIS_HANDHELD_LIFO, have_l ? &lm : &rm);
     } else if (split) {
         // Ring-Con 拆分：Player1 是右手单柄，Player2 是 JoyDual 左半。
         // 物理输入也按侧分开：右手柄的按键/右摇杆只进 Player1，左手柄的按键/左摇杆只进 Player2，
@@ -597,14 +717,44 @@ static void hid_push_input_sample(void) {
         uint8_t *p1 = hid_pad_entry(p, HID_NPAD_ID_PLAYER1);
         uint8_t *p2 = hid_pad_entry(p, HID_NPAD_ID_PLAYER2);
         hid_lifo_write_sample(p1 + HID_NPAD_JOY_RIGHT_LIFO, rbtn, 0, 0, rrx, rry, HID_ATTR_JOY_RIGHT);
+        // 六轴：右手的 Ring-Con 侧写 sixaxis_right；左腿的固定带侧写
+        // sixaxis_dual_left + sixaxis_left（SDK 对 JoyDual 左半的 handle 是 0x105/0x10105）。
+        if (have_r)
+            hid_sixaxis_lifo_write(p1 + HID_NPAD_SIXAXIS_RIGHT_LIFO, &rm);
         // JoyDual 样式下 SDK 读 JoyDual Lifo；同时刷新 JoyLeft Lifo 供旧 handle 回退。
         hid_lifo_write_sample(p2 + HID_NPAD_JOY_DUAL_LIFO, lbtn, llx, lly, 0, 0, HID_ATTR_JOY_LEFT);
         hid_lifo_write_sample(p2 + HID_NPAD_JOY_LEFT_LIFO, lbtn, llx, lly, 0, 0, HID_ATTR_JOY_LEFT);
+        if (have_l) {
+            hid_sixaxis_lifo_write(p2 + HID_NPAD_SIXAXIS_DUAL_LEFT_LIFO, &lm);
+            hid_sixaxis_lifo_write(p2 + HID_NPAD_SIXAXIS_LEFT_LIFO, &lm);
+        }
     } else {
         uint8_t *e = hid_pad_entry(p, HID_NPAD_ID_PLAYER1);
         hid_lifo_write_sample(e + HID_NPAD_JOY_DUAL_LIFO, both, llx, lly, rrx, rry, HID_ATTR_JOY_DUAL);
+        // Dual：与 yuzu SixAxis::OnUpdate 一致，把两只手柄的样本同时写进
+        // JoyDual 左/右、JoyLeft/JoyRight 以及 FullKey Lifo。
+        if (have_l) {
+            hid_sixaxis_lifo_write(e + HID_NPAD_SIXAXIS_DUAL_LEFT_LIFO, &lm);
+            hid_sixaxis_lifo_write(e + HID_NPAD_SIXAXIS_LEFT_LIFO, &lm);
+            hid_sixaxis_lifo_write(e + HID_NPAD_SIXAXIS_FULLKEY_LIFO, &lm);
+        }
+        if (have_r) {
+            hid_sixaxis_lifo_write(e + HID_NPAD_SIXAXIS_DUAL_RIGHT_LIFO, &rm);
+            hid_sixaxis_lifo_write(e + HID_NPAD_SIXAXIS_RIGHT_LIFO, &rm);
+        }
     }
     plat_mutex_unlock(&g_lock);
+    // 第一次把真实六轴样本写进 Guest 可见的 SixAxis Lifo 时打印一条汇总，
+    // 确认共享内存路径与 API 路径都拿到了原装手柄的数据。
+    static volatile int32_t six_logged;
+    if ((have_l || have_r) && !plat_xchg32(&six_logged, 1))
+        rt_log("[HLE_INFO] hid: live SixAxis Lifo sampling started (%s; L=%d R=%d; "
+               "accel L=(%.3f, %.3f, %.3f) R=(%.3f, %.3f, %.3f); "
+               "Player2 JoyDual-left lifo carries the leg-strap sensor)",
+               handheld ? "Handheld" : split ? "Split P1 JoyRight + P2 JoyDual-left" : "Player1 JoyDual",
+               have_l, have_r,
+               (double)lm.acc[0], (double)lm.acc[1], (double)lm.acc[2],
+               (double)rm.acc[0], (double)rm.acc[1], (double)rm.acc[2]);
     const char *what = handheld ? "Handheld"
                      : split    ? "Split: Player1 JoyRight(Ring-Con) + Player2 JoyDual(left half)"
                                 : "Player1 JoyDual";
