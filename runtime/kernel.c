@@ -127,6 +127,10 @@ struct RtThread {
     // 写者是线程自己（core_take），读者只在持有内核锁 G 时遍历，正常路径没有任何额外加锁。
     uint64_t cw_t0, cw_ns;
     uint32_t cw_n;
+    // 《健身环大冒险》诊断：本统计窗口内“有核心空闲、但该空闲核不在本线程掩码内”的等待次数。
+    // 用来回答“Core 0/1/2 是否因为单核掩码而空转”：例如 0x101e（p43，mask=0x4）在 3D 主菜单
+    // 等待 6448.99 ms，如果它的 miss 计数很大，就说明它的单核掩码把空闲核挡在了外面。
+    uint32_t cw_ml;
 };
 
 static PlatMutex G = PLAT_MUTEX_INIT;
@@ -444,6 +448,55 @@ static int is_pure_job_worker(const RtThread *t) {
     return da < JOB_SLOT_WINDOW || db < JOB_SLOT_WINDOW;
 }
 
+// ---- 《健身环大冒险》适配：3D 场景并行 Job 工作线程的有效优先级提升（默认开启） ----
+// 现场数据（2026-12-02，3D 主菜单，perf occupancy frame 1440）：
+//   kernel: frame 1440: core waits: main 445 waits 85.67 ms, render 0x1004 p30 45 waits 122.57 ms,
+//   worst 0x100d p44 604 waits 7442.91 ms, 0x101e p43 227 waits 6448.99 ms; all 3445 waits 21237.47 ms
+// 0x100c/0x100d 是主线程 0x1001 的 Actor / 骨骼 / 物理并行 Job 工作线程，原始优先级只有 p44，
+// 比音频 / 后台的 p43 更差，因此在 3D 场景每帧计算时会被两条规则长期压住：
+//   1) SVC Yield（SleepThread(0/-1)）只把核心让给“同或更高优先级”的等待者，p44 会被 p43
+//      的 yield 拒绝（本文件已有的 1000 次拒绝强制让出兜底，就是为这种饥饿写的）；
+//   2) core_kick 只抢“严格更差”的持有者，p43 等待者可以把正在运行的 p44 worker 踢走。
+// 结果是并行 3D Job 严重积压，主线程只能自己硬算（94 ms/frame），呈现线程的 svc 等待被拖到
+// 接近整个帧间隔。
+//
+// 处理：启动结束（startup_over()）后，把 0x100c/0x100d 的“有效调度优先级”提升到 p42（优于 p43）。
+// 关键点：提升必须做在 prio_of() 里，它是下面所有优先级比较唯一的“有效优先级”来源：
+//   - 等待者：core_grant / core_kick 的 wp、wait_prio、SVC Yield 的 wp；
+//   - 持有者：core_kick 的 op[i]、core_better_waiter 的 tp、SVC Yield 的 tp。
+// 如果只提升 wait_prio，worker 拿到核心后仍是 p44 持有者，任何 p43 等待者都能在下一个检查点
+// 把它踢掉；worker 重新排队又被提升，同一核心就会在 p43 与 worker 之间来回抢占（正是要避免的
+// “多线程锁死占核”）。统一有效优先级后：p43 不能再踢走正在运行的 worker；worker 在授权、
+// Yield 交接和抢占时都能压过 p43。不修改 Guest 可见的 t->prio，也不放宽掩码（0x100c/0x100d
+// 在启动结束后已由 relax_worker_mask 放宽到 0x7）。
+// XC3_JOB_BOOST=0（环境变量或 xc3.ini）关闭，便于 A/B 对比。
+#define JOB_BOOST_PRIO (JOB_WORKER_PRIO - 2)   // p44 -> p42：优于音频 / 后台 p43
+static int g_job_boost = -1;                  // -1 = 还没读配置
+static int32_t g_job_boost_ready;             // 1 = 启动期已结束（缓存 startup_over，调度热路径只读一个原子量）
+
+static int job_boost_on(void) {
+    if (g_job_boost < 0) {
+        const char *e = cfg_get("XC3_JOB_BOOST");
+        g_job_boost = !(e && (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "OFF")));
+        rt_log("[HLE_INFO] kernel: 3D scene job workers 0x100c/0x100d will count at effective p%d after startup "
+               "(XC3_JOB_BOOST=%d)", JOB_BOOST_PRIO, g_job_boost);
+    }
+    return g_job_boost;
+}
+
+// 该线程的有效优先级是否应按 p42 计算。只在持有 G 的调度路径里调用：
+// t->prio / t->handle / t->arg 在线程创建后不再变化。启动结束只打印一次日志。
+static int job_boost_applies(const RtThread *t) {
+    if (!job_boost_on()) return 0;
+    if (!__atomic_load_n(&g_job_boost_ready, __ATOMIC_RELAXED)) {
+        if (!startup_over()) return 0;
+        if (!__atomic_exchange_n(&g_job_boost_ready, 1, __ATOMIC_RELAXED))
+            rt_log("[HLE_INFO] kernel: frame %llu: 3D scene job workers 0x100c/0x100d now count at effective p%d "
+                   "(startup over; XC3_JOB_BOOST=1)", (unsigned long long)gfx_stats().frames, JOB_BOOST_PRIO);
+    }
+    return is_pure_job_worker(t);
+}
+
 static void relax_worker_mask(RtThread *t) {
     if (!is_pure_job_worker(t)) return;         // 其他线程：一律不动，维持原始掩码
     // 《健身环大冒险》适配：只有跨过第 60 个 Present 帧（启动 Logo / 片头约 1 秒的初始化结束）
@@ -618,7 +671,14 @@ static int eff_prio(const RtThread *o) {
 }
 
 // The priority the virtual cores go by: raw with XC3_ASYNC_PREEMPT=0, as before.
-static int prio_of(const RtThread *t) { return g_ap > 0 ? eff_prio(t) : t->prio; }
+// 《健身环大冒险》适配：启动结束后 0x100c/0x100d 的有效优先级提升到 p42（见 job_boost_applies 的
+// 说明）。这里是等待者和持有者共用的“有效优先级”，因此提升对授权、抢占和 Yield 交接同时生效；
+// eff_prio 的 Guest 互斥量继承若已经给出更好的值（数值更小），保留更好的那个。
+static int prio_of(const RtThread *t) {
+    int p = g_ap > 0 ? eff_prio(t) : t->prio;
+    if (p > JOB_BOOST_PRIO && t->prio == JOB_WORKER_PRIO && job_boost_applies(t)) p = JOB_BOOST_PRIO;
+    return p;
+}
 
 // ---- 《健身环大冒险》适配：主线程“等核心”期间的临时优先级提升（默认开启） ----
 // 现场机制（《健身环大冒险》专有，和《异度神剑3》的线程布局不同）：
@@ -673,7 +733,9 @@ static int render_boost_on(void) {
 }
 
 // 等待者的“调度优先级”：主线程或呈现线程等核心时临时高 1 级（见上）。只在比较等待者时使用；
-// 持有者的优先级仍用 prio_of()，保持“只有更差的持有者才让出”的原有语义。
+// 持有者的优先级用 prio_of()，保持“只有更差的持有者才让出”的原有语义。
+// 注意：3D 场景 Job 工作线程（0x100c/0x100d）的提升不在这里做，而是在 prio_of() 里统一生效
+// （见 job_boost_applies 的说明）——它们作为持有者时也必须按 p42 计算，否则会被 p43 反复踢走。
 static int wait_prio(const RtThread *w) {
     int p = prio_of(w);
     if (p > 1 && __atomic_load_n(&w->cur_core, __ATOMIC_RELAXED) < 0) {
@@ -1062,18 +1124,22 @@ void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns) {
     //     提升针对这种场景，可用 XC3_RENDER_CORE_BOOST=0 对比）；这一行同时给出呈现线程的
     //     句柄与优先级，用来确认它确实与 Job worker 同为 p44、提升后能抢占同优先级持有者；
     //   - main 接近 0、某个 worker 很大 → 瓶颈在 worker 拿不到核心，继续按该线程的
-    //     掩码/优先级分析（掩码受限会同时打印 mask-limited 警告）；
+    //     掩码/优先级分析（掩码受限会同时打印 mask-limited 警告）；行内新增的 mask / miss
+    //     给出该线程的核心掩码，以及“有核心空闲、但空闲核在该掩码之外”的等待次数——
+    //     0x101e（p43，mask=0x4）若 miss 很大，说明它的 6 秒等待来自单核掩码，而不是被
+    //     更高优先级长期占核；
     //   - 全部接近 0 → 掉帧不是虚拟核心调度造成的，应转向 Guest 计算量或 GPU 方向。
     if (frame && frame % 120 == 0) {
-        struct { uint32_t h; int prio; uint64_t ns; uint32_t n; } top[2] = {{0}};
+        struct { uint32_t h; int prio; uint64_t mask; uint64_t ns; uint32_t n, ml; } top[2] = {{0}};
         uint64_t all_ns = 0, main_ns = 0, render_ns = 0;
         uint32_t all_n = 0, main_n = 0, render_n = 0;
         RtThread *rt = __atomic_load_n(&g_render, __ATOMIC_RELAXED);
-        uint32_t render_h = 0;   // 《健身环大冒险》诊断：呈现线程的句柄/优先级，配合等待时间判断提升是否生效
+        uint32_t render_h = 0;   // 《健身环大冒险》诊断：呈现线程的句柄/优先级/掩码，配合等待时间判断提升是否生效
         int render_p = 0;
+        uint64_t render_m = 0;
         lock();
         for (RtThread *tt = g_all; tt; tt = tt->all) {
-            if (tt == rt) render_h = tt->handle, render_p = tt->prio;   // 即使本窗口没有等待也记录身份
+            if (tt == rt) render_h = tt->handle, render_p = tt->prio, render_m = tt->mask;   // 没等待也记录身份
             uint32_t n = tt->cw_n;
             if (!n && !tt->cw_ns) continue;
             all_ns += tt->cw_ns, all_n += n;
@@ -1084,16 +1150,20 @@ void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns) {
             for (int i = 0; i < 2; i++) {   // 只保留等待时间最长的两个线程
                 if (tt->cw_ns <= top[i].ns) continue;
                 for (int k = 1; k > i; k--) top[k] = top[k - 1];
-                top[i].h = tt->handle, top[i].prio = tt->prio, top[i].ns = tt->cw_ns, top[i].n = n;
+                top[i].h = tt->handle, top[i].prio = tt->prio, top[i].mask = tt->mask;
+                top[i].ns = tt->cw_ns, top[i].n = n, top[i].ml = tt->cw_ml;
                 break;
             }
-            tt->cw_ns = 0, tt->cw_n = 0;
+            tt->cw_ns = 0, tt->cw_n = 0, tt->cw_ml = 0;
         }
         unlock();
-        rt_log("kernel: frame %llu: core waits: main %u waits %.2f ms, render %#x p%d %u waits %.2f ms, worst %#x p%d "
-               "%u waits %.2f ms, %#x p%d %u waits %.2f ms; all %u waits %.2f ms",
-               (unsigned long long)frame, main_n, main_ns / 1e6, render_h, render_p, render_n, render_ns / 1e6,
-               top[0].h, top[0].prio, top[0].n, top[0].ns / 1e6, top[1].h, top[1].prio, top[1].n, top[1].ns / 1e6,
+        rt_log("kernel: frame %llu: core waits: main %u waits %.2f ms, render %#x p%d mask %#llx %u waits %.2f ms, "
+               "worst %#x p%d mask %#llx miss %u %u waits %.2f ms, %#x p%d mask %#llx miss %u %u waits %.2f ms; "
+               "all %u waits %.2f ms",
+               (unsigned long long)frame, main_n, main_ns / 1e6,
+               render_h, render_p, (unsigned long long)render_m, render_n, render_ns / 1e6,
+               top[0].h, top[0].prio, (unsigned long long)top[0].mask, top[0].ml, top[0].n, top[0].ns / 1e6,
+               top[1].h, top[1].prio, (unsigned long long)top[1].mask, top[1].ml, top[1].n, top[1].ns / 1e6,
                all_n, all_ns / 1e6);
     }
     if (g_ap > 0 && frame && frame % 600 == 0) {   // XC3_ASYNC_PREEMPT counters since the start
@@ -1337,11 +1407,14 @@ static void core_take(RtThread *t) {
     // 这是“单核掩码阻塞”的直接证据（例如异步加载线程只能跑 Core 1，而 Core 0
     // 已空闲）。每个线程只打印一次；这里不改变调度行为，真正的放宽仍只对
     // 0x100c/0x100d 等纯 Job 工作线程执行（见 relax_worker_mask）。
-    if (!t->mask_block_logged) {
-        int idle_disallowed = 0;
-        for (int i = 0; i < NCORE; i++)
-            if (!g_core_owner[i] && !core_allowed(t, i)) idle_disallowed = 1;
-        if (idle_disallowed) {
+    // 每次这样的等待都计入 cw_ml，core-waits 汇总行会把它作为 miss 列出，用来判断
+    // 0x101e 这类单核掩码线程的 6 秒等待是否真的来自“空闲核在掩码之外”。
+    int idle_disallowed = 0;
+    for (int i = 0; i < NCORE; i++)
+        if (!g_core_owner[i] && !core_allowed(t, i)) { idle_disallowed = 1; break; }
+    if (idle_disallowed) {
+        t->cw_ml++;
+        if (!t->mask_block_logged) {
             t->mask_block_logged = 1;
             rt_log("[HLE_WARN] kernel: thread %#x p%d mask=%#llx waits for a core while an idle core is "
                    "outside its mask (mask-limited; all allowed cores busy)", t->handle, t->prio,
