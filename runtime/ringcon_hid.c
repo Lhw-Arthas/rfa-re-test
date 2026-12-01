@@ -102,6 +102,7 @@ typedef struct {
     uint8_t in_buf[JOYCON_HID_BUF_MAX], out_buf[JOYCON_HID_BUF_MAX];   // 512 字节：>= 64，且容得下 bthhid 报告的较大长度
     DWORD last_error;               // 最近一次失败的 GetLastError（诊断日志用）
     int logged_first_report;
+    int logged_imu;                 // 每侧第一次 0x30 报告时打印原始/换算后的六轴（诊断）
     uint64_t next_log_ns;           // 周期性诊断日志的时间点
 
     // 摇杆 SPI 校准：center 是 0..4095 的中心，min/max 是“向下/向上的有效行程”。
@@ -387,18 +388,29 @@ static uint8_t mcu_crc8(const uint8_t *data, unsigned n) {
     return crc;
 }
 
-// 右手柄 + Ring-Con 的 MCU 外部设备初始化：
-//   0x22(1)        打开 MCU
-//   0x21           配置 MCU 为 Standby（外部设备模式的前置状态）
-//   0x59 轮询      读取外部设备 ID，0x2000 = Ring-Con
-//   0x5C(37 字节)  设置 Ring-Con 外部设备格式
-//   0x5A(4 字节)   使能外部设备轮询，之后 0x30 报告里才会带真实压力值
-// 这套序列与 pineapple-src ringcon.cpp 的 EnableRingCon / StartRingconPolling 一致。
+// 右手柄 + Ring-Con 的 MCU 外部设备初始化（对照 pineapple-src ringcon.cpp）：
+//   EnableRingCon()：
+//     0x03(0x30)   已在 joy_init 里完成：标准全速报告模式
+//     0x22(1)      打开 MCU
+//     0x21         配置 MCU 为 Standby（外部设备模式的前置状态）
+//   StartRingconPolling()：
+//     0x59         查询外部设备 ID，0x2000 = Ring-Con（yuzu 最多轮询 42 次）
+//     0x5C(37 字节) 设置 Ring-Con 外部设备格式
+//     0x5A(4 字节)  使能外部设备轮询，之后 0x30 报告里才会带真实压力值
+// 实机日志证明 MCU 刚开启时不会立即应答：0x22 与 0x21 之后各等待 70 ms
+// （用户要求的 60–80 ms 区间），给 MCU 固件足够时间进入 Standby 并准备外部总线，
+// 然后再用 0x59 查询设备 ID；否则 0x59 全部超时，游戏提示“Ring-Con 未应答”。
 static int ring_setup(JoyDev *d) {
     uint8_t rep[0x30];
     uint8_t on = 1;
-    if (!send_sub(d, 0x22, &on, 1, rep, sizeof rep))
-        rt_log("[RingCon] right: SET_MCU_STATE(1) failed, will retry");
+    int ok = send_sub(d, 0x22, &on, 1, rep, sizeof rep);
+    if (ok)
+        rt_log("[RingCon] right: SET_MCU_STATE(1) ok (reply %02x %02x %02x %02x)",
+               rep[0], rep[1], rep[2], rep[3]);
+    else
+        rt_log("[RingCon] right: SET_MCU_STATE(1) failed; will retry in 5 s");
+    // MCU 上电/复位后需要时间稳定：立即发送 0x21 在实机上会被丢弃。
+    plat_wait_ns(70000000ull);
 
     // MCUConfig{command=0x21, sub=0x01(SetDeviceMode), mode=1(Standby), pad[0x22], crc}
     uint8_t cfg[0x26];
@@ -407,27 +419,47 @@ static int ring_setup(JoyDev *d) {
     cfg[1] = 0x01;   // MCUSubCommand::SetDeviceMode
     cfg[2] = 0x01;   // MCUMode::Standby
     cfg[37] = mcu_crc8(cfg + 1, 36);
-    if (!send_sub(d, 0x21, cfg, sizeof cfg, rep, sizeof rep))
-        rt_log("[RingCon] right: SET_MCU_CONFIG failed, will retry");
+    ok = send_sub(d, 0x21, cfg, sizeof cfg, rep, sizeof rep);
+    if (ok)
+        rt_log("[RingCon] right: SET_MCU_CONFIG(Standby) ok (reply %02x %02x %02x %02x)",
+               rep[0], rep[1], rep[2], rep[3]);
+    else
+        rt_log("[RingCon] right: SET_MCU_CONFIG(Standby) failed; will retry in 5 s");
+    // 等待 MCU 状态字进入 Standby；不等待时紧接着的 0x59 会得到“未应答”。
+    plat_wait_ns(70000000ull);
 
-    // 外部设备可能刚上电还没准备好：在“MCU 有回复但不是 Ring-Con”时短间隔重试 12 次。
-    // 如果连续 2 次连 0x21 回复都没有（没有 Ring-Con / MCU 没起来），立即放弃，
-    // 把右手柄线程从初始化里放出来，避免没有健身环时手柄要等十几秒才上线。
-    int found = 0, misses = 0;
-    for (int i = 0; i < 12 && !found && misses < 2; i++) {
-        if (send_sub_n(d, 0x59, NULL, 0, rep, sizeof rep, 3)) {
+    // 外部设备可能刚上电还没准备好：按 yuzu IsRingConnected 的做法最多查询 42 次，
+    // 每次给 4 帧 0x21 回复窗口（覆盖 MCU 忙时先返回几帧 0x30 的情况）。
+    // 若连续 6 次连 0x21 回复都没有（没有 Ring-Con / MCU 没起来），提前放弃，
+    // 避免没有健身环时右手柄线程被初始化阻塞太久（之后每 5 秒仍会重试）。
+    int found = 0, misses = 0, raw_logs = 0;
+    for (int i = 0; i < 42 && !found && misses < 6; i++) {
+        if (send_sub_n(d, 0x59, NULL, 0, rep, sizeof rep, 4)) {
             misses = 0;
+            // 打印原始回复前 12 字节：不同固件/蓝牙栈上外部设备 ID 的字节序可能不同。
+            if (raw_logs < 4) {
+                raw_logs++;
+                rt_log("[RingCon] right: 0x59 reply raw[0..11]=%02x %02x %02x %02x %02x %02x "
+                       "%02x %02x %02x %02x %02x %02x",
+                       rep[0], rep[1], rep[2], rep[3], rep[4], rep[5],
+                       rep[6], rep[7], rep[8], rep[9], rep[10], rep[11]);
+            }
             uint16_t id = (uint16_t)((uint16_t)rep[0] | ((uint16_t)rep[1] << 8));
-            if (id == 0x2000u) {   // ExternalDeviceId::RingController
+            // 兼容两种字节序：0x2000（ExternalDeviceId::RingController，小端）与
+            // 0x0020（同样两个字节被大端解释/交换）。
+            if (id == 0x2000u || id == 0x0020u) {
                 found = 1;
                 break;
             }
         } else {
             misses++;
         }
-        if (!found) plat_wait_ns(20000000ull);
+        if (!found) plat_wait_ns(30000000ull);   // 30 ms：给 MCU/外部总线一点时间
     }
-    if (!found) return 0;
+    if (!found) {
+        rt_log("[RingCon] right: no external device answered 0x59 after MCU setup; will retry in 5 s");
+        return 0;
+    }
 
     // Ring-Con 外部格式配置：37 字节固定报文（硬件协议常量，见参考实现
     // ringcon.cpp 的 ConfigureRing；这里按协议重排，不复制其源码结构）。
@@ -439,11 +471,14 @@ static int ring_setup(JoyDev *d) {
         rt_log("[RingCon] right: SET_EXTERNAL_FORMAT_CONFIG failed");
         return 0;
     }
+    plat_wait_ns(30000000ull);
     static const uint8_t poll_enable[4] = {0x04, 0x01, 0x01, 0x02};
     if (!send_sub(d, 0x5A, poll_enable, sizeof poll_enable, rep, sizeof rep)) {
         rt_log("[RingCon] right: ENABLE_EXTERNAL_POLLING failed");
         return 0;
     }
+    // 握手全部成功：这是用户要求的固定日志，方便在实机上一眼确认。
+    rt_log("[HLE_INFO] ringcon-hid: Ring-Con MCU polling active!");
     return 1;
 }
 
@@ -707,11 +742,17 @@ static float gyro_value(int16_t raw, int16_t off, int16_t scale) {
     return (float)((int32_t)raw - (int32_t)off) * (936.0f / (float)denom) / 360.0f;
 }
 
-// 六轴：只用 0x30 报告里的第一组样本（偏移 0x0D）。
-// 原始轴序按 yuzu JoyconPoller::GetMotionInput 的读法：accel X = 样本[1]、
-// accel Y = 样本[0]、accel Z = 样本[2]；gyro 同理 X=[4]、Y=[3]、Z=[5]。
-// 左右手柄的坐标方向不同，需要做与 yuzu UpdateActiveLeft/RightPadInput 相同的翻转，
-// 才能得到游戏（真实 Joy-Con）期望的六轴坐标系。
+// 六轴：只用 0x30 报告里的第一组样本（InputReportActive.motion_input[0..5]，偏移 0x0D）。
+// 与 pineapple-src helpers/joycon_protocol/poller.cpp 的 JoyconPoller::GetMotionInput 完全一致：
+//   - motion_input[0] = accel Y，[1] = accel X，[2] = accel Z；
+//   - motion_input[3] = gyro Y， [4] = gyro X， [5] = gyro Z；
+//   - 因此 accel 的校准索引是 1/0/2，gyro 同样是 1/0/2（不是直觉上的 0/1/2）。
+// 随后按 UpdateActiveLeftPadInput / UpdateActiveRightPadInput 做相同的符号翻转，
+// 换算到 Switch 原生六轴坐标系：
+//   左手柄：accel_y = -accel_y、accel_z = -accel_z、gyro_x = -gyro_x；
+//   右手柄：accel_x = -accel_x、accel_y = -accel_y、gyro_z = -gyro_z。
+// 左手柄竖直绑在大腿正面时，Switch 坐标系下的重力读数约为 (0, -1, 0) 或 (0, 0, -1)
+// （取决于滑轨朝向）；每侧第一次解析 0x30 时会打印原始值与换算值，供实机核对。
 static void feed_motion(JoyDev *d, const uint8_t *r, uint64_t now_ns) {
     int16_t rax = rd16(r + 15), ray = rd16(r + 13), raz = rd16(r + 17);
     int16_t rgx = rd16(r + 21), rgy = rd16(r + 19), rgz = rd16(r + 23);
@@ -729,6 +770,18 @@ static void feed_motion(JoyDev *d, const uint8_t *r, uint64_t now_ns) {
         ax = -ax;
         ay = -ay;
         gz = -gz;
+    }
+    // 诊断：《健身环大冒险》安装指南第一步靠左手柄的重力方向判断大腿姿态。
+    // 这里打印每侧第一个样本的原始值与换算值，确认：
+    //   1) 原始字节序没有错位（原始 accel 三轴不应全是 0）；
+    //   2) 符号翻转与 pineapple-src 一致（静止时 |accel| 应在 1 G 附近）。
+    if (!d->logged_imu) {
+        d->logged_imu = 1;
+        rt_log("[HLE_INFO] ringcon-hid: Joy-Con %s IMU raw accel=(%d,%d,%d) gyro=(%d,%d,%d) -> "
+               "accel=(%.3f, %.3f, %.3f) g, gyro=(%.3f, %.3f, %.3f) rev/s "
+               "(pineapple JoyconPoller axis signs)",
+               side_name(d->side), (int)rax, (int)ray, (int)raz, (int)rgx, (int)rgy, (int)rgz,
+               (double)ax, (double)ay, (double)az, (double)gx, (double)gy, (double)gz);
     }
     double acc[3] = {ax, ay, az};
     double gyro[3] = {gx * RINGCON_TWO_PI, gy * RINGCON_TWO_PI, gz * RINGCON_TWO_PI};
@@ -901,6 +954,7 @@ static void device_thread(void *arg) {
                 continue;
             }
             d->logged_first_report = 0;
+            d->logged_imu = 0;          // 重连后重新打印首个 IMU 样本（核对轴/符号）
             d->next_log_ns = kern_now_ns() + 5000000000ull;
             d->next_ring_try_ns = kern_now_ns() + 5000000000ull;
             publish_connected(side, side == RINGCON_SIDE_RIGHT ? d->ring_enabled : 0);
@@ -933,6 +987,7 @@ static void device_thread(void *arg) {
             publish_disconnected(side);
             d->ring_enabled = 0;
             d->logged_first_report = 0;
+            d->logged_imu = 0;          // 断开重连后重新打印首个 IMU 样本
             close_dev(d);
             plat_wait_ns(500000000ull);
             continue;

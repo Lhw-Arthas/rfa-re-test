@@ -665,16 +665,46 @@ static void ov_vib_permit(Cpu *c) {
 }
 
 // 《健身环大冒险》适配：六个轴按“侧”记录运行状态。
-//   [0] = 左 / FullKey / Handheld，[1] = 右。
+//   [0] = 左 / Player2(JoyDual 左半) / FullKey / Handheld，[1] = 右。
 // 旧代码只有一个全局 six_running，且要求 handle 的 byte2 == 2；本作实测 JoyDual
 // 六轴 handle 是 0x5/0x10005（byte2=0/1），旧检查永远失败，所以体感一直返回“静止”。
-// 现在用 handle_side 只按 style/id 匹配（六轴 API 不区分振动设备号），
-// Ring-Con 拆分下 Player1/JoyRight 与 Player2/JoyDual(左半) 都返回同一份宿主陀螺仪数据。
+// 现在由 six_handle_side 只按 NpadId/style 匹配（六轴 API 不区分振动设备号），
+// Ring-Con 拆分下 Player2(id=1) 固定落到左手（腿部固定带）。
 static volatile int32_t six_running[2];
+
+// 《健身环大冒险》适配：六轴 handle 的“侧”解析（只用于六轴，振动仍走 handle_side）。
+// handle 的 byte0 = style index、byte1 = NpadId、byte2 = 设备序号（JoyDual 的一对传感器）。
+// Ring-Con 拆分（SetNpadJoyAssignmentModeSingle(id=0, Right)）后：
+//   Player1(id=0) = JoyRight（右手/Ring-Con）      -> side 1；
+//   Player2(id=1) = JoyDual 左半（左手/腿部固定带） -> side 0。
+// 关键：Player2 只按 NpadId 判断即可。游戏在不同阶段可能拿旧 handle
+// （JoyDual/JoyLeft/FullKey）查询 Player2；旧实现只接受“JoyDual id=1”，一旦
+// handle 是 JoyLeft(6) 或 FullKey(3) id=1 就会返回 -1，六轴变成静止数据，
+// 安装指南第一步（左 Joy-Con 绑腿）因此完全不响应。
+static int six_handle_side(uint32_t v) {
+    uint32_t style = v & 0xffu, id = (v >> 8) & 0xffu, dev = (v >> 16) & 0xffu;
+    if (ov_handheld()) {
+        if (style == STYLE_INDEX_HANDHELD && id == 0x20u) return dev < 2 ? (int)dev : 2;
+        return -1;
+    }
+    if (hid_npad_split_active()) {
+        if (id == 1) return 0;                  // Player2：无论 style/dev，都读左手（腿部固定带）
+        if (style == STYLE_INDEX_JOY_LEFT) return 0;    // 拆分前的旧方向：JoyLeft id=0
+        if (style == STYLE_INDEX_JOY_RIGHT) return 1;   // Player1：右手（Ring-Con）
+        if (style == STYLE_INDEX_JOY_DUAL || style == STYLE_INDEX_FULL_KEY)
+            return dev < 2 ? (int)dev : 2;      // 拆分前的旧联合 handle：设备序号 0 左 / 1 右
+        return -1;
+    }
+    if ((style == STYLE_INDEX_JOY_DUAL || style == STYLE_INDEX_FULL_KEY) && id == 0)
+        return dev < 2 ? (int)dev : 2;
+    if (style == STYLE_INDEX_JOY_LEFT) return 0;
+    if (style == STYLE_INDEX_JOY_RIGHT) return 1;
+    return -1;
+}
 
 static int six_axis_side(const uint32_t *h, const char *fn) {
     uint32_t v = *need_handle(h, fn);
-    int side = handle_side(v);
+    int side = six_handle_side(v);
     if (side < 0) {
         static volatile int32_t warned;
         once(&warned, "hid: six-axis call for handle %#x, not a connected controller's sensor: reads at rest", v);
@@ -684,23 +714,23 @@ static int six_axis_side(const uint32_t *h, const char *fn) {
 static int six_side_index(int side) { return side == 1 ? 1 : 0; }
 
 // 《健身环大冒险》适配：六轴 handle 应该取哪一侧的原装 Joy-Con。
-// handle 的 byte0 是 style index、byte1 是 NpadId、byte2 是“设备序号”。
-// handle_side 对 JoyDual 的 byte2 有“0=左、1=右”的语义（Dual 一对 Joy-Con 的两个
-// 传感器），但在 Ring-Con 拆分下 Player2 是 JoyDual 的**左半**，它的两个传感器
-// handle（0x105/0x10105）都应落到左手柄，不能因为 byte2=1 就取右手柄（那是 Ring-Con）。
+//   - Ring-Con 拆分：Player2(id=1) 永远是左手柄（腿部固定带），Player1(id=0) 是
+//     右手柄（Ring-Con）；不依赖 style index 与设备序号，JoyDual(5)/JoyLeft(6)/
+//     JoyRight(7)/FullKey(3) 都能落到正确的一侧；
+//   - 拆分前的旧 JoyDual/FullKey id=0 handle 仍按设备序号 dev 0 左 / 1 右；
+//   - 非拆分模式：JoyLeft -> 左，JoyRight -> 右，其它按 six_handle_side 的结果。
 static int six_native_side(uint32_t handle, int side) {
     uint32_t style = handle & 0xffu, id = (handle >> 8) & 0xffu;
     if (hid_npad_split_active()) {
-        if (style == STYLE_INDEX_JOY_RIGHT) return RINGCON_SIDE_RIGHT;
+        if (id == 1) return RINGCON_SIDE_LEFT;
         if (style == STYLE_INDEX_JOY_LEFT) return RINGCON_SIDE_LEFT;
-        if (style == STYLE_INDEX_JOY_DUAL) {
-            // Player2 是 JoyDual 左半：两个设备序号的传感器都属于左手柄。
-            // Player1 若还拿着拆分前的旧 JoyDual handle，则按 byte2（0 左 / 1 右）分开。
-            if (id == 1) return RINGCON_SIDE_LEFT;
+        if (style == STYLE_INDEX_JOY_RIGHT) return RINGCON_SIDE_RIGHT;
+        if (style == STYLE_INDEX_JOY_DUAL || style == STYLE_INDEX_FULL_KEY)
             return ((handle >> 16) & 0x1u) ? RINGCON_SIDE_RIGHT : RINGCON_SIDE_LEFT;
-        }
-        if (style == STYLE_INDEX_FULL_KEY) return id == 1 ? RINGCON_SIDE_LEFT : -1;
+        return -1;
     }
+    if (style == STYLE_INDEX_JOY_LEFT) return RINGCON_SIDE_LEFT;
+    if (style == STYLE_INDEX_JOY_RIGHT) return RINGCON_SIDE_RIGHT;
     if (side == 0) return RINGCON_SIDE_LEFT;
     if (side == 1) return RINGCON_SIDE_RIGHT;
     return -1;   // FullKey/Handheld：先试右手柄，再试左手柄
@@ -751,15 +781,25 @@ static int six_fill(MotionState *s, int max, const uint32_t *h, const char *fn) 
     if (max <= 0) return 0;
     if (!s) rt_fatal("nn::hid::detail::%s: null output", fn);
     int side = six_axis_side(h, fn);
+    int native = six_native_side(*h, side);
     int running = side >= 0 && __atomic_load_n(&six_running[six_side_index(side)], __ATOMIC_RELAXED);
+    // 《健身环大冒险》适配：原装 Joy-Con 在线时，即使 StartSixAxisSensor 是用拆分前的
+    // 旧 handle 调用的（six_running 没落到这一侧），也让该侧的实时数据通过。
+    // 安装指南第一步要求左手柄（腿部固定带）从第一帧起就有重力方向；否则游戏
+    // 认为大腿传感器没有数据，界面完全不响应。StopSixAxisSensor 的语义仍优先：
+    // 这里只在手柄真实在线时补数据，不会凭空造出六轴。
+    int native_connected = 0;
+    if (native >= 0) {
+        RingconHidSide st;
+        native_connected = ringcon_hid_side(native, &st) && st.connected;
+    }
     uint64_t now = kern_now_ns();
     // 《健身环大冒险》适配：优先使用原装蓝牙 Joy-Con 自己的六轴融合器：
     //   side 0（左/腿部固定带）-> 左手柄，side 1（右/Ring-Con）-> 右手柄，
     //   side 2（FullKey/Handheld）先试右手柄，没有再试左手柄。
     // 原装手柄没有在线时（ringcon_hid_motion_read 返回 0），回退到 SDL 手柄的全局融合器。
     int n = 0;
-    if (running) {
-        int native = six_native_side(*h, side);
+    if (running || native_connected) {
         if (native >= 0) n = ringcon_hid_motion_read(native, s, max, now);
         if (!n) {
             // Ring-Con 拆分下若另一侧还没上线，给出 0 让下面回退到全局融合器；
@@ -781,17 +821,38 @@ static int six_fill(MotionState *s, int max, const uint32_t *h, const char *fn) 
     return max;
 }
 
+// 《健身环大冒险》适配：打印前 8 次六轴调用，确认游戏查询 Player2(id=1) 时
+// handle 没有漏掉、返回的是左手 Joy-Con 的实时重力加速度而不是全 0 的静止数据。
+static void six_log_read(uint32_t handle, const MotionState *s, int n, const char *fn) {
+    static volatile int32_t logs;
+    if (!s || n <= 0 || plat_xadd32(&logs, 1) >= 8) return;
+    int side = six_handle_side(handle);
+    int native = six_native_side(handle, side);
+    rt_log("[HLE_INFO] hid: %s handle=%#x (side=%d, native=%s) -> %d samples, "
+           "accel=(%.3f, %.3f, %.3f), gyro=(%.3f, %.3f, %.3f)",
+           fn, handle, side,
+           native == RINGCON_SIDE_LEFT ? "left" : native == RINGCON_SIDE_RIGHT ? "right" : "none",
+           n, (double)s[0].acc[0], (double)s[0].acc[1], (double)s[0].acc[2],
+           (double)s[0].gyro[0], (double)s[0].gyro[1], (double)s[0].gyro[2]);
+}
+
 // Result detail::GetSixAxisSensorStates(int *count, SixAxisSensorState *out, int max, const SixAxisSensorHandle &)
 static void ov_six_states(Cpu *c) {
     int32_t *count = arg_p(c, 0);
     if (!count) rt_fatal("nn::hid::detail::GetSixAxisSensorStates: null count");
-    *count = six_fill(arg_p(c, 1), (int)arg_x(c, 2), arg_p(c, 3), "GetSixAxisSensorStates");
+    MotionState *out = arg_p(c, 1);
+    const uint32_t *hp = arg_p(c, 3);
+    *count = six_fill(out, (int)arg_x(c, 2), hp, "GetSixAxisSensorStates");
+    if (hp) six_log_read(*hp, out, *count, "GetSixAxisSensorStates");
     ret_x(c, 0);
 }
 
 // Result detail::GetSixAxisSensorState(SixAxisSensorState *out, const SixAxisSensorHandle &)
 static void ov_six_state(Cpu *c) {
-    six_fill(arg_p(c, 0), 1, arg_p(c, 1), "GetSixAxisSensorState");
+    MotionState *out = arg_p(c, 0);
+    const uint32_t *hp = arg_p(c, 1);
+    six_fill(out, 1, hp, "GetSixAxisSensorState");
+    if (hp) six_log_read(*hp, out, 1, "GetSixAxisSensorState");
     ret_x(c, 0);
 }
 
