@@ -377,74 +377,46 @@ static void ap_init(void);
 //   2) 跨过安装指南、绑腿与 Ring-Con 推压检测、进入 3D 主菜单后（frame >= 1400），所有初始化器
 //      都已完成；此时真正限速的是 0x101e / 0x1031 / 0x1018 这类单核掩码线程被挡在 3 个虚拟
 //      核心门外，core-waits 日志里表现为大 miss 的 SVC 级联等待。
-// 处理：启动期强制保持门控开启（等价于 free_cores = 0），Present 帧数一旦达到 1400 就永久关闭
-//   门控（cores_enabled() 返回 0）：每个 Guest 线程直接在自己的宿主线程上运行，不再为 3 个虚拟
-//   核心排队。已经在 g_core_wait 里排队的线程会被主动唤醒，在等待循环顶部看到门控关闭后自行
-//   退出队列（见 core_take 的等待循环）；当时仍持有虚拟核心的线程照常释放，不做任何强制回收。
-// 关闭方式：XC3_LATE_FREE_CORES=0（环境变量或 xc3.ini），此时恢复旧的 XC3_FREE_CORES 行为
-//   （XC3_FREE_CORES=1 从启动起就关闭门控，仅用于 A/B 实验）。
+// 加固版实现（2026-12-02，frame=1 崩溃修复）：除下方一次性初始化块外，调度路径上只做原子读写
+//   ——不取 cfg、不打印日志、不遍历或操作任何链表。上一版在 core_take/core_offer 入口调用了
+//   late_free_announce_locked()，在 frame=1 的非 Guest 宿主线程上触发了 xc3+0x66cafb5 的写
+//   访问冲突；这些入口调用已全部移除：
+//   - 启动期（frames < 1400）：cores_enabled() 返回 1，保持虚拟核心门控（避开 main+0xfe9c10 竞态）；
+//   - frames >= 1400：原子置位 g_late_free_unlocked 并永久返回 0（free_cores 生效），此后每个
+//     Guest 线程直接在自己的宿主线程上运行，不再为 3 个虚拟核心排队；
+//   - 已经排在 g_core_wait 里的线程不需要被主动唤醒：它们要么被 core_grant 正常授予核心，要么
+//     在下一次唤醒时由等待循环顶部的 cores_enabled() 发现门控已关闭，自行摘链退出；
+//   - 解锁日志放在 kern_core_diag_frame()（Present 路径，本来就会打印 core waits），不在调度
+//     热路径上执行任何日志或链表遍历。
+// 关闭方式：XC3_LATE_FREE_CORES=0（环境变量或 xc3.ini），恢复旧的 XC3_FREE_CORES 行为。
 #define LATE_FREE_CORES_FRAME 1400u
-static int g_late_free = -1;   // -1 未读配置；0 关闭；1 开启（原子访问：ap_open_self 会在不持 G 时首次调用）
-static int g_late_free_done;   // 已打印解锁日志并唤醒等待者（只在持有 G 的调度路径里置位，原子读写）
-
-// 读取 XC3_LATE_FREE_CORES；未设置时默认开启。CAS 保证配置日志只打印一次。
-static int late_free_on(void) {
-    int v = __atomic_load_n(&g_late_free, __ATOMIC_RELAXED);
-    if (v < 0) {
-        const char *e = cfg_get("XC3_LATE_FREE_CORES");
-        v = !(e && (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "OFF")));
-        int expect = -1;
-        if (__atomic_compare_exchange_n(&g_late_free, &expect, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-            rt_log("[HLE_INFO] kernel: late free_cores %s: virtual-core gate kept until frame %u, then every guest "
-                   "thread runs on its own host thread (XC3_LATE_FREE_CORES=%d)",
-                   v ? "on" : "off", (unsigned)LATE_FREE_CORES_FRAME, v);
-        else
-            v = __atomic_load_n(&g_late_free, __ATOMIC_RELAXED);
-    }
-    return v;
-}
-
-// 已提交的 Present 帧数：与 gfx_stats().frames 同源，但只做一次 relaxed 原子读（调度热路径专用）。
-static uint64_t present_frames(void) {
-    return __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
-}
+static _Atomic int g_late_free_unlocked = 0;   // 0：未解锁；1：3D 主菜单阶段已解锁（原子置位，永久保持）
+static int g_late_free_off;                    // 1 = 玩家设置 XC3_LATE_FREE_CORES=0，关闭延迟解锁
+static int g_late_free_logged;                 // 解锁日志已打印（只在 Present 路径原子读写）
 
 // 门控是否开启（1 = 继续用 3 个虚拟核心；0 = free_cores 生效，线程直接运行）。
-// 调用者可能不持 G（ap_open_self），因此这里只读原子量，不做日志/链表操作。
+// 调用者可能不持 G（ap_open_self），因此这里只做原子读写，绝不调用 cfg/日志/链表操作。
 static int cores_enabled(void) {
     if (g_cores_on < 0) {
+        // 只在这里读一次配置：与原有的 cfg_bool 同一时机、同一路径，不新增任何早期调用。
+        const char *e = cfg_get("XC3_LATE_FREE_CORES");
+        int off = e && (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "OFF"));
+        __atomic_store_n(&g_late_free_off, off, __ATOMIC_RELAXED);
         g_cores_on = !cfg_bool("XC3_FREE_CORES");   // "0" keeps the gate, like unset
         diag_init();
         ap_init();
     }
-    if (late_free_on()) {
-        // 3D 主菜单阶段：门控永久关闭（done 由 late_free_announce_locked 在持 G 时置位）。
-        if (__atomic_load_n(&g_late_free_done, __ATOMIC_RELAXED)) return 0;
-        if (present_frames() >= (uint64_t)LATE_FREE_CORES_FRAME) return 0;
+    if (!__atomic_load_n(&g_late_free_off, __ATOMIC_RELAXED)) {
+        // 纯原子判断：已解锁，或 Present 帧数达到 3D 主菜单门限 → 永久解锁（free_cores 生效）。
+        // g_late_free_unlocked 是 _Atomic int：普通读/写即 C11 原子访问（x86 上就是一条 mov）。
+        if (g_late_free_unlocked ||
+            __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) >= (uint64_t)LATE_FREE_CORES_FRAME) {
+            g_late_free_unlocked = 1;
+            return 0;
+        }
         return 1;   // 启动 / 安装指南：强制保持门控（即使 XC3_FREE_CORES=1 也不放开）
     }
-    return g_cores_on;   // 旧行为：完全由 XC3_FREE_CORES 决定
-}
-
-// 持有 G 调用：Present 帧数达到门限时打印解锁日志，并唤醒所有正在等虚拟核心的线程。
-// 只执行一次；之后是“读已置位标志 + 分支”的快速路径。
-static void late_free_announce_locked(void) {
-    if (__atomic_load_n(&g_late_free_done, __ATOMIC_RELAXED)) return;
-    if (!late_free_on() || present_frames() < (uint64_t)LATE_FREE_CORES_FRAME) return;
-    __atomic_store_n(&g_late_free_done, 1, __ATOMIC_RELAXED);
-    uint64_t frame = present_frames();
-    rt_log("[HLE_INFO] kernel: frame %llu: late free_cores enabled for 3D scene (virtual-core gate off; every guest "
-           "thread runs on its own host thread)", (unsigned long long)frame);
-    // 排队中的线程各自睡在自己的 t->cv 上（见 core_take 慢路径），逐个唤醒；它们醒来后在
-    // 等待循环顶部看到 cores_enabled() == 0，会把自己从 g_core_wait 摘下并直接运行。
-    int n = 0;
-    for (RtThread *w = g_core_wait; w; w = w->cnext) {
-        plat_cond_signal(&w->cv);
-        n++;
-    }
-    if (n)
-        rt_log("[HLE_INFO] kernel: frame %llu: late free_cores woke %d core waiter(s); they leave the core queue",
-               (unsigned long long)frame, n);
+    return g_cores_on;   // 延迟解锁关闭：完全由 XC3_FREE_CORES 决定
 }
 
 static int core_allowed(const RtThread *t, int c) { return (int)((t->mask >> c) & 1); }
@@ -1183,6 +1155,11 @@ void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns) {
     // “核心等待”归到呈现线程身上；这里只在变化时原子写一次（诊断读取者可能不持有 G）。
     if (tcur && __atomic_load_n(&g_render, __ATOMIC_RELAXED) != tcur)
         __atomic_store_n(&g_render, tcur, __ATOMIC_RELAXED);
+    // 《健身环大冒险》：延迟解锁的日志放在 Present 路径（调度热路径只做原子读写，见 cores_enabled）。
+    // g_late_free_unlocked 由 cores_enabled() 在 frames >= 1400 时原子置位；这里只打印一次。
+    if (g_late_free_unlocked && !__atomic_exchange_n(&g_late_free_logged, 1, __ATOMIC_RELAXED))
+        rt_log("[HLE_INFO] kernel: frame %llu: late free_cores enabled for 3D scene (virtual-core gate off; every "
+               "guest thread runs on its own host thread)", (unsigned long long)frame);
     // 《健身环大冒险》适配：每 120 个 Present 汇总一次“谁在为虚拟核心排队、排了多久”。
     // core_take 的慢路径只在开始/结束各读一次时钟，这里（持有 G）遍历线程表汇总并清零，
     // 正常路径没有日志和格式化开销。窗口取 120 帧而不是异步抢占统计的 600 帧：3D 主界面
@@ -1317,9 +1294,7 @@ static void core_count(void) {
 // 都经过 wake()，所以两者都会立即获得这一行为；core_take() 看到 cur_core >= 0
 // 就直接开始运行，不再重新竞争核心。
 static void core_offer(RtThread *w) {
-    // 《健身环大冒险》适配：唤醒路径也检查一次 3D 主菜单帧门限（持 G）。跨过第 1400 帧后，
-    // 这里会立即打印解锁日志并唤醒所有核心等待者，而不是等下一次 core_take。
-    late_free_announce_locked();
+    // cores_enabled() 现在只做原子读写（不再在唤醒路径打印日志或遍历核心等待链表）。
     if (w->cur_core >= 0 || !cores_enabled()) return;   // 已持有核心 / 虚拟核心门控关闭
     int c = w->core >= 0 && w->core < NCORE && core_allowed(w, w->core) && !g_core_owner[w->core] ? w->core : -1;
     for (int i = 0; c < 0 && i < NCORE; i++)
@@ -1458,9 +1433,6 @@ static void core_wait_unlink(RtThread *t) {
 }
 
 static void core_take(RtThread *t) {
-    // 《健身环大冒险》适配：每次进入调度先检查 3D 主菜单帧门限（持 G）。跨过第 1400 帧后，
-    // cores_enabled() 返回 0，下面直接开始运行，不再竞争 3 个虚拟核心。
-    late_free_announce_locked();
     if (t->cur_core >= 0) {
         // 《健身环大冒险》适配：唤醒路径 core_offer() 已经替本线程占好核心，这里不再重新竞争，
         // 只补上 sched/core-diag 的记账（dg_since 为 0 时 dg_done 什么也不做，授予延迟照常统计）。
