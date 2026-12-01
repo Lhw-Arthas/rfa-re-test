@@ -68,6 +68,7 @@ struct RtThread {
     int prio, core;
     uint64_t mask;
     int mask_relaxed;          // 《健身环大冒险》适配：掩码已由 XC3_RELAX_WORKER_MASK 放宽过（日志只打一次）
+    uint64_t nudged_saved_mask;   // 《健身环大冒险》适配：job-wake 定向放宽前的原始核心掩码（0 = 无待恢复）
     int started, exited, closed, cancel, is_main;
     PlatCond cv;
     // current wait
@@ -393,6 +394,49 @@ static void relax_worker_mask(RtThread *t) {
         rt_log("[HLE_INFO] kernel: relaxed worker thread %#x core mask %#llx -> 0x7", t->handle,
                (unsigned long long)old);
     }
+}
+
+// ---- 《健身环大冒险》适配：job-wake 停帧现场的“定向、临时”核心掩码放宽 ----
+// 背景（2026-12-01 决定性实验）：全局 XC3_RELAX_WORKER_MASK=1 能打破第 825 帧的
+// Job 死锁（Job worker 被单核掩码 0x2/0x4 钉死，抢不到空闲核心），但永久放宽所有
+// p40+ 单核线程会在启动界面产生可见闪烁，并触发 main+0xfe9c10 的并发空指针竞争
+// （多个 worker 同时访问 NVN 录制/资源）。因此默认路径保持每个线程的原始掩码不变
+// （启动期零改动）；只有 job-wake 救援确认“slot 已投递、worker 未被唤醒
+// （f8=1/q118>=1 且任务环 c4<c0）持续 >= 2 ms”时，才在唤醒现场对那一个 p44 worker
+// 临时放宽：
+//   1) 把原掩码保存到 nudged_saved_mask，把 t->mask 写成 0x7（Core 0/1/2 都可调度）；
+//   2) 紧接着的 lock_acquire_for()->wake()->core_offer() 就能把空闲的 Core 0（或
+//      其它空闲核）当场分给它，让它把被耽误的 kick/队列工作跑完；
+//   3) 线程下一次交出虚拟核心（core_put：阻塞等待、让出、被抢占、退出）时立即恢复
+//      原掩码并清零 nudged_saved_mask。多核并发窗口被压缩到“这一轮工作”之内，
+//      后续帧不会保持放宽，从而避开启动界面的闪烁与 main+0xfe9c10 竞争。
+// 两个函数都在持有内核锁 G 时调用（与 relax_worker_mask 相同），只改内核线程对象，
+// 绝不改写 Guest 的 slot/task 字段。
+static volatile int32_t g_relax_logs, g_unrelax_logs;
+
+// 持有 G：对即将被 job-wake 唤醒的 worker 做一次定向放宽。重复调用无副作用。
+static void job_relax_worker_mask(RtThread *t) {
+    if (t->nudged_saved_mask) return;                    // 本轮已放宽：保留最早保存的原掩码
+    uint64_t app = t->mask & ((1ull << NCORE) - 1);
+    if (app == ((1ull << NCORE) - 1)) return;            // 本来就是 0x7：无需放宽
+    uint64_t old = t->mask;                              // 有效线程掩码至少含一个应用核位，必然非 0
+    t->nudged_saved_mask = old;
+    t->mask = (1ull << NCORE) - 1;                       // 0x7：Core 0/1/2
+    if (plat_xadd32(&g_relax_logs, 1) < 8)
+        rt_log("[HLE_INFO] job-wake: temporarily relaxed stalled worker thread %#x core mask %#llx -> 0x7",
+               t->handle, (unsigned long long)old);
+}
+
+// 持有 G：恢复 job-relax 保存的原掩码。core_put() 在每次交出虚拟核心时调用它，
+// 因此放宽只在“从被唤醒到下一次阻塞/让出/被抢占/退出”这一段内生效。
+static void job_unrelax_worker_mask(RtThread *t) {
+    if (!t->nudged_saved_mask) return;                   // 没有待恢复的放宽
+    uint64_t old = t->mask;
+    t->mask = t->nudged_saved_mask;
+    t->nudged_saved_mask = 0;
+    if (plat_xadd32(&g_unrelax_logs, 1) < 8)
+        rt_log("[HLE_INFO] job-wake: restored worker thread %#x core mask %#llx -> %#llx", t->handle,
+               (unsigned long long)old, (unsigned long long)t->mask);
 }
 
 // ---- asynchronous preemption (XC3_ASYNC_PREEMPT, on unless 0)
@@ -955,6 +999,9 @@ static void core_grant(int c) {
 
 static void core_put(RtThread *t) {
     if (t->cur_core < 0) return;
+    // 《健身环大冒险》适配：本轮工作结束/交出核心时恢复 job-wake 定向放宽前的掩码，
+    // 把多核并发窗口限制在“这一轮工作”内（见 job_relax_worker_mask 的说明）。
+    job_unrelax_worker_mask(t);
     int c = t->cur_core;
     if (t->preempt && t->pre_since) {   // sched trace: time from the preempt request to this release
         uint64_t d = kern_now_ns() - t->pre_since;
@@ -2244,7 +2291,12 @@ static void job_inflight_note(uint64_t job, uint32_t f8) {
 //      Job worker 都是 p44；主线程自己睡在 W_ADDRESS，不会被这里碰到。每个 key 按
 //      广播语义唤醒其上的全部等待者（与游戏自己 signal 的行为一致），上限 8 个 key /
 //      16 个线程，防止异常现场把整个等待队列掀翻；
-//   6) 前 8 次打印 [HLE_INFO] job-wake 日志，之后静默（与 job rescue 的限速一致）。
+//   6) 前 8 次打印 [HLE_INFO] job-wake 日志，之后静默（与 job rescue 的限速一致）；
+//   7) 定向放宽掩码（2026-12-01 追加）：对被唤醒的 p44 worker 临时把掩码放宽为 0x7，
+//      让紧接着的 core_offer() 能分配原本被掩码排除的空闲核心；该线程下一次
+//      core_put() 时立即恢复原掩码。全局默认掩码保持不变（启动期零改动），避免
+//      永久放宽导致的启动界面闪烁与 main+0xfe9c10 并发空指针竞争。
+//      实现与恢复点见 job_relax_worker_mask() / job_unrelax_worker_mask()。
 //
 // 顺带审计（用户要求）：本 runtime 里条件变量的等待/广播是 SVC 0x1C/0x1D，
 // SignalToAddress 是 0x35、WaitForAddress 是 0x34。0x1C 的既有顺序已经是
@@ -2293,6 +2345,9 @@ static int job_post_stalled(uint64_t job, uint64_t *task_out, uint32_t *c0_out, 
 static int job_nudge_broadcast_locked(uint64_t key, uint32_t *handles, int max_handles) {
     int woke = 0;
     for (RtThread *w; woke < 8 && (w = pick(W_CONDVAR, key)) != NULL;) {
+        // 《健身环大冒险》适配：只对即将唤醒的 p44 Job worker 做定向、临时放宽，
+        // 让它能拿到原本单核掩码不允许的空闲核心（例如 Core 0）。恢复点在 core_put。
+        if (w->prio == JOB_WORKER_PRIO) job_relax_worker_mask(w);
         if (handles && woke < max_handles) handles[woke] = w->handle;
         lock_acquire_for(w, w->waddr, w->wtag);
         woke++;
