@@ -2,7 +2,9 @@
 // A host thread wakes every 1 ms and, for every other thread, suspends it, reads Rip and resumes it. The sampler never
 // allocates or takes a lock between SuspendThread and ResumeThread and never runs guest code. The profile is text:
 //   xc3-prof 1 / base <hex> / period_us / samples N / thread <tid> <samples> <in-exe samples> / module <base> <size> <path> /
-//   rip <hex> <count> (the top PROF_TOP Rips) / stack <count> <rip> <caller> ... (XC3_PROFILE_RENDER or
+//   rip <hex> <count> (the top PROF_TOP Rips) / gsym <count> <rip> <guest fn> <host offset> (the top exe Rips resolved to
+//   their lifted Guest functions at exit, no xc3.map needed) / gbytes <rip> <hex> (the 16 machine-code bytes at each of
+//   those Rips) / stack <count> <rip> <caller> ... (XC3_PROFILE_RENDER or
 //   XC3_PROFILE_CHAINS only, the top PROF_STACKS call chains)
 // With XC3_PROFILE_RENDER (the render thread) or XC3_PROFILE_CHAINS=1 (every thread, chains of all threads summed: for
 // short frame ranges, as each sample copies a stack) the sampler also copies up to STK_COPY bytes of the suspended
@@ -342,6 +344,34 @@ void prof_sampler_write(void) {
         if (table[i].rip) table[cnt++] = table[i];
     qsort(table, cnt, sizeof *table, cmp_desc);
     for (int i = 0; i < cnt && i < PROF_TOP; i++) fprintf(f, "rip %llx %llu\n", (unsigned long long)table[i].rip, (unsigned long long)table[i].n);
+    // 《健身环大冒险》诊断：把最热的 exe RIP 反查成 Guest 函数，不需要 xc3.map 就能回答
+    // “这个热点究竟在哪个 f_7000... 函数里、函数内 Host 偏移多少”。只处理前 32 个 exe RIP：
+    // 每个查询是对所有模块函数表的一次线性扫描（约 11 万项），退出时一次，开销可忽略。
+    // 行格式：gsym <样本数> <host rip> <guest 函数起始地址> <host 偏移>。
+    // guest = 0 表示最近的 lifted 函数在 4 MiB 之外（通常是 runtime / 系统 DLL 的代码）。
+    // 有了 Host 偏移就能区分“函数入口附近的编译器栈探测”与“函数体中部的真实热点”。
+    int ng = 0;
+    for (int i = 0; i < cnt && i < PROF_TOP && ng < 32; i++) {
+        uint64_t rip = table[i].rip;
+        if (rip < exe_lo || rip >= exe_hi) continue;
+        uint64_t g = rt_host_fn_guest(rip);
+        uintptr_t h0 = rt_host_fn_start(rip);
+        uint64_t off = h0 && rip >= h0 ? rip - h0 : 0;
+        if (!g || off > (4u << 20)) g = 0, off = 0;
+        fprintf(f, "gsym %llu %llx %llx %llx\n", (unsigned long long)table[i].n, (unsigned long long)rip,
+                (unsigned long long)g, (unsigned long long)off);
+        // 《健身环大冒险》诊断：把热点指令处的前 16 字节机器码也写进 profile。
+        // 有了机器码，不用 xc3.map / llvm-objdump 也能判断 0x83f262 这类地址到底是
+        // 长直线函数里的普通算术/比较指令，还是编译器生成的短回跳循环（例如 dec/jne）。
+        unsigned char ib[16];
+        SIZE_T got = 0;
+        if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)rip, ib, sizeof ib, &got) && got) {
+            fprintf(f, "gbytes %llx ", (unsigned long long)rip);
+            for (SIZE_T k = 0; k < got; k++) fprintf(f, "%02x", ib[k]);
+            fputc('\n', f);
+        }
+        ng++;
+    }
     int ns = 0;
     for (uint32_t i = 0; i < STK_SLOTS; i++)
         if (stacks[i].hash) stacks[ns++] = stacks[i];

@@ -21,6 +21,10 @@
 #include "host.h"
 #include "kernel.h"
 #include "platform/platform.h"
+// 《健身环大冒险》适配：Present 计数（runtime/nvn_api.h 的全局量，图形后端每次 Present 时原子递增）。
+// 3D 主菜单阶段延迟解锁只读这个字段，不复制整个 GfxStats：该检查在调度热路径上（每次 block/wake
+// 都可能经过 cores_enabled()），只做一次 relaxed 原子读。
+extern GfxStats gfx_counters;
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -358,20 +362,89 @@ static uint32_t block_inner(RtThread *t, int kind, int64_t ns) {
 // and gives it up only where Horizon would switch threads (waits, sleep, yield, exit, blocking host calls); a free
 // core goes to the best waiting thread. A waiter better than a holder asks one holder to give its core up (core_kick),
 // which it does at its next SVC or indirect call (kern_checkpoint, rt_dispatch), as Horizon runs the better thread at
-// once; guest code without either keeps the core until it reaches one. XC3_FREE_CORES=1 turns the gate off.
+// once; guest code without either keeps the core until it reaches one. XC3_FREE_CORES=1 turns the gate off;
+// 《健身环大冒险》默认改用 XC3_LATE_FREE_CORES：启动期保持门控，进入 3D 主菜单后自动关闭（见下）。
 static RtThread *g_core_owner[NCORE], *g_core_wait;
 static int g_cores_on = -1, g_held_max;
 
 static void diag_init(void);
 static void ap_init(void);
 
+// ---- 《健身环大冒险》适配：3D 主菜单阶段延迟解锁全核心（XC3_LATE_FREE_CORES，默认开启） ----
+// 实机 A/B 对比（2026-12-02）：
+//   1) 启动 / 安装指南视频期（frame < 1400）如果关掉虚拟核心门控（free_cores = 1），尚未完成
+//      单核初始化的 main+0xfe9c10 会发生并发竞争：闪退、画面闪烁。
+//   2) 跨过安装指南、绑腿与 Ring-Con 推压检测、进入 3D 主菜单后（frame >= 1400），所有初始化器
+//      都已完成；此时真正限速的是 0x101e / 0x1031 / 0x1018 这类单核掩码线程被挡在 3 个虚拟
+//      核心门外，core-waits 日志里表现为大 miss 的 SVC 级联等待。
+// 处理：启动期强制保持门控开启（等价于 free_cores = 0），Present 帧数一旦达到 1400 就永久关闭
+//   门控（cores_enabled() 返回 0）：每个 Guest 线程直接在自己的宿主线程上运行，不再为 3 个虚拟
+//   核心排队。已经在 g_core_wait 里排队的线程会被主动唤醒，在等待循环顶部看到门控关闭后自行
+//   退出队列（见 core_take 的等待循环）；当时仍持有虚拟核心的线程照常释放，不做任何强制回收。
+// 关闭方式：XC3_LATE_FREE_CORES=0（环境变量或 xc3.ini），此时恢复旧的 XC3_FREE_CORES 行为
+//   （XC3_FREE_CORES=1 从启动起就关闭门控，仅用于 A/B 实验）。
+#define LATE_FREE_CORES_FRAME 1400u
+static int g_late_free = -1;   // -1 未读配置；0 关闭；1 开启（原子访问：ap_open_self 会在不持 G 时首次调用）
+static int g_late_free_done;   // 已打印解锁日志并唤醒等待者（只在持有 G 的调度路径里置位，原子读写）
+
+// 读取 XC3_LATE_FREE_CORES；未设置时默认开启。CAS 保证配置日志只打印一次。
+static int late_free_on(void) {
+    int v = __atomic_load_n(&g_late_free, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *e = cfg_get("XC3_LATE_FREE_CORES");
+        v = !(e && (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "OFF")));
+        int expect = -1;
+        if (__atomic_compare_exchange_n(&g_late_free, &expect, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            rt_log("[HLE_INFO] kernel: late free_cores %s: virtual-core gate kept until frame %u, then every guest "
+                   "thread runs on its own host thread (XC3_LATE_FREE_CORES=%d)",
+                   v ? "on" : "off", (unsigned)LATE_FREE_CORES_FRAME, v);
+        else
+            v = __atomic_load_n(&g_late_free, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+// 已提交的 Present 帧数：与 gfx_stats().frames 同源，但只做一次 relaxed 原子读（调度热路径专用）。
+static uint64_t present_frames(void) {
+    return __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+}
+
+// 门控是否开启（1 = 继续用 3 个虚拟核心；0 = free_cores 生效，线程直接运行）。
+// 调用者可能不持 G（ap_open_self），因此这里只读原子量，不做日志/链表操作。
 static int cores_enabled(void) {
     if (g_cores_on < 0) {
         g_cores_on = !cfg_bool("XC3_FREE_CORES");   // "0" keeps the gate, like unset
         diag_init();
         ap_init();
     }
-    return g_cores_on;
+    if (late_free_on()) {
+        // 3D 主菜单阶段：门控永久关闭（done 由 late_free_announce_locked 在持 G 时置位）。
+        if (__atomic_load_n(&g_late_free_done, __ATOMIC_RELAXED)) return 0;
+        if (present_frames() >= (uint64_t)LATE_FREE_CORES_FRAME) return 0;
+        return 1;   // 启动 / 安装指南：强制保持门控（即使 XC3_FREE_CORES=1 也不放开）
+    }
+    return g_cores_on;   // 旧行为：完全由 XC3_FREE_CORES 决定
+}
+
+// 持有 G 调用：Present 帧数达到门限时打印解锁日志，并唤醒所有正在等虚拟核心的线程。
+// 只执行一次；之后是“读已置位标志 + 分支”的快速路径。
+static void late_free_announce_locked(void) {
+    if (__atomic_load_n(&g_late_free_done, __ATOMIC_RELAXED)) return;
+    if (!late_free_on() || present_frames() < (uint64_t)LATE_FREE_CORES_FRAME) return;
+    __atomic_store_n(&g_late_free_done, 1, __ATOMIC_RELAXED);
+    uint64_t frame = present_frames();
+    rt_log("[HLE_INFO] kernel: frame %llu: late free_cores enabled for 3D scene (virtual-core gate off; every guest "
+           "thread runs on its own host thread)", (unsigned long long)frame);
+    // 排队中的线程各自睡在自己的 t->cv 上（见 core_take 慢路径），逐个唤醒；它们醒来后在
+    // 等待循环顶部看到 cores_enabled() == 0，会把自己从 g_core_wait 摘下并直接运行。
+    int n = 0;
+    for (RtThread *w = g_core_wait; w; w = w->cnext) {
+        plat_cond_signal(&w->cv);
+        n++;
+    }
+    if (n)
+        rt_log("[HLE_INFO] kernel: frame %llu: late free_cores woke %d core waiter(s); they leave the core queue",
+               (unsigned long long)frame, n);
 }
 
 static int core_allowed(const RtThread *t, int c) { return (int)((t->mask >> c) & 1); }
@@ -1244,6 +1317,9 @@ static void core_count(void) {
 // 都经过 wake()，所以两者都会立即获得这一行为；core_take() 看到 cur_core >= 0
 // 就直接开始运行，不再重新竞争核心。
 static void core_offer(RtThread *w) {
+    // 《健身环大冒险》适配：唤醒路径也检查一次 3D 主菜单帧门限（持 G）。跨过第 1400 帧后，
+    // 这里会立即打印解锁日志并唤醒所有核心等待者，而不是等下一次 core_take。
+    late_free_announce_locked();
     if (w->cur_core >= 0 || !cores_enabled()) return;   // 已持有核心 / 虚拟核心门控关闭
     int c = w->core >= 0 && w->core < NCORE && core_allowed(w, w->core) && !g_core_owner[w->core] ? w->core : -1;
     for (int i = 0; c < 0 && i < NCORE; i++)
@@ -1369,7 +1445,22 @@ static void cw_end(RtThread *t) {
     t->cw_t0 = 0;
 }
 
+// 《健身环大冒险》适配：把线程从虚拟核心等待链表中摘下（持有 G）。
+// 3D 主菜单帧门限到达后，排队中的线程不再需要虚拟核心；等待循环发现门控已关闭时调用。
+static void core_wait_unlink(RtThread *t) {
+    for (RtThread **p = &g_core_wait; *p; p = &(*p)->cnext)
+        if (*p == t) {
+            *p = t->cnext;
+            t->cnext = NULL;
+            return;
+        }
+    t->cnext = NULL;   // 正常不会走到：若 core_grant 已授予核心，等待循环会先看到 cur_core >= 0
+}
+
 static void core_take(RtThread *t) {
+    // 《健身环大冒险》适配：每次进入调度先检查 3D 主菜单帧门限（持 G）。跨过第 1400 帧后，
+    // cores_enabled() 返回 0，下面直接开始运行，不再竞争 3 个虚拟核心。
+    late_free_announce_locked();
     if (t->cur_core >= 0) {
         // 《健身环大冒险》适配：唤醒路径 core_offer() 已经替本线程占好核心，这里不再重新竞争，
         // 只补上 sched/core-diag 的记账（dg_since 为 0 时 dg_done 什么也不做，授予延迟照常统计）。
@@ -1457,6 +1548,14 @@ static void core_take(RtThread *t) {
     }
     int sampled = 0;
     while (t->cur_core < 0) {
+        // 《健身环大冒险》适配：排队期间门控被关闭（3D 主菜单帧门限到达）时，把自己从
+        // g_core_wait 摘下并直接运行：不再等一个已经不需要的虚拟核心。此处持有 G
+        // （plat_cond_wait 返回时已重新加锁），链表操作安全；等待账本在循环之后统一收尾。
+        if (!cores_enabled()) {
+            core_wait_unlink(t);
+            t->target = NULL;
+            break;
+        }
         uint32_t ms = 0;   // 0: until signalled
         if (g_ap_int && ap_try(t) != AP_NONE) ms = 1;   // the owner keeps its core: again in a millisecond
         int sample = g_diag > 0 && !sampled && (t->dg_cls == DG_GAME || t->dg_cls == DG_HOST);
