@@ -67,7 +67,7 @@ struct RtThread {
     uint64_t entry, arg, stack_top;
     int prio, core;
     uint64_t mask;
-    int mask_relaxed;          // 《健身环大冒险》适配：掩码已由 XC3_RELAX_WORKER_MASK 放宽过（日志只打一次）
+    int mask_relaxed;          // 《健身环大冒险》适配：纯 Job 工作线程的掩码已放宽为 0x7（日志只打一次）
     uint64_t nudged_saved_mask;   // 《健身环大冒险》适配：job-wake 定向放宽前的原始核心掩码（0 = 无待恢复）
     int started, exited, closed, cancel, is_main;
     PlatCond cv;
@@ -363,36 +363,33 @@ static int cores_enabled(void) {
 
 static int core_allowed(const RtThread *t, int c) { return (int)((t->mask >> c) & 1); }
 
-// ---- 《健身环大冒险》适配：放宽工作线程的核心掩码（XC3_RELAX_WORKER_MASK，默认关闭） ----
+// ---- 《健身环大冒险》适配：精准放宽纯 Job 工作线程的核心掩码（默认开启） ----
 // 现场日志：Job 工作线程 0x100c（p44）被创建时固定成 mask=0x2（只许 Core 1），与音频
 // 线程 0x1019（p43）在同一核心上抢时间片；同一时刻 Core 0 却完全空闲（"core 0 free"），
 // 主线程在 ActorCalcList 入队任务后仍要等 worker 很久，帧率掉到个位数。
-// 规则：优先级数值 >= 40 的线程（本作 p43/p44/p45）如果掩码只含一个核（0x1/0x2/0x4），
-// 就放宽成 0x7（Core 0/1/2 都可调度）。t->core（理想核）保持不变：core_take 仍会先试
-// 理想核，理想核被占时自动改拿其它空闲核；掩码只会变宽，不会变窄。
-// XC3_RELAX_WORKER_MASK=1 才开启本行为；默认 "0" 关闭（cfg.c 默认值），
-// 因为多核抢跑会让 worker 在 NVN 录制缓冲写完之前就被主线程消费，导致画面闪烁与 dead_handle。
-static int g_relax_mask = -1;
-static int relax_mask_on(void) {
-    if (g_relax_mask < 0) {
-        const char *e = cfg_value("XC3_RELAX_WORKER_MASK");
-        g_relax_mask = !strcmp(e, "1");   // 只有显式设为 1 才放宽；空串/0 均按“关闭”处理
-    }
-    return g_relax_mask;
-}
+// 决定性实验（2026-12-01）：全局 XC3_RELAX_WORKER_MASK=1 把所有 p40+ 单核线程都放宽，
+// 虽然能打破停帧，但连带放宽了音频（p43）与资产/渲染录制线程，导致画面闪烁和
+// main+0xfe9c10 的并发竞争。因此这里改为按“线程入口地址”精准识别：
+//   - 只有入口为 main+0xf35360（Guest 地址 0x7000f35360）的纯 Job 工作线程
+//     （0x100c 与 0x100d，共同服务 t20 mask=7 的 ActorCalcList 任务）放宽为 0x7，
+//     允许在空闲的 Core 0/1/2 之间自由调度；
+//   - 其他所有线程（渲染录制、音频 p43、资产解析等）严格保持原始掩码不变。
+// 该放宽不再受 XC3_RELAX_WORKER_MASK 控制（配置项保留兼容，本函数不再读取它）。
+// t->core（理想核）保持不变：core_take 仍会先试理想核，理想核被占时自动改拿其它
+// 空闲核；掩码只会变宽，不会变窄。每个线程首次放宽打印一条 [HLE_INFO]。
+#define JOB_WORKER_ENTRY 0x7000f35360ull   // main+0xf35360：纯 Job 工作线程 0x100c/0x100d 的入口
 
-// 持有 G 调用（线程 handle 已分配）。只在“单核掩码 + 低优先级工作线程”时放宽，
-// 每个线程首次放宽打印一条 [HLE_INFO]，方便在日志里确认它是否生效。
+// 持有 G 调用（线程 handle 已分配；CreateThread 会先写 t->entry 再 thr_link）。
 static void relax_worker_mask(RtThread *t) {
-    if (!relax_mask_on() || t->prio < 40) return;
+    if (t->entry != JOB_WORKER_ENTRY) return;   // 非纯 Job 工作线程：一律不动，维持原始掩码
     uint64_t app = t->mask & ((1ull << NCORE) - 1);
-    if (!app || (app & (app - 1))) return;   // 0 或不止一个核：本来就是多核掩码，不动
+    if (app == ((1ull << NCORE) - 1)) return;   // 已经是 0x7：无需放宽
     uint64_t old = t->mask;
-    t->mask = (1ull << NCORE) - 1;           // 0x7：Core 0/1/2
+    t->mask = (1ull << NCORE) - 1;              // 0x7：Core 0/1/2
     if (!t->mask_relaxed) {
         t->mask_relaxed = 1;
-        rt_log("[HLE_INFO] kernel: relaxed worker thread %#x core mask %#llx -> 0x7", t->handle,
-               (unsigned long long)old);
+        rt_log("[HLE_INFO] kernel: relaxed pure job-worker thread %#x (entry=main+0xf35360) core mask 0x%llx -> 0x7",
+               t->handle, (unsigned long long)old);
     }
 }
 
@@ -400,8 +397,9 @@ static void relax_worker_mask(RtThread *t) {
 // 背景（2026-12-01 决定性实验）：全局 XC3_RELAX_WORKER_MASK=1 能打破第 825 帧的
 // Job 死锁（Job worker 被单核掩码 0x2/0x4 钉死，抢不到空闲核心），但永久放宽所有
 // p40+ 单核线程会在启动界面产生可见闪烁，并触发 main+0xfe9c10 的并发空指针竞争
-// （多个 worker 同时访问 NVN 录制/资源）。因此默认路径保持每个线程的原始掩码不变
-// （启动期零改动）；只有 job-wake 救援确认“slot 已投递、worker 未被唤醒
+// （多个 worker 同时访问 NVN 录制/资源）。因此除纯 Job 工作线程（入口
+// main+0xf35360，创建时由 relax_worker_mask 永久放宽为 0x7）外，默认路径保持每个
+// 线程的原始掩码不变；只有 job-wake 救援确认“slot 已投递、worker 未被唤醒
 // （f8=1/q118>=1 且任务环 c4<c0）持续 >= 2 ms”时，才在唤醒现场对那一个 p44 worker
 // 临时放宽：
 //   1) 把原掩码保存到 nudged_saved_mask，把 t->mask 写成 0x7（Core 0/1/2 都可调度）；
@@ -2098,8 +2096,8 @@ static int job_event_ready(uint64_t addr, uint64_t *job_out) {
     // 大冒险》实际收尾时并不会清零 0x128（该字段保留上一次任务指针），于是 f8 已经为 0
     // 仍被判定为“未就绪”，看门狗 job-slot 救援被永久阻断，主线程在 slot 完成事件上白等。
     // 现恢复旧行为：f8==0 即视为 worker 空闲，允许补发完成信号。
-    // 画面闪烁 / dead_handle 已通过关闭多核抢占（RELAX_WORKER_MASK 默认 0）解决，
-    // 不再依赖这里的 0x128 窗口检查。
+    // 画面闪烁 / dead_handle 已通过“只放宽纯 Job 工作线程（入口 main+0xf35360）的
+    // 核心掩码为 0x7”解决，不再依赖这里的 0x128 窗口检查。
     if (job_out) *job_out = job;
     return 1;
 }
@@ -3425,7 +3423,7 @@ static void thr_link(RtThread *t) {   // holding G
     t->all = g_all;
     g_all = t;
     g_created++;
-    relax_worker_mask(t);   // 《健身环大冒险》适配：单核 Job 工作线程放宽为 0x7（见其定义）
+    relax_worker_mask(t);   // 《健身环大冒险》适配：纯 Job 工作线程（入口 main+0xf35360）放宽为 0x7
 }
 
 static void thr_free(RtThread *t) {   // holding G; t has exited and its handle is closed
@@ -3860,7 +3858,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
             if (core >= 0) t->core = core;
             else if (core == -1) t->core = MAIN_CORE;
             if (x[2]) t->mask = x[2];
-            relax_worker_mask(t);   // 《健身环大冒险》适配：单核工作线程放宽到 0x7（见其定义）
+            relax_worker_mask(t);   // 《健身环大冒险》适配：纯 Job 工作线程（入口 main+0xf35360）重新放宽为 0x7
             if (t == tcur && t->cur_core >= 0 && !core_allowed(t, t->cur_core)) {   // move off a forbidden core
                 core_put(t);
                 core_take(t);
