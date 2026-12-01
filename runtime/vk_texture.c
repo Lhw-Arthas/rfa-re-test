@@ -108,6 +108,9 @@ static uint32_t tex_gen = 1;
 static uint32_t slots_gen = 1;
 static uint32_t samp_gen = 1;   // bumped whenever a sampler slot is registered: vk_sampler_by_id may answer otherwise
 static uint64_t n_checks;    // draw-binding storage checks (make_fresh_snap) since the last perf line
+// 《健身环大冒险》性能归因：同一窗口内 make_fresh_snap 的总耗时（ns，含检查触发的重新上传）。
+// 它和 n_checks 一起打印，用来直接回答“8160 次检查到底占 replay 的多少毫秒”，而不是靠猜。
+static uint64_t n_check_ns;
 // tex_gen per storage address (hashed): a slot resolves through the entries at its own address only (slot_resolve), so
 // a slot's resolution stays valid while its address's generation does. XC3 finalizes and initializes transient
 // textures every frame: about 90 tex_gen and 160 slots_gen bumps per frame in the monsters fight, one every 16 draws,
@@ -742,13 +745,30 @@ static void make_fresh(Tex *e) {
 // after it, during this replay) keeps its write-watch bit and is caught by the next submission's snapshot.
 static void make_fresh_snap(Tex *e) {
     if (!e->pub.mirrored || e->pub.gpu_owned) return;
+    uint64_t t0 = kern_now_ns();   // 《健身环大冒险》归因：整个检查（含检查触发的重新上传）
     uint32_t now;
     n_checks++;
     int ch = vk_mem_changed_snap(e->pub.addr, e->t.L.size, e->uploaded ? e->wgen : 0, submit_epoch, &now);
     e->wgen = now;
-    if (!e->uploaded) { upload(e); return; }
-    e->last_ch = ch;
-    if (ch) upload(e);
+    int first = !e->uploaded;
+    if (first) {
+        upload(e);
+    } else {
+        e->last_ch = ch;
+        if (ch) upload(e);   // 1 written, -1 not tracked: both upload again
+    }
+    uint64_t dt = kern_now_ns() - t0;
+    n_check_ns += dt;
+    // 《健身环大冒险》诊断：单次检查 >= 2 ms 时记录前 16 次（限流）。正常检查是微秒级；出现这种行
+    // 说明该纹理所在的 2 MiB 区被频繁写，或它自己正被 CPU 反复写而每帧重传——日志可直接给出地址、
+    // 格式、尺寸和原因，便于对照 vk_texture.c 的重传统计继续收敛。
+    if (dt >= 2000000 && (rt_trace & RT_TRACE_PERF)) {
+        static volatile int32_t n_slow;
+        log_limited(&n_slow, "slow draw-binding texture check: %#llx fmt %#x %ux%u levels %u, %.1f KiB: %.2f ms (%s)",
+                    (unsigned long long)e->pub.addr, (unsigned)e->t.d.format, e->t.d.width, e->t.d.height,
+                    (unsigned)e->t.d.levels, e->t.L.size / 1024.0, dt / 1e6,
+                    first ? "first upload" : ch > 0 ? "written, re-upload" : ch < 0 ? "untracked, re-upload" : "unchanged");
+    }
 }
 
 // ---------------------------------------------------------------- aliases (XC3_TEX_ALIAS)
@@ -1202,12 +1222,16 @@ void vk_texture_new_submit(void) {
                (unsigned long long)f * 60, (unsigned long long)ru_n, ru_bytes / 1048576.0, ru_ns / 1e6,
                (unsigned long long)ru_wt_n, ru_wt_bytes / 1048576.0, ru_wt_ns / 1e6);
         ru_n = ru_bytes = ru_ns = ru_wt_n = ru_wt_bytes = ru_wt_ns = 0;
-        uint64_t ck, calls, untr;
-        vk_mem_snap_stats(&ck, &calls, &untr);
-        rt_log("perf: frame %llu: binding storage checks %llu (texture %llu), write-watch snapshot queries %llu, untracked %llu",
-               (unsigned long long)f * 60, (unsigned long long)ck, (unsigned long long)n_checks, (unsigned long long)calls,
-               (unsigned long long)untr);
+        uint64_t ck, calls, untr, snap_ns;
+        vk_mem_snap_stats(&ck, &calls, &untr, &snap_ns);
+        // 《健身环大冒险》：把窗口内的检查耗时一起打印（/60 给出每帧平均）。注意本行所有计数都是
+        // “最近 60 个 Present”的窗口总量，不是单帧量；perf 行里的 replay avg 才是每帧平均。
+        rt_log("perf: frame %llu: binding storage checks %llu (texture %llu) in %.2f ms (%.2f ms/frame, re-uploads "
+               "included), write-watch snapshot queries %llu (%.2f ms), untracked %llu",
+               (unsigned long long)f * 60, (unsigned long long)ck, (unsigned long long)n_checks, n_check_ns / 1e6,
+               n_check_ns / 6e7, (unsigned long long)calls, snap_ns / 1e6, (unsigned long long)untr);
         n_checks = 0;
+        n_check_ns = 0;
     }
     unlock();
 }

@@ -332,6 +332,17 @@ uint64_t vk_sync_reserve(void) {
     return v;
 }
 
+// 《健身环大冒险》replay 归因（仅 XC3_TRACE=perf）：把 perf_replay 的窗口拆成“录制”和“录制器排空”。
+// 录制 = vkBeginCommandBuffer + vk_exec_record（含逐 draw 的 CPU 工作）；排空 = rec_end_cb，即等
+// vk_rec.c 的录制线程把打好的包真正变成 Vulkan 调用并 vkEndCommandBuffer。vk_exec.c 的 rp_frame_log
+// 每 60 个 Present 通过 vk_sync_replay_stats 取走并清零；录制在 sub_lock 下串行，累计无需原子操作。
+static uint64_t rs_record_ns, rs_drain_ns, rs_subs;
+
+void vk_sync_replay_stats(uint64_t *record_ns, uint64_t *drain_ns, uint64_t *subs) {
+    *record_ns = rs_record_ns, *drain_ns = rs_drain_ns, *subs = rs_subs;
+    rs_record_ns = rs_drain_ns = rs_subs = 0;
+}
+
 uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     vk_sync_start();
     VkCtx *c = vk_ctx();
@@ -348,11 +359,17 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     ts_begin(s->cb);
     rec_begin(s->cb);
     int recorded = vk_exec_record(s->cb, handles, n, fence);
+    uint64_t trem = kern_now_ns();   // 《健身环大冒险》归因：录制结束（下一步是等录制器排空）
     s = &slots[cur_slot];   // the last part (vk_sync_split)
     if (recorded) ts_end(s->cb, fence);
     else ts_drop();
     // The recorder is done with the part: the end-of-submission crumb, then the end, by the recorder when it records.
     if (!rec_end_cb(s->cb, VK_CRUMB_SUBMIT_END, fence)) vkEndCommandBuffer(s->cb);
+    if (rt_trace & RT_TRACE_PERF) {   // 只有开 perf 才累计，正常游玩零开销
+        rs_record_ns += trem - t0;    // t0 = perf_begin()，在 vkBeginCommandBuffer 之前
+        rs_drain_ns += kern_now_ns() - trem;
+        rs_subs++;
+    }
     perf_replay(t0);
     // After the recording: the uploads it asked for (and every earlier one) precede it in queue order.
     vk_upload_flush(0);

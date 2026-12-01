@@ -283,7 +283,8 @@ int vk_mem_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
 // The same answer from per-epoch write-watch snapshots of 2 MiB regions: no system call once the regions were queried in
 // this epoch (a guest submission). For checks that may see writes made during the epoch one epoch late.
 int vk_mem_changed_snap(uint64_t addr, uint64_t size, uint32_t since, uint32_t epoch, uint32_t *now);
-void vk_mem_snap_stats(uint64_t *checks, uint64_t *calls, uint64_t *untracked);   // since the last call
+// Since the last call: write-watch checks, snapshot queries, untracked answers, and the CPU time spent in them.
+void vk_mem_snap_stats(uint64_t *checks, uint64_t *calls, uint64_t *untracked, uint64_t *ns);
 
 // Upload batch: one command buffer on gfx_queue that texture uploads and texel copies record into. begin/end bracket
 // the recording (recursive lock); vk_staging (between them) returns a mapped host buffer that lives until the batch
@@ -412,6 +413,10 @@ void rt_write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h)
 // once the GPU reached it and the completion thread ran its side effects. Guest or host threads.
 void vk_sync_start(void);                  // vk_init (fatal without a device) and the completion thread; idempotent
 uint64_t vk_sync_submit(const uint64_t *handles, int n);   // records with vk_exec_record, submits; returns the value
+// XC3_TRACE=perf 的 replay 归因：vk_sync_submit 的 perf_replay 窗口 = 录制（vkBeginCommandBuffer + vk_exec_record）
+// + 命令录制器排空（rec_end_cb：等 vk_rec.c 的录制线程把打包的调用真正写进命令缓冲）。取走后清零；vk_exec.c 的
+// attribution 行用它给出“每次提交平均毫秒”，用来区分 CPU 热点在 replay 的哪一侧。
+void vk_sync_replay_stats(uint64_t *record_ns, uint64_t *drain_ns, uint64_t *subs);
 uint64_t vk_sync_reserve(void);            // asynchronous replay: the value the next queued submission signals
 int vk_sync_fence_wait(uint64_t value, uint64_t timeout_ns);   // 1 when done; 0 on timeout or a value never submitted
 uint64_t vk_sync_fence_done(void);         // highest done value

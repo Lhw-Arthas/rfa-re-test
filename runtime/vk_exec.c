@@ -984,6 +984,47 @@ static int split_n = -1, split_draws, part_start;
 static uint64_t split_ns, part_t0;
 static uint64_t n_parts, n_subs;
 
+// ---- 《健身环大冒险》replay 录制耗时归因
+// 背景：3D 主界面 8 fps 时 perf 行给出 “replay avg 93 ms”，但这一项只是 vk_sync_submit 里
+// perf_begin..perf_replay 的总和，包含：镜像池预快照、uniform 快照、op 遍历（逐 draw 的描述符构建、
+// 纹理存储检查、管线查找）、命令缓冲 split，以及最后等 vk_rec.c 录制线程排空。这里按阶段累计，
+// 每 60 个 Present 打印一行“每次提交平均毫秒”，让下一次日志直接指出真正的热点。
+// 只在 XC3_TRACE=perf 时读时钟；正常游玩没有额外开销。录制在 vk_sync_submit 的 sub_lock 下串行，
+// 所以累计值不需要原子操作。
+static uint64_t rp_ns[VKEXEC_T_N];   // 窗口内各阶段累计纳秒
+static uint64_t rp_subs, rp_log_at;  // 窗口内的提交数 / 上次打印时的 frames/60
+
+void vk_exec_stat(int kind, uint64_t ns) {
+    if (kind >= 0 && kind < VKEXEC_T_N) rp_ns[kind] += ns;
+}
+
+// 每 60 个 Present 打印一次（与 perf 的其它窗口行同一节奏）。record/drain 由 vk_sync.c 测量并在这里取走；
+// “other” = 总录制时间 - 各阶段之和（主要是 vkBeginCommandBuffer 和测量间隙）。
+static void rp_frame_log(void) {
+    if (!(rt_trace & RT_TRACE_PERF)) return;
+    rp_subs++;
+    uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) / 60;
+    if (f == rp_log_at || !rp_subs) return;
+    rp_log_at = f;
+    uint64_t rec = 0, drain = 0, subs = 0;
+    vk_sync_replay_stats(&rec, &drain, &subs);
+    double n = (double)rp_subs, ns = subs ? (double)subs : n;   // 分段统计比 vk_sync 少当前这一次提交
+    double sum_ms = (double)(rp_ns[VKEXEC_T_MIRROR_BEGIN] + rp_ns[VKEXEC_T_USNAP_BEGIN] + rp_ns[VKEXEC_T_WALK] +
+                             rp_ns[VKEXEC_T_PASS_END] + rp_ns[VKEXEC_T_BARRIER] + rp_ns[VKEXEC_T_MIRROR_END] +
+                             rp_ns[VKEXEC_T_USNAP_END]) / 1e6 / n;
+    double total_ms = (double)rec / 1e6 / ns;
+    rt_log("perf: replay attribution per submit over %llu submits: record %.2f ms = mirror begin %.2f + usnap begin "
+           "%.2f + ops %.2f (splits %.2f, descriptor binds %.2f) + pass end %.2f + barrier %.2f + mirror end %.2f + "
+           "usnap end %.2f + begin/other %.2f; recorder drain %.2f ms",
+           (unsigned long long)rp_subs, total_ms, rp_ns[VKEXEC_T_MIRROR_BEGIN] / 1e6 / n,
+           rp_ns[VKEXEC_T_USNAP_BEGIN] / 1e6 / n, rp_ns[VKEXEC_T_WALK] / 1e6 / n, rp_ns[VKEXEC_T_SPLIT] / 1e6 / n,
+           rp_ns[VKEXEC_T_BIND] / 1e6 / n, rp_ns[VKEXEC_T_PASS_END] / 1e6 / n, rp_ns[VKEXEC_T_BARRIER] / 1e6 / n,
+           rp_ns[VKEXEC_T_MIRROR_END] / 1e6 / n, rp_ns[VKEXEC_T_USNAP_END] / 1e6 / n,
+           total_ms > sum_ms ? total_ms - sum_ms : 0, drain / 1e6 / ns);
+    memset(rp_ns, 0, sizeof rp_ns);
+    rp_subs = 0;
+}
+
 static void maybe_split(VkExec *ex) {
     if (split_n < 0) {
         split_n = cfg_int("XC3_SPLIT_DRAWS");
@@ -997,7 +1038,14 @@ static void maybe_split(VkExec *ex) {
     if (split_ns && kern_now_ns() - part_t0 < split_ns) return;   // split_draws stays: the next draw asks again
     split_draws = 0;
     if (ex->recorded == part_start) return;
-    ex->cb = vk_sync_split();
+    // 《健身环大冒险》归因：split 内部会 vkQueueSubmit2 并等录制器排空，单独计时（WALK 的一部分）。
+    if (rt_trace & RT_TRACE_PERF) {
+        uint64_t s0 = kern_now_ns();
+        ex->cb = vk_sync_split();
+        vk_exec_stat(VKEXEC_T_SPLIT, kern_now_ns() - s0);
+    } else {
+        ex->cb = vk_sync_split();
+    }
     part_start = ex->recorded;
     part_t0 = kern_now_ns();
     ex->dirty = VK_EXEC_DIRTY_ALL;
@@ -1106,16 +1154,32 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     vk_exec_frame.submits++;
     split_draws = part_start = 0;
     part_t0 = kern_now_ns();
+    // 《健身环大冒险》性能归因：只在 trace=perf 时读时钟（每次提交固定几次 kern_now_ns，开销可忽略）。
+    const int prof = (rt_trace & RT_TRACE_PERF) != 0;
+    uint64_t ta = prof ? kern_now_ns() : 0, tb = ta;
     x_here = 1;
-    if (n) vk_mem_mirror_begin(), vk_usnap_begin(handles, n, fence);
+    if (n) {
+        vk_mem_mirror_begin();
+        if (prof) tb = kern_now_ns(), vk_exec_stat(VKEXEC_T_MIRROR_BEGIN, tb - ta);
+        vk_usnap_begin(handles, n, fence);
+        if (prof) ta = kern_now_ns(), vk_exec_stat(VKEXEC_T_USNAP_BEGIN, ta - tb);
+    }
     for (int i = 0; i < n; i++) {
         if (!handles[i]) rt_fatal("vk: command handle %d of a submission is null", i);
         walk(ex, nvn_op_first(handles[i]), 0);
     }
+    if (prof) tb = kern_now_ns(), vk_exec_stat(VKEXEC_T_WALK, tb - ta), ta = tb;
     vk_exec_pass_end(ex);
+    if (prof) tb = kern_now_ns(), vk_exec_stat(VKEXEC_T_PASS_END, tb - ta), ta = tb;
     x_here = 0;
     if (ex->recorded) vk_exec_barrier(ex);   // later submissions see this one's writes
-    if (n) ex->recorded += vk_mem_mirror_end(ex->cb, fence), vk_usnap_end(fence);   // VRAM mirror bytes the GPU wrote go back to guest memory
+    if (prof) tb = kern_now_ns(), vk_exec_stat(VKEXEC_T_BARRIER, tb - ta), ta = tb;
+    if (n) {
+        ex->recorded += vk_mem_mirror_end(ex->cb, fence);   // VRAM mirror bytes the GPU wrote go back to guest memory
+        if (prof) tb = kern_now_ns(), vk_exec_stat(VKEXEC_T_MIRROR_END, tb - ta), ta = tb;
+        vk_usnap_end(fence);
+        if (prof) vk_exec_stat(VKEXEC_T_USNAP_END, kern_now_ns() - ta);
+    }
     if (ex->nviews) {
         ViewList *l = malloc(sizeof *l + sizeof(VkImageView) * (size_t)ex->nviews);
         if (!l) rt_fatal("vk: out of memory");
@@ -1126,6 +1190,7 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     }
     ex->cb = VK_NULL_HANDLE;
     if (n) n_subs++;
+    rp_frame_log();   // 《健身环大冒险》：每 60 个 Present 打印一次 replay 各阶段耗时（仅 trace=perf）
     if ((rt_trace & RT_TRACE_PERF) && n_subs >= 240) {
         rt_log("perf: replay command buffer parts per submission %.2f", (double)(n_subs + n_parts) / (double)n_subs);
         n_subs = n_parts = 0;

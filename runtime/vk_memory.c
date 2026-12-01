@@ -14,6 +14,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+// 《健身环大冒险》优化：纹理“绑定存储检查”的逐页写代数扫描改用 SSE2 一次比较 4 个页。
+// 3D 场景的一张纹理可达数 MB（数千个 4 KiB 页），8 fps 下每次提交都会重复检查；
+// 逐页循环是 replay 录制线程上的热点。x64 上 SSE2 是基线，MSVC 定义 _M_X64，GCC/Clang 定义 __SSE2__。
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define GEN_SCAN_SSE2 1
+#endif
+
 #include "cfg.h"
 #include "gfx.h"
 #include "host.h"
@@ -588,6 +596,15 @@ static uint32_t *gen_chunk[GEN_CHUNKS];
 static uint32_t gen_now;                 // last generation handed out
 static PlatMutex gen_lock = PLAT_MUTEX_INIT;
 static uint64_t gen_pages[1024];
+// 《健身环大冒险》优化：页代数的第二级摘要，每 64 个页（256 KiB 地址空间）记录一次“组内最大写代数”。
+// 背景：一张纹理的存储可能有几 MB（数千页）；它所在的 2 MiB 快照区里只要有一个无关页被写过
+// （reg_max 门限放行），原来的检查就要把整张纹理的页逐个比较一遍，而 8 fps 下每个提交都会重复。
+// 现在检查先读 64 页组摘要（每个组只要 1 次 u32 读，通常命中同一缓存行），只有摘要 > since 的组
+// 才进入逐页比较，并且逐页比较用 SSE2 一次比 4 页。语义与逐页比较完全一致：组摘要 = 组内页代数
+// 的最大值，且只增不减；摘要为 0 的组表示组内所有页都从未被写过。
+#define GEN_GROUP_PAGES 64
+#define GEN_GROUPS_PER_CHUNK (GEN_PER_CHUNK / GEN_GROUP_PAGES)
+static uint32_t *gen_grp[GEN_CHUNKS];    // gen_lock：每 64 页的最大写代数；NULL = 该 256 MiB 块从未分配
 // The newest generation stamped on any page of each 2 MiB region (the write-watch snapshot regions below): the mirror
 // sync skips regions with nothing newer than its pool's mirror.
 #define REG_SHIFT 21
@@ -629,7 +646,8 @@ static uint32_t *gen_slot(uint64_t page_addr, int create) {
     if (!gen_chunk[ci]) {
         if (!create) return NULL;
         gen_chunk[ci] = calloc(GEN_PER_CHUNK, sizeof(uint32_t));
-        if (!gen_chunk[ci]) rt_fatal("vk: out of memory for page generations");
+        gen_grp[ci] = calloc(GEN_GROUPS_PER_CHUNK, sizeof(uint32_t));   // 组摘要与页表一起懒分配
+        if (!gen_chunk[ci] || !gen_grp[ci]) rt_fatal("vk: out of memory for page generations");
     }
     return &gen_chunk[ci][(page_addr >> GEN_PAGE_SHIFT) & (GEN_PER_CHUNK - 1)];
 }
@@ -639,12 +657,57 @@ static void stamp_page(uint64_t a, uint32_t g) {
     uint32_t *s = gen_slot(a, 1);
     if (!s) return;
     *s = g;
+    // 《健身环大冒险》优化：同步维护 64 页组摘要。代数由 gen_lock 下的 ++gen_now 单调产生，
+    // 这里仍取 max，保证即使将来有更旧的 g 到来，摘要也不会小于组内任何一页的代数（否则过滤会漏页）。
+    uint32_t gi = (uint32_t)((a >> GEN_PAGE_SHIFT) & (GEN_PER_CHUNK - 1)) >> 6;
+    uint32_t *gm = &gen_grp[a >> GEN_CHUNK_SHIFT][gi];
+    if (*gm < g) *gm = g;
     reg_max[a >> REG_SHIFT] = g;
     reg_last[a >> REG_SHIFT] = ww_ep;
 }
 
 static void stamp_range(uint64_t lo, uint64_t hi, uint32_t g) {
     for (uint64_t a = lo; a < hi; a += 1ull << GEN_PAGE_SHIFT) stamp_page(a, g);
+}
+
+// gen_lock 持有（共享或独占）。返回 [lo, hi)（两端已按 4 KiB 页对齐）内是否有页的写代数 > since。
+// 先按 64 页组摘要过滤，再对可疑组逐页比较；逐页部分用 SSE2 一次比较 4 个代数：
+// 把最高位异或掉后按有符号比较，等价于无符号比较（页代数可能超过 2^31 后回绕，和原来的 > 一致）。
+static int any_page_newer(uint64_t lo, uint64_t hi, uint32_t since) {
+    while (lo < hi) {
+        uint32_t ci = (uint32_t)(lo >> GEN_CHUNK_SHIFT);
+        uint64_t cend = ((uint64_t)ci + 1) << GEN_CHUNK_SHIFT;
+        if (cend > hi) cend = hi;
+        uint32_t *gens = gen_chunk[ci];
+        if (!gens) {   // 这个 256 MiB 块里没有任何页被标记过
+            lo = cend;
+            continue;
+        }
+        const uint32_t *grp = gen_grp[ci];
+        uint32_t p = (uint32_t)((lo >> GEN_PAGE_SHIFT) & (GEN_PER_CHUNK - 1));
+        uint32_t pend = (uint32_t)((cend >> GEN_PAGE_SHIFT) & (GEN_PER_CHUNK - 1));
+        if (!pend) pend = GEN_PER_CHUNK;   // cend 正好落在块尾：掩码会得到 0
+        for (; p < pend;) {
+            uint32_t ge = (p | (GEN_GROUP_PAGES - 1)) + 1;   // 本组的结束页（不含）
+            if (ge > pend) ge = pend;
+            if (!grp || grp[p >> 6] > since) {   // 组摘要为 0 或没有摘要：退化为逐页
+                uint32_t k = p;
+#ifdef GEN_SCAN_SSE2
+                const __m128i bias = _mm_set1_epi32((int32_t)0x80000000u);
+                const __m128i sv = _mm_set1_epi32((int32_t)(since ^ 0x80000000u));
+                for (; k + 4 <= ge; k += 4) {
+                    __m128i v = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)&gens[k]), bias);
+                    if (_mm_movemask_epi8(_mm_cmpgt_epi32(v, sv))) return 1;
+                }
+#endif
+                for (; k < ge; k++)
+                    if (gens[k] > since) return 1;
+            }
+            p = ge;
+        }
+        lo = cend;
+    }
+    return 0;
 }
 
 void vk_guest_written(uint64_t addr, uint64_t size) {
@@ -668,11 +731,9 @@ int vk_mem_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) 
         for (uint64_t k = 0; k < n; k++) stamp_page(gen_pages[k], g);
         if (n < sizeof gen_pages / sizeof *gen_pages) break;   // a full answer may have left pages for the next call
     }
-    int changed = 0;
-    for (uint64_t a = lo; tracked && a < hi && !changed; a += 1ull << GEN_PAGE_SHIFT) {
-        uint32_t *s = gen_slot(a, 0);
-        if (s && *s > since) changed = 1;
-    }
+    // 《健身环大冒险》优化：不再逐页调用 gen_slot（每次都要算块索引），改为组摘要 + SSE2 扫描；
+    // 大多数静态纹理所在的 64 页组从未被写过，一次 u32 读就能跳过。
+    int changed = tracked && any_page_newer(lo, hi, since);
     plat_mutex_unlock(&gen_lock);
     *now = g;
     return tracked ? changed : -1;
@@ -688,6 +749,10 @@ int vk_mem_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) 
 static uint32_t snap_at[SNAP_REGIONS];      // epoch of the region's last snapshot; 0 never
 static uint8_t snap_untracked[SNAP_REGIONS];
 static uint64_t n_snap_checks, n_snap_calls, n_snap_untracked;
+// 《健身环大冒险》性能归因：本函数主路径的总耗时（ns），随 vk_mem_snap_stats 一起取走并清零。
+// 它覆盖“等 gen_lock + 快照查询 + 页代数扫描”的全部 CPU 时间，用来核对 replay 的 93 ms 里
+// 纹理存储检查到底占多少；写入在 gen_lock 内，读取用原子交换，避免统计本身引入锁顺序。
+static uint64_t n_snap_ns;
 
 // gen_lock held exclusively. Queries the regions r0..r1 that were not snapped in epoch, one query per run of them;
 // returns the number of queries.
@@ -732,6 +797,9 @@ int vk_mem_changed_snap(uint64_t addr, uint64_t size, uint32_t since, uint32_t e
     uint64_t lo = addr & ~0xfffull, hi = (addr + size + 0xfff) & ~0xfffull;
     uint64_t r0 = lo >> SNAP_SHIFT, r1 = (hi - 1) >> SNAP_SHIFT;
     if (!epoch || r1 >= SNAP_REGIONS) return vk_mem_changed(addr, size, since, now);
+    // 《健身环大冒险》性能归因：包含等待 gen_lock 的时间；只有 trace=perf 才读时钟，正常游玩零开销。
+    const int prof = (rt_trace & RT_TRACE_PERF) != 0;
+    uint64_t t0 = prof ? qpc() : 0;
     int excl = 0;
     plat_mutex_lock_shared(&gen_lock);
     for (uint64_t r = r0; r <= r1; r++)
@@ -745,26 +813,28 @@ int vk_mem_changed_snap(uint64_t addr, uint64_t size, uint32_t since, uint32_t e
     for (uint64_t r = r0; r <= r1; r++) untracked |= snap_untracked[r];
     // Pages only in regions stamped after since (reg_max; REG_SHIFT is SNAP_SHIFT): an unchanged texture of 4 MiB was
     // 1,024 page reads, at about 1,100 texture checks a frame.
+    // 《健身环大冒险》优化：reg_max 只回答“这个 2 MiB 区里有没有新写入”；真正属于本纹理的页由
+    // any_page_newer 用 64 页组摘要 + SSE2 判断，未写过的组一次 u32 读就跳过。
     for (uint64_t r = r0; !untracked && r <= r1 && !changed; r++) {
         if (reg_max[r] <= since) continue;
-        uint64_t a = r << REG_SHIFT > lo ? r << REG_SHIFT : lo, b = (r + 1) << REG_SHIFT < hi ? (r + 1) << REG_SHIFT : hi;
-        for (; a < b && !changed; a += 1ull << GEN_PAGE_SHIFT) {
-            uint32_t *s = gen_slot(a, 0);
-            if (s && *s > since) changed = 1;
-        }
+        uint64_t a = r << REG_SHIFT > lo ? r << REG_SHIFT : lo;
+        uint64_t b = (r + 1) << REG_SHIFT < hi ? (r + 1) << REG_SHIFT : hi;
+        changed = any_page_newer(a, b, since);
     }
     *now = gen_now;   // every observation so far is in the table
     __atomic_add_fetch(&n_snap_checks, 1, __ATOMIC_RELAXED);
     if (untracked) __atomic_add_fetch(&n_snap_untracked, 1, __ATOMIC_RELAXED);
+    if (prof) __atomic_add_fetch(&n_snap_ns, qpc() - t0, __ATOMIC_RELAXED);
     if (excl) plat_mutex_unlock(&gen_lock);
     else plat_mutex_unlock_shared(&gen_lock);
     return untracked ? -1 : changed;
 }
 
-void vk_mem_snap_stats(uint64_t *checks, uint64_t *calls, uint64_t *untracked) {
+void vk_mem_snap_stats(uint64_t *checks, uint64_t *calls, uint64_t *untracked, uint64_t *ns) {
     *checks = __atomic_exchange_n(&n_snap_checks, 0, __ATOMIC_RELAXED);
     *calls = __atomic_exchange_n(&n_snap_calls, 0, __ATOMIC_RELAXED);
     *untracked = __atomic_exchange_n(&n_snap_untracked, 0, __ATOMIC_RELAXED);
+    *ns = __atomic_exchange_n(&n_snap_ns, 0, __ATOMIC_RELAXED);
 }
 
 // ---------------------------------------------------------------- dirty census (XC3_TRACE=perf)
@@ -2094,6 +2164,7 @@ void vk_mem_shutdown(void) {
     nphys = 0;
     plat_mutex_unlock(&pool_lock);
     plat_mutex_lock(&gen_lock);
-    for (uint64_t i = 0; i < GEN_CHUNKS; i++) free(gen_chunk[i]), gen_chunk[i] = NULL;
+    for (uint64_t i = 0; i < GEN_CHUNKS; i++)
+        free(gen_chunk[i]), gen_chunk[i] = NULL, free(gen_grp[i]), gen_grp[i] = NULL;   // 页表与 64 页组摘要一起释放
     plat_mutex_unlock(&gen_lock);
 }

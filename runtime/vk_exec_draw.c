@@ -1605,6 +1605,10 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
     static VkDescSlot d[MAX_DESC];
     static VkBufferView bv[MAX_DESC];
     if (info->n_bindings > MAX_BINDINGS) rt_fatal("vk: %u descriptor bindings exceed the replay's %d", info->n_bindings, MAX_BINDINGS);
+    // 《健身环大冒险》性能归因：描述符构建里包含 tex_info 的纹理存储检查与描述符写入，
+    // 是 replay 8 fps 时的疑似热点；单独计时（属于 WALK 的一部分）。只在 trace=perf 时读时钟。
+    const int prof = (rt_trace & RT_TRACE_PERF) != 0;
+    uint64_t b0 = prof ? kern_now_ns() : 0;
     bind_stats(info);
     int gfx = info->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS;
     int skip = gfx ? bind_skip_on() : 0, same = 0, was_valid = B.res_valid;
@@ -1614,6 +1618,7 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
             for (int i = 0; i < RS.ncnt; i++) vk_mem_count(RS.cnt[i].cls, RS.cnt[i].use, RS.cnt[i].bytes);
             BS.bind_skip++;
             ex->recorded++;
+            if (prof) vk_exec_stat(VKEXEC_T_BIND, kern_now_ns() - b0);
             return;
         }
         B.res_valid = 0;   // until the build below ends
@@ -1786,6 +1791,7 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
         }
         B.res_valid = valid;
     }
+    if (prof) vk_exec_stat(VKEXEC_T_BIND, kern_now_ns() - b0);
     ex->recorded++;
 }
 

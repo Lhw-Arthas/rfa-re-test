@@ -155,6 +155,24 @@ void vk_exec_frame_written(const tex_t *t);                    // vk_texture_gpu
 uint64_t vk_exec_recording_fence(void);                        // fence of the submission this thread records, else 0
 void vk_exec_frame_log(const tex_t *presented, uint64_t frame);
 
+// 《健身环大冒险》性能归因：把一次 replay 录制拆成若干阶段，累计耗时，每 60 个 Present 打印一行
+// “每次提交平均毫秒”（仅 XC3_TRACE=perf）。perf 的总行只有 “replay avg”，无法区分瓶颈在 op 遍历、
+// 纹理存储检查、镜像同步、uniform 快照，还是命令录制器（vk_rec.c）排空；这行把 93 ms 拆开，
+// 下一次运行日志就能直接判定该优化哪一段。各阶段互不重叠；SPLIT 与 BIND 是 WALK 的子集，单独列出。
+enum {
+    VKEXEC_T_MIRROR_BEGIN,   // vk_mem_mirror_begin：每次提交开始时的镜像池写监视预快照
+    VKEXEC_T_USNAP_BEGIN,    // vk_usnap_begin：uniform 块快照
+    VKEXEC_T_WALK,           // op 流遍历（含逐 draw/pass 的 CPU 工作，以及中途 split 的排空）
+    VKEXEC_T_SPLIT,          // 其中：vk_sync_split（提交一个命令缓冲分段并等录制器排空）
+    VKEXEC_T_BIND,           // 其中：bind_resources 的描述符构建（纹理存储检查发生在里面）
+    VKEXEC_T_PASS_END,       // 结尾的 vk_exec_pass_end
+    VKEXEC_T_BARRIER,        // 结尾的全量屏障
+    VKEXEC_T_MIRROR_END,     // vk_mem_mirror_end：GPU 写入镜像的回写命令录制
+    VKEXEC_T_USNAP_END,      // vk_usnap_end
+    VKEXEC_T_N
+};
+void vk_exec_stat(int kind, uint64_t ns);   // 累加一项（replay 串行执行，无锁；单位纳秒）
+
 // 《健身环大冒险》诊断：着色器资源绑定结果的累计计数（vk_exec_draw.c 维护，第 300/600/900 次 Present 打印）。
 // 全黑画面最常见的一种静默失败是：着色器从 c2 常量段读到的纹理句柄/槽位解析失败，运行时回落到
 // dummy 纹理；或者着色器声明的 uniform 缓冲没有绑定成功，运行时回落到全零缓冲——画面全黑但没有任何
