@@ -78,6 +78,16 @@
 // 摇杆死区：与 runtime/input.c 的 STICK_DEAD 一致，避免原装摇杆回中抖动。
 #define RINGCON_STICK_DEAD 2500
 
+// HID 报告缓冲区大小与最小接收长度（《健身环大冒险》适配）。
+// 原装 Joy-Con 的 0x30 输入报告与 0x01 输出报告都是 49 字节；蓝牙 bthhid 驱动
+// 报告的 Input/OutputReportByteLength 可能不同。这里统一预留 512 字节缓冲区，
+// 实际读写长度在打开设备时按 HidP_GetCaps 的值设置：
+//   - 接收长度至少 64 字节（ReadFile 允许缓冲区大于实际报告，返回真实字节数）；
+//   - 发送长度严格取 caps.OutputReportByteLength（bthhid 会校验），未使用的尾部
+//     由 send_sub_n 的 memset 补 0。
+#define JOYCON_HID_BUF_MAX 512u
+#define JOYCON_HID_MIN_LEN 64u
+
 // 2π：motion_feed 要 rad/s，而 Joy-Con 解算出来的是 revolutions/s。
 #define RINGCON_TWO_PI 6.283185307179586476925286766559
 
@@ -89,7 +99,7 @@ typedef struct {
     HANDLE read_ev, write_ev;       // overlapped 读写事件
     uint16_t in_len, out_len;       // HID 报告的字节长度（含 Report ID）
     uint8_t counter;                // 子命令包计数器（低 4 位循环）
-    uint8_t in_buf[128], out_buf[128];
+    uint8_t in_buf[JOYCON_HID_BUF_MAX], out_buf[JOYCON_HID_BUF_MAX];   // 512 字节：>= 64，且容得下 bthhid 报告的较大长度
     DWORD last_error;               // 最近一次失败的 GetLastError（诊断日志用）
     int logged_first_report;
     uint64_t next_log_ns;           // 周期性诊断日志的时间点
@@ -591,25 +601,41 @@ static int open_joycon(JoyDev *d) {
             continue;
         }
 
-        // 不再用 HidD_GetAttributes 复核 VID/PID：蓝牙 Joy-Con 的 VendorID 可能返回 0，
-        // 上面已按路径确认过身份，这里直接校验 HID 报告能力即可。
+        // 《健身环大冒险》适配：不再用 HidP_GetCaps 的 UsagePage / Usage / 报告长度
+        // 淘汰设备。路径已经精确匹配 \\?\hid#...057e...2006/2007，打开成功即无条件
+        // 保留句柄进入初始化流程；蓝牙 bthhid 驱动报告的 Usage 或长度与 USB 不同，
+        // 旧检查会把合法蓝牙 Joy-Con 静默 CloseHandle 并每秒重试。
+        // caps 的实际值只打印一次供记录（诊断用），绝不据此拒绝设备。
         PHIDP_PREPARSED_DATA prep = NULL;
         HIDP_CAPS caps;
+        memset(&caps, 0, sizeof caps);
         int caps_ok = HidD_GetPreparsedData(h, &prep) && prep &&
                       HidP_GetCaps(prep, &caps) == HIDP_STATUS_SUCCESS;
         if (prep) HidD_FreePreparsedData(prep);
-        // Joy-Con 的 HID 顶层集合是 Generic Desktop / Gamepad(5) 或 Joystick(4)。
-        if (!caps_ok || caps.UsagePage != 0x01u || (caps.Usage != 0x05u && caps.Usage != 0x04u) ||
-            caps.InputReportByteLength < 0x30u || caps.OutputReportByteLength < 0x31u ||
-            caps.InputReportByteLength > sizeof d->in_buf ||
-            caps.OutputReportByteLength > sizeof d->out_buf) {
-            CloseHandle(h);
-            continue;
-        }
+
+        // 读写长度按驱动报告设置：
+        //   - 接收：至少 64 字节，避免 bthhid 把 InputReportByteLength 报小/报 0 时
+        //     读不满 0x30 报告；ReadFile 缓冲区大于实际报告是允许的；
+        //   - 发送：严格等于 caps.OutputReportByteLength（bthhid 要求 WriteFile 长度
+        //     精确匹配），但绝不能小于完整的 0x01 子命令包 0x31 字节，否则命令会被
+        //     截断；send_sub_n 在每次发送前把整个 out_buf 清零，多余字节自然补 0；
+        //   - 两者都钳制到 512 字节缓冲区上限，防止异常驱动给出超大长度导致越界。
+        //     正常 Joy-Con 的报告长度远小于该上限。
+        uint32_t in_len = caps_ok ? (uint32_t)caps.InputReportByteLength : 0;
+        uint32_t out_len = caps_ok ? (uint32_t)caps.OutputReportByteLength : 0;
+        if (in_len < JOYCON_HID_MIN_LEN) in_len = JOYCON_HID_MIN_LEN;
+        if (out_len < 0x31u) out_len = 0x31u;
+        if (in_len > sizeof d->in_buf) in_len = (uint32_t)sizeof d->in_buf;
+        if (out_len > sizeof d->out_buf) out_len = (uint32_t)sizeof d->out_buf;
 
         d->h = h;
-        d->in_len = (uint16_t)caps.InputReportByteLength;
-        d->out_len = (uint16_t)caps.OutputReportByteLength;
+        d->in_len = (uint16_t)in_len;
+        d->out_len = (uint16_t)out_len;
+        rt_log("[HLE_INFO] ringcon-hid: Joy-Con %s HID caps (kept without capability filtering): "
+               "caps_ok=%d UsagePage=%#x Usage=%#x raw_in=%u raw_out=%u; using in=%u out=%u bytes",
+               side_name(d->side), caps_ok, (unsigned)caps.UsagePage, (unsigned)caps.Usage,
+               (unsigned)caps.InputReportByteLength, (unsigned)caps.OutputReportByteLength,
+               (unsigned)d->in_len, (unsigned)d->out_len);
         d->read_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
         d->write_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
         if (!d->read_ev || !d->write_ev) {
