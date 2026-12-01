@@ -75,6 +75,21 @@ void hid_probe_controller_query(Cpu *c);
 // 只覆盖经 rt_dispatch 的间接入口；直接 BL 在生成代码里已静态链接，观察不到。
 void hid_observe_controller_dispatch(void);
 
+// 《健身环大冒险》适配：安装指南状态机逐帧回调观察器（ipc_hid.c，RFA 1.2.0 / IDA 核对）。
+// 在 hostfn_seal() 之后、guest 线程启动之前调用一次（boot.c）。把
+// cSequenceState_LegConSlow / cCalibrationState_Explain / _Guide / _Calibration
+// 四个逐帧回调（经 std::function 虚表间接调用，走 rt_dispatch）的入口换成观察者：
+// 只读取序列对象里的序列状态、校准子状态、跳过/显示标志，然后原样转调原函数。
+// HID 采样线程同时每 500 ms 读取两个 UI 消息窗单例（id 1 与 id 0x29）的 +0x1C0
+// 状态，打印 [InstallGuide] 行。Explain 页只有在 state1 < 2 且 state29 == 3 时才会
+// 推进到 Guide；这些日志用于区分“页面条件未满足”和“状态机没有运行（调度停帧）”。
+void hid_observe_install_guide(void);
+
+// 《健身环大冒险》适配：立即刷新 guest 可见的 Npad Lifo（ipc_hid.c）。
+// 物理蓝牙 Joy-Con 驱动检测到按键状态变化（按下/抬起沿）时调用，把本次按键
+// 立刻写进共享内存，而不是等 125 Hz 采样线程的下一个 8 ms 周期。
+void hid_push_input_sample_now(void);
+
 // 《健身环大冒险》适配：Npad 分配模式 / 样式查询（ipc_hid.c，供 ov_input.c 使用）。
 //   hid_npad_split_active()：1 = 游戏已按 Ring-Con 方式拆分：
 //       Player1(0) = JoyRight(0x10) 单手柄（右手/Ring-Con），

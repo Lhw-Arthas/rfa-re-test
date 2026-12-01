@@ -531,6 +531,11 @@ void rt_boot(void) {
     // f_700010d1c0（控制器状态分发）入口观察者最安全（见 ipc.h / ipc_hid.c）。
     // 只读 this+0x10 / this+0x184 / C+0xa34，前 8 次间接进入打印，不改变行为。
     hid_observe_controller_dispatch();
+    // 《健身环大冒险》适配：安装指南“固定腿部固定带”页面推进状态观察器。
+    // 同上，必须在 hostfn_seal() 之后安装；只读序列对象与两个 UI 消息窗单例的
+    // 状态字段，不改变游戏行为。Explain 页的硬条件是 ui1+448 < 2 且 ui29+448 == 3，
+    // 日志可直接区分“页面条件未满足”与“状态机没有运行（Job/核心调度停帧）”。
+    hid_observe_install_guide();
     uint64_t held = plat_now_ms();
     if (warm) plat_thread_join(warm);
     else vk_pipeline_prewarm();

@@ -106,7 +106,16 @@ static volatile int32_t save_writers, save_dirty;
 static volatile int64_t save_changed_ns;
 static void save_wait_commit(void);
 static void save_touched(void) {
+    // 《健身环大冒险》适配：记录游戏线程为了写入存档而等待后台 Commit 的时间。
+    // Commit 本身是异步的（save_commit 立即返回），但 snapshot 语义要求“新的写入
+    // 不能落进正在拷贝的 working copy”，所以这里可能阻塞。若日志显示这里经常
+    // 等待 >2 ms，就是“保存中”掉帧的直接证据；否则应看调度/掩码侧。
+    uint64_t t0 = plat_now_ns();
     save_wait_commit();   // every change to save data comes here first: none lands in a commit's snapshot
+    uint64_t waited = plat_now_ns() - t0;
+    static volatile int32_t waits_logged;
+    if (waited > 2000000ull && plat_xadd32(&waits_logged, 1) < 8)
+        rt_log("[HLE_INFO] fs: save write waited %.1f ms for the background save commit to finish", waited / 1e6);
     plat_xchg64(&save_changed_ns, (int64_t)plat_now_ns());
     plat_xchg32(&save_dirty, 1);
 }
@@ -853,7 +862,22 @@ static uint32_t write_file(uint64_t h, int64_t offset, const void *buffer, uint6
         if (put <= 0) rt_fatal("fs: host save write failure");
         done += (uint64_t)put;
     }
-    if (option && (*option & 1)) plat_file_fsync(f);   // WriteOptionFlag_Flush
+    // 《健身环大冒险》适配：存档挂载上的 WriteOptionFlag_Flush 不再在游戏线程同步刷盘。
+    // 原因：存档的持久化完全由 Commit 的 staging 拷贝负责（copy_file 对每个新文件
+    // 执行 fsync，再用原子重命名换入）；未 Commit 的写入按本层的恢复规则本就允许
+    // 丢失（崩溃/卸载会丢弃 working copy）。实机“保存中”过渡期游戏会连续写多个
+    // 存档文件，每次 WriteFile 都 FlushFileBuffers 会让游戏线程被磁盘 I/O 卡住，
+    // 帧率掉到十几帧。这里只对 save 文件跳过 flush，temp/cache 挂载保持原语义。
+    if (option && (*option & 1)) {
+        if (file->save) {
+            static volatile int32_t deferred_logs;
+            if (plat_xadd32(&deferred_logs, 1) < 3)
+                rt_log("[HLE_INFO] fs: save WriteOptionFlag_Flush deferred to Commit "
+                       "(no FlushFileBuffers on the game thread)");
+        } else {
+            plat_file_fsync(f);
+        }
+    }
     return 0;
 }
 
@@ -879,8 +903,22 @@ static uint32_t set_file_size(uint64_t h, int64_t size) {
 static uint32_t flush_file(uint64_t h) {
     PlatFile *f;
     int mode;
-    if (!file_of(h, &f, &mode)) return FS_R_INVALID_ARGUMENT;
-    if (mode & FS_OPEN_WRITE) plat_file_fsync(f);
+    File *file = file_of(h, &f, &mode);
+    if (!file) return FS_R_INVALID_ARGUMENT;
+    // 《健身环大冒险》适配：存档文件的 nn::fs::FlushFile 也只是请求“把数据写到
+    // 存储”，而本实现的存档持久化点在 Commit（staging 拷贝 + fsync + 原子换入）。
+    // 因此 save 文件跳过 FlushFileBuffers，避免“保存中”过渡期游戏线程被同步刷盘
+    // 阻塞；temp/cache 等其它挂载仍然是真正的 flush。
+    if (mode & FS_OPEN_WRITE) {
+        if (file->save) {
+            static volatile int32_t flush_logs;
+            if (plat_xadd32(&flush_logs, 1) < 3)
+                rt_log("[HLE_INFO] fs: save FlushFile deferred to Commit "
+                       "(no FlushFileBuffers on the game thread)");
+        } else {
+            plat_file_fsync(f);
+        }
+    }
     return 0;
 }
 

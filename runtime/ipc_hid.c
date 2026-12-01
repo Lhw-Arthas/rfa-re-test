@@ -714,7 +714,8 @@ static void hid_push_input_sample(void) {
     // 《健身环大冒险》适配：共享内存 Npad Lifo 的“按键保持”（与 ov_input.c 的
     // GetNpadStates 覆盖同一套语义）。本线程 8 ms 采一次，但游戏以 60 Hz 读 Lifo；
     // 蓝牙 0x30 报告的按键只持续一两帧，快速点按可能整个落在游戏两次读取之间。
-    // 这里按 GAME 实际读取的条目分通道补足 60 ms 最短保持：
+    // 这里按 GAME 实际读取的条目分通道补足 120 ms 最短保持（覆盖视频播放/场景切换
+    // 期间的低帧率轮询；详见 input.c 的 INPUT_HOLD_NS）：
     //   Split：Player1 = 右手（通道 1），Player2 = 左手（通道 0）；
     //   其它 ：合并输入（通道 2）。
     if (handheld) {
@@ -789,11 +790,240 @@ static void hid_push_input_sample(void) {
                (unsigned long long)both, llx, lly, rrx, rry, what);
 }
 
+// 《健身环大冒险》适配：立即刷新一次 guest 可见的 Npad Lifo。
+// 供物理蓝牙 Joy-Con 驱动（ringcon_hid.c）在检测到按键“按下/抬起”沿时调用：
+// 125 Hz 采样线程最多有 8 ms 的等待窗口，视频播放/场景切换时游戏轮询会临时
+// 降频，快速点按可能整个落在两次采样之间；这里在蓝牙报告线程里同步写一次
+// 共享内存，把本次按键立刻发布出去。函数内部与采样线程共用 g_lock，Lifo 的
+// 采样号顺序不会被破坏；HID 共享内存还没映射时直接返回。
+void hid_push_input_sample_now(void) {
+    hid_push_input_sample();
+}
+
+// ---- 《健身环大冒险》适配：安装指南页面推进状态观察（IDA 9.5 / main 1.2.0 核对） ----
+//
+// 实机现象（2026-12-01）：左手 Joy-Con 的六轴样本已经完全达标（accel≈(0,-1,0)g、
+// gyro≈0、live=16/16），但跳过安装指南视频后停在“把左手 Joy-Con 固定在左大腿
+// 固定带上”的提示页不推进。用 IDA 9.5 F5 反编译 sub_710045F890（标题场景健身
+// 序列状态机构造函数）后，真实推进链是：
+//   1) 跳过视频时 Wait(0) 的逐帧回调 sub_7100460290 会把后续状态压入对象 +0xB0
+//      处的“待推进状态队列”；seq+1185 != 0（表示跳过 Ring-Con 段）时队列只剩
+//      6..9，因此游戏直接进入 LegConSlow(6)，不经过 Start(1)；
+//   2) LegConSlow 的逐帧回调 sub_7100461750 只做一件事：更新 seq+96 处的
+//      “校准子状态机”（0=None 1=Explain 2=Guide 3=Calibration 4=Okey）；
+//   3) 第一个提示页是 cCalibrationState_Explain，它的逐帧回调 sub_7100463670
+//      只有在“主消息窗管理器（单例 id=1）的 +0x1C0(448) < 2”并且“教程窗管理器
+//      （单例 id=0x29）的 +0x1C0(448) == 3”时，才把子状态机推进到 Guide(2)。
+// 也就是说：这一页不直接等六轴数值，而是等两个 UI 消息窗的内部状态机。
+// 六轴达标后仍卡住时，日志必须回答“卡在哪一步”：
+//   - ui1+448 >= 2  ：主消息窗仍在打开/显示中；
+//   - ui29+448 != 3 ：教程窗没有到达“完全打开”状态（Explain 的硬条件）；
+//   - 两者都满足但 cal_state 仍是 1：状态机的逐帧回调没有继续运行
+//     （Job/虚拟核心调度停帧，而不是页面条件）。
+//
+// 实现：在 hostfn_seal() 之后（boot.c 调用 hid_observe_install_guide）把四个
+// 逐帧回调的间接入口换成观察者。它们都是状态对象里 std::function 形式的回调，
+// 经状态机虚表间接调用，走 rt_dispatch，所以能像 f_700010d1c0 一样拦截。
+// 主模块运行期基址是 0x7000000000（tools/runtime-layout/layout.h 的
+// MOD_MAIN_BASE），IDA 数据库里是 0x7100000000，因此：
+//   guest 地址 = IDB 地址 - 0x100000000
+#define RT_IG_SEQ_WAIT_UPDATE   0x7000460290ull   // Wait(0)：把“后续要经过的状态”压入 seq+0xB0 队列并立即弹出第一个
+#define RT_IG_SEQ_START_UPDATE  0x7000460800ull   // Start(1)：等全局管理器虚函数 sub_71014F0760 返回 0 后弹出下一个
+#define RT_IG_SEQ_LEGCON_UPDATE 0x7000461750ull   // cSequenceState_LegConSlow 的逐帧回调（驱动校准子状态机）
+#define RT_IG_CAL_EXPLAIN       0x7000463670ull   // Explain(1)：等 ui1 关闭 + ui29 == 3
+#define RT_IG_CAL_GUIDE         0x7000463C50ull   // Guide(2)：等通用帧时钟 sub_710001A8F0
+#define RT_IG_CAL_CALIBRATION   0x7000463F50ull   // Calibration(3)：等静立标定完成（六轴数值）
+
+// 单例注册表（IDA off_7102290988；运行时 = 0x7002290988）：
+//   +0x115(277) = 已初始化标志；+0x180(384) = 单例指针数组，每项 8 字节；
+//   id 1 = 主消息窗管理器，id 0x29 = 安装指南教程窗管理器。
+// 这两个单例都是同一个“窗口状态机”类：+440 是子状态机，+448 是当前状态。
+#define RT_IG_UI_REG_SLOT   0x7002290988ull
+#define RT_IG_UI_INIT_OFF   0x115u
+#define RT_IG_UI_ENTRY_OFF  0x180u
+#define RT_IG_UI_STATE_OFF  0x1C0u
+#define RT_IG_UI1_ID        1u
+#define RT_IG_UI29_ID       0x29u
+
+static int ig_u64(uint64_t a, uint64_t *out) {
+    if (!a || !plat_mem_readable(a, 8)) return 0;
+    memcpy(out, (const void *)(uintptr_t)a, 8);
+    return 1;
+}
+static int ig_u32(uint64_t a, uint32_t *out) {
+    if (!a || !plat_mem_readable(a, 4)) return 0;
+    memcpy(out, (const void *)(uintptr_t)a, 4);
+    return 1;
+}
+static int ig_u8(uint64_t a, uint8_t *out) {
+    if (!a || !plat_mem_readable(a, 1)) return 0;
+    memcpy(out, (const void *)(uintptr_t)a, 1);
+    return 1;
+}
+
+// 读取一个 UI 管理器单例及其当前状态；返回 0 表示注册表/单例尚不可用。
+static int ig_ui_state(uint32_t id, uint64_t *obj, uint32_t *state) {
+    uint64_t reg = 0;
+    if (!ig_u64(RT_IG_UI_REG_SLOT, &reg) || !reg) return 0;
+    uint8_t init = 0;
+    if (!ig_u8(reg + RT_IG_UI_INIT_OFF, &init) || !init) return 0;
+    uint64_t ui = 0;
+    if (!ig_u64(reg + RT_IG_UI_ENTRY_OFF + 8ull * id, &ui) || !ui) return 0;
+    uint32_t st = 0xFFFFFFFFu;
+    if (!ig_u32(ui + RT_IG_UI_STATE_OFF, &st)) return 0;
+    if (obj) *obj = ui;
+    if (state) *state = st;
+    return 1;
+}
+
+// 观察者共享数据。写者是一个 guest 线程（回调），读者是 HID 采样线程（探针），
+// 只做诊断；统一用 relaxed 原子读写，避免编译器把多次采样重排成不一致的组合。
+static struct {
+    volatile uint64_t seq;        // 最近一次回调收到的序列对象（sub_710045F890 构造的对象）
+    volatile uint32_t seq_state;  // seq+0x20(32)：序列状态机当前状态（6 = LegConSlow）
+    volatile uint32_t cal_state;  // seq+0x68(104)：校准子状态机当前状态（1 = Explain）
+    volatile uint32_t mode;       // seq+0xA8(168)：教程分支（0 全流程 / 2 跳过 Ring-Con）
+    volatile uint32_t queue;      // seq+0xC0(192)：待推进状态队列长度
+    volatile uint32_t f172;       // seq+0xAC：脚本触发标志（Wait 回调消费）
+    volatile uint32_t f173;       // seq+0xAD：Explain 是否要求 ui29 打开到 3
+    volatile uint32_t f1185;      // 跳过 Ring-Con 段
+    volatile uint32_t f1186;      // 暂停标志（sub_7100464610 使用）
+    volatile uint32_t f1187;      // Explain 已退出
+    volatile uint32_t f1188;      // Explain 文本已完整显示
+    volatile int32_t calls;       // 观察到的回调总次数：不再增长 = 状态机没在跑（plat_xadd32 需要 int32_t）
+    volatile uint32_t last_cb;    // 最近命中的回调下标（见 ig_cb_names）
+    volatile int32_t logged;      // 已打印的 [InstallGuide] 行数（上限 240）
+} g_ig;
+static const char *const ig_cb_names[6] = {"Wait", "Start", "LegConSlow", "Explain", "Guide", "Calibration"};
+
+static GuestFn g_ig_orig[6];
+static uint64_t g_ig_addr[6];
+static int g_ig_count;
+
+// 四个逐帧回调共用的观察者：a1(x0) 就是状态机构造时保存的序列对象。
+// 只读对象里的状态字段，然后原样调用被替换掉的原函数，行为不变。
+static void obs_install_guide(Cpu *c) {
+    GuestFn orig = NULL;
+    int idx = -1;
+    for (int i = 0; i < g_ig_count; i++)
+        if (g_ig_addr[i] == c->pc) {
+            orig = g_ig_orig[i];
+            idx = i;
+            break;
+        }
+    if (!orig) {
+        char d[128];
+        rt_fatal("hid: [InstallGuide] observer entered at unexpected pc %s", rt_guest_name(c->pc, d, sizeof d));
+    }
+    uint64_t seq = arg_x(c, 0);
+    if (seq) {
+        uint32_t v = 0;
+        if (ig_u32(seq + 0x20, &v)) __atomic_store_n(&g_ig.seq_state, v, __ATOMIC_RELAXED);
+        if (ig_u32(seq + 0x68, &v)) __atomic_store_n(&g_ig.cal_state, v, __ATOMIC_RELAXED);
+        if (ig_u32(seq + 0xA8, &v)) __atomic_store_n(&g_ig.mode, v, __ATOMIC_RELAXED);
+        if (ig_u32(seq + 0xC0, &v)) __atomic_store_n(&g_ig.queue, v, __ATOMIC_RELAXED);
+        uint8_t b = 0;
+        if (ig_u8(seq + 0xAC, &b)) __atomic_store_n(&g_ig.f172, b, __ATOMIC_RELAXED);
+        if (ig_u8(seq + 0xAD, &b)) __atomic_store_n(&g_ig.f173, b, __ATOMIC_RELAXED);
+        if (ig_u8(seq + 0x4A1, &b)) __atomic_store_n(&g_ig.f1185, b, __ATOMIC_RELAXED);
+        if (ig_u8(seq + 0x4A2, &b)) __atomic_store_n(&g_ig.f1186, b, __ATOMIC_RELAXED);
+        if (ig_u8(seq + 0x4A3, &b)) __atomic_store_n(&g_ig.f1187, b, __ATOMIC_RELAXED);
+        if (ig_u8(seq + 0x4A4, &b)) __atomic_store_n(&g_ig.f1188, b, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ig.seq, seq, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&g_ig.last_cb, (uint32_t)(idx < 0 ? 0 : idx), __ATOMIC_RELAXED);
+    plat_xadd32(&g_ig.calls, 1);
+    orig(c);
+}
+
+// 在 hostfn_seal()（rt_dispatch_init 完成）之后、guest 线程启动之前调用一次。
+// 返回的旧入口保存在 g_ig_orig[] 里，观察者读完字段后转调它。
+void hid_observe_install_guide(void) {
+    static const struct { uint64_t addr; const char *name; } targets[] = {
+        {RT_IG_SEQ_WAIT_UPDATE, "cSequenceState_Wait"},
+        {RT_IG_SEQ_START_UPDATE, "cSequenceState_Start"},
+        {RT_IG_SEQ_LEGCON_UPDATE, "cSequenceState_LegConSlow"},
+        {RT_IG_CAL_EXPLAIN, "cCalibrationState_Explain"},
+        {RT_IG_CAL_GUIDE, "cCalibrationState_Guide"},
+        {RT_IG_CAL_CALIBRATION, "cCalibrationState_Calibration"},
+    };
+    for (int i = 0; i < (int)(sizeof targets / sizeof targets[0]); i++) {
+        GuestFn old = rt_dispatch_hook(targets[i].addr, obs_install_guide);
+        if (!old) {
+            rt_log("[HLE_WARN] hid: [InstallGuide] cannot hook %s update at %#llx: no dispatch slot; "
+                   "the UI-state probe still runs, callback state stays hidden",
+                   targets[i].name, (unsigned long long)targets[i].addr);
+            continue;
+        }
+        g_ig_addr[g_ig_count] = targets[i].addr;
+        g_ig_orig[g_ig_count] = old;
+        g_ig_count++;
+        rt_log("[HLE_INFO] hid: [InstallGuide] state observer installed at %s update (%#llx)", targets[i].name,
+               (unsigned long long)targets[i].addr);
+    }
+    rt_log("[HLE_INFO] hid: [InstallGuide] observer ready (%d/6); UI windows: id 1 and id 0x29, state field +0x1C0; "
+           "Explain advances only when state1 < 2 and state29 == 3", g_ig_count);
+}
+
+// HID 采样线程里的低频探针（内部 500 ms 限频，变化时立即打印，静默时每 2 s 一行，
+// 总上限 240 行）。它独立于游戏回调：即使状态机完全停摆，也能看到两个 UI 窗的
+// 状态与回调计数不再增长，从而区分“页面条件未满足”和“状态机没在运行”。
+static void hid_install_guide_tick(void) {
+    static volatile int64_t next_ns;
+    static volatile int64_t last_log_ns;
+    static uint64_t last_ui1, last_ui29, last_seq;
+    static uint32_t last_s1 = 0xFFFFFFFFu, last_s29 = 0xFFFFFFFFu, last_ss = 0xFFFFFFFFu,
+                    last_cs = 0xFFFFFFFFu, last_calls = 0xFFFFFFFFu;
+    uint64_t now = kern_now_ns();
+    int64_t n = next_ns;
+    if (n && (int64_t)now < n) return;
+    next_ns = (int64_t)now + 500000000ll;   // 500 ms 采样一次
+
+    uint64_t ui1 = 0, ui29 = 0;
+    uint32_t s1 = 0xFFFFFFFFu, s29 = 0xFFFFFFFFu;
+    int have1 = ig_ui_state(RT_IG_UI1_ID, &ui1, &s1);
+    int have29 = ig_ui_state(RT_IG_UI29_ID, &ui29, &s29);
+    uint64_t seq = __atomic_load_n(&g_ig.seq, __ATOMIC_RELAXED);
+    uint32_t ss = __atomic_load_n(&g_ig.seq_state, __ATOMIC_RELAXED);
+    uint32_t cs = __atomic_load_n(&g_ig.cal_state, __ATOMIC_RELAXED);
+    uint32_t calls = __atomic_load_n(&g_ig.calls, __ATOMIC_RELAXED);
+    if (!have1 && !have29 && !seq && !calls) return;   // 注册表/状态机还没出现：保持安静
+
+    int changed = ui1 != last_ui1 || ui29 != last_ui29 || seq != last_seq || s1 != last_s1 || s29 != last_s29 ||
+                  ss != last_ss || cs != last_cs || calls != last_calls;
+    int64_t ll = last_log_ns;
+    if (!changed && ll && (int64_t)now - ll < 2000000000ll) return;   // 2 s 心跳
+    if (plat_xadd32(&g_ig.logged, 1) >= 240) return;                  // 日志上限，避免刷屏
+    last_ui1 = ui1;
+    last_ui29 = ui29;
+    last_seq = seq;
+    last_s1 = s1;
+    last_s29 = s29;
+    last_ss = ss;
+    last_cs = cs;
+    last_calls = calls;
+    last_log_ns = (int64_t)now;
+    const char *cb = ig_cb_names[__atomic_load_n(&g_ig.last_cb, __ATOMIC_RELAXED) < 6
+                                    ? __atomic_load_n(&g_ig.last_cb, __ATOMIC_RELAXED)
+                                    : 0];
+    rt_log("[InstallGuide] ui1=%s%#llx state1=%s%d ui29=%s%#llx state29=%s%d | seq=%#llx seq_state=%u cal_state=%u "
+           "mode=%u queue=%u flags 172=%u 173=%u skip1185=%u pause1186=%u exit1187=%u shown1188=%u | calls=%u last=%s "
+           "(Explain advances when state1<2 && state29==3)",
+           have1 ? "" : "?", (unsigned long long)ui1, have1 ? "" : "?", (int)(int32_t)s1,
+           have29 ? "" : "?", (unsigned long long)ui29, have29 ? "" : "?", (int)(int32_t)s29,
+           (unsigned long long)seq, ss, cs, __atomic_load_n(&g_ig.mode, __ATOMIC_RELAXED),
+           __atomic_load_n(&g_ig.queue, __ATOMIC_RELAXED), __atomic_load_n(&g_ig.f172, __ATOMIC_RELAXED),
+           __atomic_load_n(&g_ig.f173, __ATOMIC_RELAXED), __atomic_load_n(&g_ig.f1185, __ATOMIC_RELAXED),
+           __atomic_load_n(&g_ig.f1186, __ATOMIC_RELAXED), __atomic_load_n(&g_ig.f1187, __ATOMIC_RELAXED),
+           __atomic_load_n(&g_ig.f1188, __ATOMIC_RELAXED), calls, cb);
+}
+
 static void hid_input_main(void *arg) {
     (void)arg;
     for (;;) {
         plat_wait_ns(8000000ull);   // 8 ms ≈ 125 Hz；高于游戏 60 fps 的采样需求，延迟也足够低
         hid_push_input_sample();
+        hid_install_guide_tick();   // 《健身环大冒险》适配：安装指南页面状态低频探针（内部限频）
     }
 }
 

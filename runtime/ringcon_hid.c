@@ -38,6 +38,7 @@
 
 #include "host.h"
 #include "input.h"
+#include "ipc.h"   // hid_push_input_sample_now：按键状态变化时立即刷新 guest Npad Lifo
 #include "platform/platform.h"
 #include "ringcon_hid.h"
 
@@ -1025,6 +1026,14 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
                (int)((buttons >> 10) & 1), (int)((buttons >> 11) & 1),
                (int)((buttons >> 4) & 1), (int)((buttons >> 5) & 1));
     }
+    // 《健身环大冒险》适配：按键状态一变化（按下或抬起沿）就立刻刷新一次 guest
+    // 可见的 Npad Lifo，而不是等 HID 采样线程的下一个 8 ms 周期。
+    // 为什么需要：视频播放/场景切换（右上角“保存中”）期间游戏轮询会临时降频，
+    // 125 Hz 采样线程写出的最新样本可能正好落在游戏两次读取之间；蓝牙报告线程
+    // 在这里同步写一次，能把按 A 关说明窗、按 + 跳过视频这类操作立即发布出去。
+    // 注意：本函数在 g_lock 之外调用（handle_report 已在上面解锁），
+    // hid_push_input_sample 内部会重新加锁，与采样线程串行，不会破坏 Lifo 顺序。
+    if (buttons != prev_buttons) hid_push_input_sample_now();
     // 每 5 秒一次低频诊断：只在有按键/明显摇杆/明显压力变化时打印，避免刷日志。
     if (now >= d->next_log_ns) {
         d->next_log_ns = now + 5000000000ull;

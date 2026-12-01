@@ -68,6 +68,7 @@ struct RtThread {
     int prio, core;
     uint64_t mask;
     int mask_relaxed;          // 《健身环大冒险》适配：纯 Job 工作线程的掩码已放宽为 0x7（日志只打一次）
+    int mask_block_logged;     // 《健身环大冒险》适配：已打印过“有空闲核但被掩码排除”的诊断（每线程一次）
     uint64_t nudged_saved_mask;   // 《健身环大冒险》适配：job-wake 定向放宽前的原始核心掩码（0 = 无待恢复）
     int started, exited, closed, cancel, is_main;
     PlatCond cv;
@@ -398,6 +399,32 @@ static int core_allowed(const RtThread *t, int c) { return (int)((t->mask >> c) 
 // 足以覆盖启动初始化，又不会让任何时机的跳过操作遇到停帧。
 #define RELAX_GATE_FRAMES 60u
 
+// 《健身环大冒险》适配：启动期门控的墙钟兜底（2026-12-01 实机反馈）。
+// 只按“已提交画面数 > 60”放开门控，在跳过片头视频后会形成反馈死循环：
+// 场景切换的 Job 停帧把帧率压到十几帧，60 个 Present 需要 4~5 秒才能走完，
+// 这段时间 0x100c/0x100d 又保持单核掩码，卡顿持续到第 60 帧才解除。
+// 因此再加一条墙钟条件：第一次观察到已提交画面时记下时间，超过 2 秒即视为
+// 启动初始化结束。正常 60 fps 时 2 秒 ≈ 120 帧，比原门控更保守；只有在帧率
+// 异常低时才提前解除，正好覆盖“跳过视频后立刻卡顿”的场景，也不会在开场
+// Logo/片头（约 1 秒）期间提前放宽掩码。
+#define RELAX_GATE_FALLBACK_NS 2000000000ull
+static volatile int64_t g_first_present_ns;   // 第一次看到 frames > 0 的时刻（0 = 还没提交过画面）
+
+// 启动初始化是否结束：帧数门控（60 个 Present）或墙钟兜底（首个画面后 2 秒）。
+// 只读取原子量，可在持有 G 的调度路径里安全调用。
+static int startup_over(void) {
+    uint64_t frames = gfx_stats().frames;
+    if (frames > (uint64_t)RELAX_GATE_FRAMES) return 1;
+    if (!frames) return 0;   // 还没有提交过画面：不开始计时
+    uint64_t now = kern_now_ns();
+    int64_t t0 = __atomic_load_n(&g_first_present_ns, __ATOMIC_RELAXED);
+    if (!t0) {
+        __atomic_store_n(&g_first_present_ns, (int64_t)now, __ATOMIC_RELAXED);
+        return 0;
+    }
+    return now - (uint64_t)t0 > RELAX_GATE_FALLBACK_NS;
+}
+
 // 持有 G 调用。t->handle 在 thr_link 里由 h_new() 分配，早于 relax_worker_mask；
 // SetThreadCoreMask 路径上 handle 也已就绪。
 static int is_pure_job_worker(const RtThread *t) {
@@ -414,7 +441,8 @@ static void relax_worker_mask(RtThread *t) {
     // 《健身环大冒险》适配：只有跨过第 60 个 Present 帧（启动 Logo / 片头约 1 秒的初始化结束）
     // 后才允许永久放宽。gfx_stats().frames 由图形后端在每次 Present 时原子递增；
     // 启动初始化期间这里直接返回，保持 0x100c/0x100d 的原始单核掩码，画面零闪烁。
-    if (gfx_stats().frames <= (uint64_t)RELAX_GATE_FRAMES) return;
+    // 墙钟兜底见 startup_over()：帧率被停帧压到十几帧时，不再等“慢速的 60 帧”。
+    if (!startup_over()) return;
     uint64_t app = t->mask & ((1ull << NCORE) - 1);
     if (app == ((1ull << NCORE) - 1)) return;   // 已经是 0x7：无需放宽
     uint64_t old = t->mask;
@@ -436,7 +464,7 @@ static volatile int32_t g_relax_swept;      // 0 = 尚未补放宽；1 = 已扫�
 
 static void relax_job_workers_sweep(void) {   // 不持有 G；命中门限时短暂拿 G
     if (__atomic_load_n(&g_relax_swept, __ATOMIC_RELAXED)) return;       // 已补过：快路径直接返回
-    if (gfx_stats().frames <= (uint64_t)RELAX_GATE_FRAMES) return;       // 仍在启动画面：继续等待
+    if (!startup_over()) return;                                         // 仍在启动画面：继续等待（含墙钟兜底）
     lock();
     if (!__atomic_load_n(&g_relax_swept, __ATOMIC_RELAXED)) {            // 双重检查：并发调用只扫描一次
         int n = 0;
@@ -1165,6 +1193,21 @@ static void core_take(RtThread *t) {
         core_count();
         acct(t, S_RUN);
         return;
+    }
+    // 《健身环大冒险》适配：诊断“有核心空闲、但该线程的掩码不允许”的等待。
+    // 这是“单核掩码阻塞”的直接证据（例如异步加载线程只能跑 Core 1，而 Core 0
+    // 已空闲）。每个线程只打印一次；这里不改变调度行为，真正的放宽仍只对
+    // 0x100c/0x100d 等纯 Job 工作线程执行（见 relax_worker_mask）。
+    if (!t->mask_block_logged) {
+        int idle_disallowed = 0;
+        for (int i = 0; i < NCORE; i++)
+            if (!g_core_owner[i] && !core_allowed(t, i)) idle_disallowed = 1;
+        if (idle_disallowed) {
+            t->mask_block_logged = 1;
+            rt_log("[HLE_WARN] kernel: thread %#x p%d mask=%#llx waits for a core while an idle core is "
+                   "outside its mask (mask-limited; all allowed cores busy)", t->handle, t->prio,
+                   (unsigned long long)t->mask);
+        }
     }
     acct(t, S_CORE);
     t->cseq = ++g_wseq;
