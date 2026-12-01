@@ -448,55 +448,6 @@ static int is_pure_job_worker(const RtThread *t) {
     return da < JOB_SLOT_WINDOW || db < JOB_SLOT_WINDOW;
 }
 
-// ---- 《健身环大冒险》适配：3D 场景并行 Job 工作线程的有效优先级提升（默认开启） ----
-// 现场数据（2026-12-02，3D 主菜单，perf occupancy frame 1440）：
-//   kernel: frame 1440: core waits: main 445 waits 85.67 ms, render 0x1004 p30 45 waits 122.57 ms,
-//   worst 0x100d p44 604 waits 7442.91 ms, 0x101e p43 227 waits 6448.99 ms; all 3445 waits 21237.47 ms
-// 0x100c/0x100d 是主线程 0x1001 的 Actor / 骨骼 / 物理并行 Job 工作线程，原始优先级只有 p44，
-// 比音频 / 后台的 p43 更差，因此在 3D 场景每帧计算时会被两条规则长期压住：
-//   1) SVC Yield（SleepThread(0/-1)）只把核心让给“同或更高优先级”的等待者，p44 会被 p43
-//      的 yield 拒绝（本文件已有的 1000 次拒绝强制让出兜底，就是为这种饥饿写的）；
-//   2) core_kick 只抢“严格更差”的持有者，p43 等待者可以把正在运行的 p44 worker 踢走。
-// 结果是并行 3D Job 严重积压，主线程只能自己硬算（94 ms/frame），呈现线程的 svc 等待被拖到
-// 接近整个帧间隔。
-//
-// 处理：启动结束（startup_over()）后，把 0x100c/0x100d 的“有效调度优先级”提升到 p42（优于 p43）。
-// 关键点：提升必须做在 prio_of() 里，它是下面所有优先级比较唯一的“有效优先级”来源：
-//   - 等待者：core_grant / core_kick 的 wp、wait_prio、SVC Yield 的 wp；
-//   - 持有者：core_kick 的 op[i]、core_better_waiter 的 tp、SVC Yield 的 tp。
-// 如果只提升 wait_prio，worker 拿到核心后仍是 p44 持有者，任何 p43 等待者都能在下一个检查点
-// 把它踢掉；worker 重新排队又被提升，同一核心就会在 p43 与 worker 之间来回抢占（正是要避免的
-// “多线程锁死占核”）。统一有效优先级后：p43 不能再踢走正在运行的 worker；worker 在授权、
-// Yield 交接和抢占时都能压过 p43。不修改 Guest 可见的 t->prio，也不放宽掩码（0x100c/0x100d
-// 在启动结束后已由 relax_worker_mask 放宽到 0x7）。
-// XC3_JOB_BOOST=0（环境变量或 xc3.ini）关闭，便于 A/B 对比。
-#define JOB_BOOST_PRIO (JOB_WORKER_PRIO - 2)   // p44 -> p42：优于音频 / 后台 p43
-static int g_job_boost = -1;                  // -1 = 还没读配置
-static int32_t g_job_boost_ready;             // 1 = 启动期已结束（缓存 startup_over，调度热路径只读一个原子量）
-
-static int job_boost_on(void) {
-    if (g_job_boost < 0) {
-        const char *e = cfg_get("XC3_JOB_BOOST");
-        g_job_boost = !(e && (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "OFF")));
-        rt_log("[HLE_INFO] kernel: 3D scene job workers 0x100c/0x100d will count at effective p%d after startup "
-               "(XC3_JOB_BOOST=%d)", JOB_BOOST_PRIO, g_job_boost);
-    }
-    return g_job_boost;
-}
-
-// 该线程的有效优先级是否应按 p42 计算。只在持有 G 的调度路径里调用：
-// t->prio / t->handle / t->arg 在线程创建后不再变化。启动结束只打印一次日志。
-static int job_boost_applies(const RtThread *t) {
-    if (!job_boost_on()) return 0;
-    if (!__atomic_load_n(&g_job_boost_ready, __ATOMIC_RELAXED)) {
-        if (!startup_over()) return 0;
-        if (!__atomic_exchange_n(&g_job_boost_ready, 1, __ATOMIC_RELAXED))
-            rt_log("[HLE_INFO] kernel: frame %llu: 3D scene job workers 0x100c/0x100d now count at effective p%d "
-                   "(startup over; XC3_JOB_BOOST=1)", (unsigned long long)gfx_stats().frames, JOB_BOOST_PRIO);
-    }
-    return is_pure_job_worker(t);
-}
-
 static void relax_worker_mask(RtThread *t) {
     if (!is_pure_job_worker(t)) return;         // 其他线程：一律不动，维持原始掩码
     // 《健身环大冒险》适配：只有跨过第 60 个 Present 帧（启动 Logo / 片头约 1 秒的初始化结束）
@@ -515,6 +466,47 @@ static void relax_worker_mask(RtThread *t) {
     }
 }
 
+// ---- 《健身环大冒险》适配：启动结束后放宽主线程 0x1001 的核心掩码（默认开启） ----
+// 现场数据（2026-12-02，3D 主菜单，120 帧窗口，新增的 mask/miss 统计）：
+//   main 0x1001 p44 mask=0x1 等核心 5385–5719 ms，miss 255
+//   （miss = “有核心空闲、但空闲核不在本线程掩码内”的等待次数）
+// 主线程的 SDK 掩码是 0x1（只允许 Core 0）。Core 0 被 Job worker / 呈现线程占用时，即使
+// Core 1/2 完全空闲，主线程也只能死等 Core 0，主循环掉到 6 fps；推压 Ring-Con 的轮询
+// 状态机同样跑在主线程上，于是实机表现为“推压没反应”。core_take 本来就先试理想核
+// （Core 0），所以放宽掩码不会改变主线程的偏好，只是在 Core 0 被占时允许它使用其它空闲核。
+// 处理：startup_over() 之后把主线程掩码永久放宽为 0x7，并在三个时机重新检查：
+//   1) 启动结束后的补放宽扫描（relax_job_workers_sweep）；
+//   2) SetThreadCoreMask：游戏若再次把主线程改窄，立即重新放宽；
+//   3) core_take 入口（掩码不是 0x7 时）：兜底，保证任何遗漏的改窄都不会让主线程空等。
+// 主线程等核心期间的有效优先级提升（wait_prio，p44 -> p43）保持不变；0x100c/0x100d 的
+// 优先级维持原始 p44，因此它们永远不会抢占主线程 0x1001 或呈现线程 0x1004。
+// XC3_MAIN_MASK_RELAX=0（环境变量或 xc3.ini）关闭，便于 A/B 对比。
+static int g_main_mask_relax = -1;   // -1 = 还没读配置
+static int32_t g_main_mask_logs;     // 放宽日志限流
+
+static int main_mask_relax_on(void) {
+    if (g_main_mask_relax < 0) {
+        const char *e = cfg_get("XC3_MAIN_MASK_RELAX");
+        g_main_mask_relax = !(e && (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "OFF")));
+        rt_log("[HLE_INFO] kernel: the main thread 0x1001 may use any idle core after startup "
+               "(XC3_MAIN_MASK_RELAX=%d)", g_main_mask_relax);
+    }
+    return g_main_mask_relax;
+}
+
+// 持有 G 调用。只处理主线程；掩码已经是 0x7 时是几条比较的快路径。
+static void relax_main_mask(RtThread *t) {
+    if (!t || !t->is_main) return;
+    uint64_t all = (1ull << NCORE) - 1;
+    if ((t->mask & all) == all) return;     // 已经是 0x7：无需放宽
+    if (!main_mask_relax_on() || !startup_over()) return;
+    uint64_t old = t->mask;
+    t->mask = all;                          // 0x7：Core 0/1/2（core_take 仍优先理想核 Core 0）
+    if (plat_inc32(&g_main_mask_logs) <= 8)
+        rt_log("[HLE_INFO] kernel: relaxed the main thread %#x core mask 0x%llx -> 0x7 (Core 0/1/2; ideal core %d "
+               "kept)", t->handle, (unsigned long long)old, t->core);
+}
+
 // 《健身环大冒险》适配：启动期门控解除后的“补放宽”扫描。
 // relax_worker_mask 只在“线程创建（thr_link）”和“SetThreadCoreMask”两个时机被调用；
 // 0x100c/0x100d 通常在前 60 帧的启动阶段就已创建，当时被 RELAX_GATE_FRAMES 挡下，
@@ -528,17 +520,25 @@ static void relax_job_workers_sweep(void) {   // 不持有 G；命中门限时�
     if (!startup_over()) return;                                         // 仍在启动画面：继续等待（含墙钟兜底）
     lock();
     if (!__atomic_load_n(&g_relax_swept, __ATOMIC_RELAXED)) {            // 双重检查：并发调用只扫描一次
-        int n = 0;
+        int n = 0, nm = 0;
         for (RtThread *t = g_all; t; t = t->all) {                       // g_all 的增删都在 G 下，遍历安全
             uint64_t before = t->mask;
             relax_worker_mask(t);                                        // 内部再次校验句柄/优先级与帧数门控
             if (t->mask != before) n++;
         }
+        // 《健身环大冒险》适配：同一门控下也放宽主线程的 0x1 掩码（见 relax_main_mask 的说明）。
+        RtThread *m = __atomic_load_n(&g_main, __ATOMIC_RELAXED);
+        if (m) {
+            uint64_t before = m->mask;
+            relax_main_mask(m);
+            if (m->mask != before) nm = 1;
+        }
         __atomic_store_n(&g_relax_swept, 1, __ATOMIC_RELAXED);
-        if (n)
+        if (n || nm)
             rt_log("[HLE_INFO] kernel: frame %llu > %u (startup video over), relaxed %d pure job-worker "
-                   "core mask(s) 0x100c/0x100d to 0x7",
-                   (unsigned long long)gfx_stats().frames, RELAX_GATE_FRAMES, n);
+                   "core mask(s) 0x100c/0x100d%s to 0x7",
+                   (unsigned long long)gfx_stats().frames, RELAX_GATE_FRAMES, n,
+                   nm ? " and the main thread 0x1001" : "");
     }
     unlock();
 }
@@ -671,14 +671,7 @@ static int eff_prio(const RtThread *o) {
 }
 
 // The priority the virtual cores go by: raw with XC3_ASYNC_PREEMPT=0, as before.
-// 《健身环大冒险》适配：启动结束后 0x100c/0x100d 的有效优先级提升到 p42（见 job_boost_applies 的
-// 说明）。这里是等待者和持有者共用的“有效优先级”，因此提升对授权、抢占和 Yield 交接同时生效；
-// eff_prio 的 Guest 互斥量继承若已经给出更好的值（数值更小），保留更好的那个。
-static int prio_of(const RtThread *t) {
-    int p = g_ap > 0 ? eff_prio(t) : t->prio;
-    if (p > JOB_BOOST_PRIO && t->prio == JOB_WORKER_PRIO && job_boost_applies(t)) p = JOB_BOOST_PRIO;
-    return p;
-}
+static int prio_of(const RtThread *t) { return g_ap > 0 ? eff_prio(t) : t->prio; }
 
 // ---- 《健身环大冒险》适配：主线程“等核心”期间的临时优先级提升（默认开启） ----
 // 现场机制（《健身环大冒险》专有，和《异度神剑3》的线程布局不同）：
@@ -733,9 +726,7 @@ static int render_boost_on(void) {
 }
 
 // 等待者的“调度优先级”：主线程或呈现线程等核心时临时高 1 级（见上）。只在比较等待者时使用；
-// 持有者的优先级用 prio_of()，保持“只有更差的持有者才让出”的原有语义。
-// 注意：3D 场景 Job 工作线程（0x100c/0x100d）的提升不在这里做，而是在 prio_of() 里统一生效
-// （见 job_boost_applies 的说明）——它们作为持有者时也必须按 p42 计算，否则会被 p43 反复踢走。
+// 持有者的优先级仍用 prio_of()，保持“只有更差的持有者才让出”的原有语义。
 static int wait_prio(const RtThread *w) {
     int p = prio_of(w);
     if (p > 1 && __atomic_load_n(&w->cur_core, __ATOMIC_RELAXED) < 0) {
@@ -1391,6 +1382,10 @@ static void core_take(RtThread *t) {
         acct(t, S_RUN);
         return;
     }
+    // 《健身环大冒险》适配：主线程在启动后允许使用任意空闲核（见 relax_main_mask 的说明）。
+    // 放在理想核 / 空闲核搜索之前：即使游戏在 SetThreadCoreMask 里又把主线程改窄，这里也会
+    // 在下一次拿核心时立即恢复 0x7；非主线程在这里只有一次 is_main 比较的开销。
+    relax_main_mask(t);
     if (!(t->mask & ((1u << NCORE) - 1)))
         rt_fatal("kernel: thread %#x core mask %#llx has no application core", t->handle, (unsigned long long)t->mask);
     int c = t->core >= 0 && t->core < NCORE && core_allowed(t, t->core) && !g_core_owner[t->core] ? t->core : -1;
@@ -4183,6 +4178,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
             else if (core == -1) t->core = MAIN_CORE;
             if (x[2]) t->mask = x[2];
             relax_worker_mask(t);   // 《健身环大冒险》适配：纯 Job 工作线程（0x100c/0x100d）重新放宽为 0x7
+            // 《健身环大冒险》适配：若游戏在启动后把主线程重新改窄，立即恢复 0x7（见 relax_main_mask）。
+            relax_main_mask(t);
             if (t == tcur && t->cur_core >= 0 && !core_allowed(t, t->cur_core)) {   // move off a forbidden core
                 core_put(t);
                 core_take(t);
