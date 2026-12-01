@@ -892,6 +892,10 @@ static struct {
     volatile uint32_t f1188;      // Explain 文本已完整显示
     volatile int32_t calls;       // 观察到的回调总次数：不再增长 = 状态机没在跑（plat_xadd32 需要 int32_t）
     volatile uint32_t last_cb;    // 最近命中的回调下标（见 ig_cb_names）
+    // 《健身环大冒险》适配：标定页 update（sub_7100465D00）的进入次数。它与上面的
+    // 序列回调是两条独立证据：如果它 > 0 而 calls 一直为 0，说明页面确实在跑，
+    // 但序列回调的挂载地址/调用方式与预期不符（直接 tail-call 不经过 rt_dispatch）。
+    volatile int32_t cal_page_calls;
     volatile int32_t logged;      // 已打印的 [InstallGuide] 行数（上限 240）
 } g_ig;
 static const char *const ig_cb_names[6] = {"Wait", "Start", "LegConSlow", "Explain", "Guide", "Calibration"};
@@ -936,6 +940,97 @@ static void obs_install_guide(Cpu *c) {
     orig(c);
 }
 
+// 《健身环大冒险》适配：腿部静立标定页（LegConSlow 中的 Calibration 阶段）
+// 的逐帧判定探针。main.i64 F5 核对出的完整链路：
+//
+//   sub_7100465D00(page)                 —— 本探针的挂载点，x0 = 页面对象
+//     → sub_7100467540(page)             —— 标定推进
+//       → sub_7100100480(helper = *(page+0xF0))
+//         → sub_71000F2660(manager = *(helper+0x128))  —— 重算 30 帧运动量 manager+0xC
+//         → sub_7100100570(helper)       —— 返回“本帧可采样”，写入 helper+0x120
+//       只有 helper+0x120 != 0 时 page+0x3C0 进度才 +1（目标 page+0x3C4 = 300 帧，
+//       约 5 秒）；连续 60 帧采不到（page+0x3B4 递增到 page+0x3B8）会把进度清零重来。
+//
+// sub_7100100570 的完整条件（不需要再猜）：
+//   helper->mode (+8) 必须是 1 或 2；
+//   mode 1：游戏 30 帧运动量均值 *(float*)(manager+0xC) > 5.0（dock，即
+//           sub_71002B9DB0() == 1）或 10.0（handheld），并且（dock 或 六轴样本
+//           年龄 < 60 帧）。达标后把 20 帧最大转角×0.5 与 30 帧最大倾角
+//           （上限 90°）求均值写进 calOut+0x10..0x1C；
+//   mode 2：阈值在已有基线之上再 +0/10，是第二轮“加量”标定；
+//   mode 3/4/5：直接返回 0（解释/确认阶段，由窗口状态推进）。
+// 它**不检查 Ring-Con 是否握手**，也不要求特定方向或站立动作；只要腿部
+// Joy-Con 让运动量持续超过阈值，就会累计到 300 帧。
+// 因此页面不走时，下面这行日志能直接区分“mode 不在 1/2”“运动量没到阈值”
+// 和“采样其实通过了但窗口/状态机没推进”。
+#define RT_LEGCAL_PAGE_UPDATE 0x7000465D00ull
+
+static GuestFn g_legcal_orig;
+
+// 校验候选 page 指针是否真的是标定页：page+0xF0 是 helper，helper+8 是 mode，
+// helper+0x128 是运动量管理器。页面委托对象调用时 x0 可能是 page+0x140，
+// 所以调用方会再试一次 x0-0x140。
+static int legcal_candidate(uint64_t page, uint64_t *helper_out, uint64_t *manager_out, uint32_t *mode_out) {
+    uint64_t helper = 0, manager = 0;
+    uint32_t mode = 0;
+    if (!page || !ig_u64(page + 0xF0, &helper) || !helper) return 0;
+    if (!ig_u32(helper + 8, &mode) || mode > 8) return 0;
+    if (!ig_u64(helper + 0x128, &manager) || !manager) return 0;
+    if (!plat_mem_readable(manager + 0x0C, 4)) return 0;
+    if (helper_out) *helper_out = helper;
+    if (manager_out) *manager_out = manager;
+    if (mode_out) *mode_out = mode;
+    return 1;
+}
+
+static void obs_leg_calibration(Cpu *c) {
+    GuestFn orig = g_legcal_orig;
+    if (!orig) {
+        char d[128];
+        rt_fatal("hid: [LegCal] probe entered without an original entry (%s)",
+                 rt_guest_name(c->pc, d, sizeof d));
+    }
+    // 页面每帧调用；500 ms 限频，避免逐帧 stderr 拖慢标定帧率。
+    plat_xadd32(&g_ig.cal_page_calls, 1);   // 供 [InstallGuide] 心跳区分“两条观测链”
+    uint64_t now = kern_now_ns();
+    static volatile int64_t next_ns;
+    if (now >= (uint64_t)__atomic_load_n(&next_ns, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&next_ns, (int64_t)(now + 500000000ull), __ATOMIC_RELAXED);
+        uint64_t page = arg_x(c, 0);
+        uint64_t helper = 0, manager = 0;
+        uint32_t mode = 0;
+        int found = legcal_candidate(page, &helper, &manager, &mode);
+        if (!found && page > 0x140) {
+            found = legcal_candidate(page - 0x140, &helper, &manager, &mode);
+            if (found) page -= 0x140;
+        }
+        if (found) {
+            float metric = 0.0f;
+            memcpy(&metric, (const void *)(uintptr_t)(manager + 0x0C), 4);
+            uint8_t can_sample = 0, big_motion = 0;
+            ig_u8(helper + 0x120, &can_sample);   // sub_7100100570 的返回值
+            ig_u8(helper + 0x121, &big_motion);   // 运动量 > 100 时的“大幅动作”标记
+            uint32_t prog = 0, target = 0, fails = 0, fail_max = 0, started = 0;
+            ig_u32(page + 0x3C0, &prog);          // 已计数的可采样帧
+            ig_u32(page + 0x3C4, &target);        // 目标 300
+            ig_u32(page + 0x3B4, &fails);         // 连续失败帧
+            ig_u32(page + 0x3B8, &fail_max);      // 失败上限（60）
+            ig_u32(page + 0x3DC, &started);       // 标定已启动
+            rt_log("[LegCal] page=%#llx helper=%#llx mode=%u metric=%.3f (mode1 needs > %.1f in %s; dock=5.0, "
+                   "handheld=10.0) | can_sample=%u big_motion=%u | progress=%u/%u fails=%u/%u started=%u | "
+                   "seq_state=%u cal_state=%u",
+                   (unsigned long long)page, (unsigned long long)helper, mode, (double)metric,
+                   ov_handheld() ? 10.0 : 5.0, ov_handheld() ? "handheld" : "docked", can_sample, big_motion,
+                   prog, target, fails, fail_max, started, __atomic_load_n(&g_ig.seq_state, __ATOMIC_RELAXED),
+                   __atomic_load_n(&g_ig.cal_state, __ATOMIC_RELAXED));
+        } else {
+            rt_log("[LegCal] entry=%#llx: cannot resolve page/helper/manager (not on the leg calibration page yet)",
+                   (unsigned long long)page);
+        }
+    }
+    orig(c);
+}
+
 // 在 hostfn_seal()（rt_dispatch_init 完成）之后、guest 线程启动之前调用一次。
 // 返回的旧入口保存在 g_ig_orig[] 里，观察者读完字段后转调它。
 void hid_observe_install_guide(void) {
@@ -961,6 +1056,19 @@ void hid_observe_install_guide(void) {
         rt_log("[HLE_INFO] hid: [InstallGuide] state observer installed at %s update (%#llx)", targets[i].name,
                (unsigned long long)targets[i].addr);
     }
+    // 《健身环大冒险》适配：单独挂标定页的逐帧 update（sub_7100465D00）。
+    // 它不由序列状态机直接调用，而是页面对象里的委托函数指针
+    // （构造 sub_7100461230 把 sub_7100465D00 存进 page+0x150），调用方是
+    // “取函数指针再 blr”的间接分支，因此同样能被 rt_dispatch_hook 拦截。
+    // 观察者打印 helper mode、30 帧运动量、可采样标志与 300 帧进度。
+    g_legcal_orig = rt_dispatch_hook(RT_LEGCAL_PAGE_UPDATE, obs_leg_calibration);
+    if (g_legcal_orig)
+        rt_log("[HLE_INFO] hid: [InstallGuide] leg-calibration predicate probe installed at the calibration "
+               "page update (%#llx); it logs helper mode / 30-frame motion metric / can-sample flag / progress",
+               (unsigned long long)RT_LEGCAL_PAGE_UPDATE);
+    else
+        rt_log("[HLE_WARN] hid: [InstallGuide] cannot hook the calibration page update at %#llx: no dispatch "
+               "slot (the page will not print its predicate state)", (unsigned long long)RT_LEGCAL_PAGE_UPDATE);
     rt_log("[HLE_INFO] hid: [InstallGuide] observer ready (%d/6); UI windows: id 1 and id 0x29, state field +0x1C0; "
            "Explain advances only when state1 < 2 and state29 == 3", g_ig_count);
 }
@@ -973,7 +1081,7 @@ static void hid_install_guide_tick(void) {
     static volatile int64_t last_log_ns;
     static uint64_t last_ui1, last_ui29, last_seq;
     static uint32_t last_s1 = 0xFFFFFFFFu, last_s29 = 0xFFFFFFFFu, last_ss = 0xFFFFFFFFu,
-                    last_cs = 0xFFFFFFFFu, last_calls = 0xFFFFFFFFu;
+                    last_cs = 0xFFFFFFFFu, last_calls = 0xFFFFFFFFu, last_cal_calls = 0xFFFFFFFFu;
     uint64_t now = kern_now_ns();
     int64_t n = next_ns;
     if (n && (int64_t)now < n) return;
@@ -987,10 +1095,26 @@ static void hid_install_guide_tick(void) {
     uint32_t ss = __atomic_load_n(&g_ig.seq_state, __ATOMIC_RELAXED);
     uint32_t cs = __atomic_load_n(&g_ig.cal_state, __ATOMIC_RELAXED);
     uint32_t calls = __atomic_load_n(&g_ig.calls, __ATOMIC_RELAXED);
-    if (!have1 && !have29 && !seq && !calls) return;   // 注册表/状态机还没出现：保持安静
+    uint32_t cal_calls = (uint32_t)__atomic_load_n(&g_ig.cal_page_calls, __ATOMIC_RELAXED);
+    if (!have1 && !have29 && !seq && !calls && !cal_calls) {
+        // 《健身环大冒险》适配：以前这里直接 return，日志里只剩“observer ready”，
+        // 无法区分“安装指南还没开始”和“观察器地址/调用方式不对”。现在给一条
+        // 10 秒一次、最多 6 行的低频心跳，下一次运行就能 100% 判断是哪一种。
+        static volatile int64_t idle_next_ns;
+        static volatile int32_t idle_logs;
+        int64_t in = __atomic_load_n(&idle_next_ns, __ATOMIC_RELAXED);
+        if ((int64_t)now >= in && plat_xadd32(&idle_logs, 1) < 6) {
+            __atomic_store_n(&idle_next_ns, (int64_t)now + 10000000000ll, __ATOMIC_RELAXED);
+            rt_log("[InstallGuide] idle: the install-guide sequence has not run yet (ui singletons=%s, seq object=%s, "
+                   "state callbacks=%u, calibration page update=%u); observers are installed at "
+                   "Wait/Start/LegConSlow/Explain/Guide/Calibration, this line repeats every 10 s (max 6)",
+                   have1 || have29 ? "found" : "not found", seq ? "seen" : "not seen", calls, cal_calls);
+        }
+        return;
+    }
 
     int changed = ui1 != last_ui1 || ui29 != last_ui29 || seq != last_seq || s1 != last_s1 || s29 != last_s29 ||
-                  ss != last_ss || cs != last_cs || calls != last_calls;
+                  ss != last_ss || cs != last_cs || calls != last_calls || cal_calls != last_cal_calls;
     int64_t ll = last_log_ns;
     if (!changed && ll && (int64_t)now - ll < 2000000000ll) return;   // 2 s 心跳
     if (plat_xadd32(&g_ig.logged, 1) >= 240) return;                  // 日志上限，避免刷屏
@@ -1002,20 +1126,21 @@ static void hid_install_guide_tick(void) {
     last_ss = ss;
     last_cs = cs;
     last_calls = calls;
+    last_cal_calls = cal_calls;
     last_log_ns = (int64_t)now;
     const char *cb = ig_cb_names[__atomic_load_n(&g_ig.last_cb, __ATOMIC_RELAXED) < 6
                                     ? __atomic_load_n(&g_ig.last_cb, __ATOMIC_RELAXED)
                                     : 0];
     rt_log("[InstallGuide] ui1=%s%#llx state1=%s%d ui29=%s%#llx state29=%s%d | seq=%#llx seq_state=%u cal_state=%u "
            "mode=%u queue=%u flags 172=%u 173=%u skip1185=%u pause1186=%u exit1187=%u shown1188=%u | calls=%u last=%s "
-           "(Explain advances when state1<2 && state29==3)",
+           "cal_page_calls=%u (Explain advances when state1<2 && state29==3)",
            have1 ? "" : "?", (unsigned long long)ui1, have1 ? "" : "?", (int)(int32_t)s1,
            have29 ? "" : "?", (unsigned long long)ui29, have29 ? "" : "?", (int)(int32_t)s29,
            (unsigned long long)seq, ss, cs, __atomic_load_n(&g_ig.mode, __ATOMIC_RELAXED),
            __atomic_load_n(&g_ig.queue, __ATOMIC_RELAXED), __atomic_load_n(&g_ig.f172, __ATOMIC_RELAXED),
            __atomic_load_n(&g_ig.f173, __ATOMIC_RELAXED), __atomic_load_n(&g_ig.f1185, __ATOMIC_RELAXED),
            __atomic_load_n(&g_ig.f1186, __ATOMIC_RELAXED), __atomic_load_n(&g_ig.f1187, __ATOMIC_RELAXED),
-           __atomic_load_n(&g_ig.f1188, __ATOMIC_RELAXED), calls, cb);
+           __atomic_load_n(&g_ig.f1188, __ATOMIC_RELAXED), calls, cb, cal_calls);
 }
 
 static void hid_input_main(void *arg) {
