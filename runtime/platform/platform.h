@@ -80,7 +80,8 @@ static inline void plat_pause(void) {     // spin-wait hint
 uint64_t plat_now_ns(void);               // monotonic, high resolution, arbitrary epoch
 uint64_t plat_counter(void);              // the OS's raw monotonic counter (QPC on Windows), plat_counter_hz per second
 uint64_t plat_counter_hz(void);
-void plat_timer_1ms(void);                // asks the OS for timed waits accurate to 1 ms or better (call before threads)
+void plat_timer_1ms(void);                // raises the OS timer resolution (Windows: timeBeginPeriod(1), then
+                                          // NtSetTimerResolution 0.5 ms where available); call before threads start
 // t * num / den for a fixed num / den without a 128-bit division per call (__udivti3 took 5% of the game's running
 // samples through plat_now_ns and rt_ticks): t * q + (t * f >> 64) with q = num / den and f = (num % den) * 2^64 / den.
 // Monotonic in t and at most one below the exact quotient while t * (num % den) / den fits 64 bits.

@@ -15,6 +15,7 @@
 #include <wctype.h>
 
 #include "platform.h"
+#include "host.h"   // rt_log: the timer-resolution result goes to the runtime log (stderr + logs\xc3.log)
 
 _Static_assert(sizeof(PlatMutex) == sizeof(SRWLOCK), "PlatMutex holds an SRWLOCK");
 _Static_assert(sizeof(PlatCond) == sizeof(CONDITION_VARIABLE), "PlatCond holds a CONDITION_VARIABLE");
@@ -239,8 +240,54 @@ uint64_t plat_counter(void) {
 
 uint64_t plat_counter_hz(void) { return qpc_freq(); }
 
-// The default timer tick is 15.6 ms; a 1 ms wait would cost a full tick.
-void plat_timer_1ms(void) { timeBeginPeriod(1); }
+// ---- system timer resolution
+// 《健身环大冒险》perf（2026-12-02）：XC3_PROFILE 采样显示，进入 3D 主菜单后 99.7% 的线程
+// 采样都落在 ntdll/win32u/KERNELBASE 的 Windows 等待原语里，真正执行 xc3.exe 的样本只有
+// 0.26%——105 ms/帧不是 CPU 算力不够，而是多线程流水线（主线程 ↔ Job worker ↔ 呈现线程）
+// 每次交接都受 Windows 调度与定时器粒度影响。默认系统定时器滴答是 15.625 ms；虽然 main.c
+// 已经按 XC3_TIMER_1MS（默认 1）调用本函数做 timeBeginPeriod(1)，这里再通过 Nt 层把实际
+// 分辨率压到 0.5 ms：
+//   1) timeBeginPeriod(1)：有文档、稳定的 1 ms 路径；
+//   2) ntdll!NtSetTimerResolution(5000, TRUE, &actual)：Nt 层未文档化接口，参数以 100 ns
+//      为单位，5000 = 0.5 ms。大量游戏/模拟器都用它；失败时只保留 timeBeginPeriod(1)，
+//      并把实际拿到的分辨率打进日志，便于确认。
+// 受影响的路径：kernel.c core_take 里 ap_try 的 plat_cond_wait_ms(..., 1) 重试、其它 1 ms
+// 条件变量超时、Sleep(1) 回退；它们不再被 15.6 ms 滴答整拍量化。plat_wait_ns 使用的
+// CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 高分辨率等待计时器不依赖这个全局设置。
+// 退出时恢复：进程结束时 Windows 本就会释放，但显式恢复让同一进程内的再启动/测试更干净。
+typedef LONG(NTAPI *NtSetTimerResolutionFn)(ULONG, BOOLEAN, PULONG);   // NTSTATUS (LONG), DesiredResolution in 100 ns
+static NtSetTimerResolutionFn nt_set_timer_resolution;
+static int timer_raised;
+static ULONG timer_res_100ns;   // 实际分辨率（100 ns 单位；0 = 未知）
+
+static void plat_timer_fini(void) {
+    if (!timer_raised) return;
+    timer_raised = 0;
+    if (nt_set_timer_resolution) {
+        ULONG cur = 0;
+        nt_set_timer_resolution(0, FALSE, &cur);   // SetResolution=FALSE：撤销本进程的请求
+        nt_set_timer_resolution = NULL;
+    }
+    timeEndPeriod(1);
+}
+
+void plat_timer_1ms(void) {
+    if (timer_raised) return;
+    timer_raised = 1;
+    timeBeginPeriod(1);
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    if (nt) nt_set_timer_resolution = (NtSetTimerResolutionFn)(void *)GetProcAddress(nt, "NtSetTimerResolution");
+    ULONG cur = 0;
+    LONG st = nt_set_timer_resolution ? nt_set_timer_resolution(5000, TRUE, &cur) : -1;
+    timer_res_100ns = cur ? cur : (st == 0 ? 5000 : 10000);   // 5000 = 0.5 ms, 10000 = 1 ms
+    if (st == 0)
+        rt_log("[HLE_INFO] timer: system timer resolution raised to %.3f ms (NtSetTimerResolution 0.5 ms requested; "
+               "timeBeginPeriod(1) active)", (double)timer_res_100ns / 10000.0);
+    else
+        rt_log("[HLE_WARN] timer: NtSetTimerResolution(0.5 ms) unavailable/refused (status %#lx); keeping "
+               "timeBeginPeriod(1), actual resolution %.3f ms", (unsigned long)st, (double)timer_res_100ns / 10000.0);
+    atexit(plat_timer_fini);
+}
 
 static PlatScale qpc_ns;   // set before main, so no thread reads it half written
 
@@ -585,12 +632,14 @@ void plat_reexec(void) {
     wchar_t *cmd = _wcsdup(GetCommandLineW());   // CreateProcessW may write its command line
     if (!cmd || !CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
         fprintf(stderr, "FATAL: re-running the process failed (error %lu)\n", GetLastError());
+        plat_timer_fini();
         ExitProcess(70);
     }
     CloseHandle(pi.hThread);
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 70;
     GetExitCodeProcess(pi.hProcess, &code);
+    plat_timer_fini();   // 子进程已结束；恢复本进程的定时器分辨率再退出
     ExitProcess(code);
 }
 
@@ -618,6 +667,7 @@ void plat_aligned_free(void *p) { _aligned_free(p); }
 void plat_exit(int code) {
     fflush(stdout);
     fflush(stderr);
+    plat_timer_fini();   // 恢复 timeBeginPeriod / NtSetTimerResolution（见 plat_timer_1ms 的说明）
     ExitProcess((UINT)code);
 }
 
