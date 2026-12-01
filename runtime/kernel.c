@@ -611,11 +611,17 @@ static void job_unrelax_worker_mask(RtThread *t) {
 // inheritance and the preemption disable without interrupting owners.
 #define AP_FIRST_NS 250000ull   // the waiter spins this long before the first interruption (most waits end sooner)
 #define AP_GAP_NS 1000000ull    // and interrupts the same owner at most this often
+// 《健身环大冒险》perf：first-spin 里每这么多次 pause 主动让出一次宿主 CPU（约 10–20 µs）。
+// 取 2 的幂，循环里用 & (AP_SPIN_YIELD-1) 判断。
+#define AP_SPIN_YIELD 1024u
 static int g_ap = -1, g_ap_int;   // g_ap_int: interrupt owners (XC3_ASYNC_PREEMPT=2: inheritance and disable only)
 static int g_ap_log;              // redirects logged so far (AP_LOG_N)
 #define AP_LOG_N 40
 static uintptr_t g_gen_lo, g_gen_hi;   // host code of the lifted modules: first and last function start
 static uint64_t g_ap_sent, g_ap_taken, g_ap_host, g_ap_pc, g_ap_deferred, g_ap_fail, g_ap_spin_ok;
+// 《健身环大冒险》perf：first-spin 内主动让出宿主 CPU 的次数。写者不在 G 下（自旋期间已解锁），
+// 因此用 relaxed 原子加；600 帧汇总行读取它，用来判断自旋降耗是否生效、以及宿主是否真的超订。
+static uint64_t g_ap_spin_yields;
 // 《健身环大冒险》适配：最近一次被异步抢占重定向的 owner 现场（诊断用，原子写）。
 // ap_try 成功把某个 owner 的 Host RIP 重定向到 kern_ap_stub 时记录线程句柄和该 RIP；
 // job-watchdog 每秒读一次，用于在“task+0x1c=0 但 slot 仍为 f8=3”的停帧里指出
@@ -1159,14 +1165,15 @@ void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns) {
     }
     if (g_ap > 0 && frame && frame % 600 == 0) {   // XC3_ASYNC_PREEMPT counters since the start
         lock();
-        uint64_t v[8] = {g_ap_sent, g_ap_taken, g_ap_host, g_ap_pc, g_ap_deferred, g_ap_fail, g_ap_spin_ok, g_sync36};
+        uint64_t v[9] = {g_ap_sent, g_ap_taken, g_ap_host, g_ap_pc, g_ap_deferred, g_ap_fail, g_ap_spin_ok, g_sync36,
+                         __atomic_load_n(&g_ap_spin_yields, __ATOMIC_RELAXED)};
         unlock();
         rt_log("kernel: frame %llu: asynchronous preemption: %llu interrupted, %llu cores given up there; refused: "
                "%llu in a host call, %llu outside game code, %llu preemption disabled, %llu failed; %llu waits ended "
-               "in the first spin; SVC 0x36 %llu",
+               "in the first spin (%llu host yields); SVC 0x36 %llu",
                (unsigned long long)frame, (unsigned long long)v[0], (unsigned long long)v[1], (unsigned long long)v[2],
                (unsigned long long)v[3], (unsigned long long)v[4], (unsigned long long)v[5], (unsigned long long)v[6],
-               (unsigned long long)v[7]);
+               (unsigned long long)v[8], (unsigned long long)v[7]);
     }
     if (g_diag <= 0) return;
     DgWindow w;
@@ -1430,8 +1437,21 @@ static void core_take(RtThread *t) {
     if (g_diag > 0) t->dg_cls = dg_class0(t);
     if (g_ap_int && t->target && t->cur_core < 0) {   // most waits end within microseconds: spin before interrupting
         uint64_t end = kern_now_ns() + AP_FIRST_NS;
+        unsigned spins = 0;
         unlock();
-        while (__atomic_load_n(&t->cur_core, __ATOMIC_RELAXED) < 0 && kern_now_ns() < end) plat_pause();
+        // 《健身环大冒险》perf：这是 runtime/kernel.c 里唯一的忙等循环（kern_ap_yield 等调用点
+        // 的 core_take 内联副本也走这里）。它最多纯 pause 250 µs；XC3_PROFILE 显示 3D 主菜单下
+        // 进程有约 100 个宿主线程、96.7% 的线程采样都在 ntdll 的等待原语里，宿主核心明显超订。
+        // 持续 pause 会烧掉本该给持核线程的宿主时间片，所以每 AP_SPIN_YIELD 次 pause 调一次
+        // plat_yield()（SwitchToThread）：没有其它就绪线程时立即返回，因此不改变 250 µs 的等待
+        // 预算；核心授予只写 t->cur_core，线程被短暂换下后再回来也能立刻看到，不会丢授予。
+        while (__atomic_load_n(&t->cur_core, __ATOMIC_RELAXED) < 0 && kern_now_ns() < end) {
+            plat_pause();
+            if ((++spins & (AP_SPIN_YIELD - 1)) == 0) {
+                plat_yield();
+                __atomic_add_fetch(&g_ap_spin_yields, 1, __ATOMIC_RELAXED);
+            }
+        }
         lock();
         if (t->cur_core >= 0) g_ap_spin_ok++;
     }
