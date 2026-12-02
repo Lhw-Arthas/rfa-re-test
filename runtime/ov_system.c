@@ -1413,6 +1413,36 @@ void rfa_profile_popup_close(void) {
     plat_xchg32(&rfa_profile_popup_open, 0);
 }
 
+static uint64_t g_rfa_player_cfg_ptr = 0;
+
+uint64_t rfa_get_player_cfg_ptr(void) {
+    return g_rfa_player_cfg_ptr;
+}
+
+static void cache_rfa_player_cfg(Cpu *c) {
+    static uint64_t fn_get_mgr = 0;
+    if (!fn_get_mgr) {
+        fn_get_mgr = ldr_symbol("f_70002b8ae0");
+    }
+    if (!fn_get_mgr) {
+        rt_log("[HLE_WARN] rfa: symbol f_70002b8ae0 not found");
+        return;
+    }
+    // 调用游戏原生函数 f_70002b8ae0() 获取全局设置管理器指针
+    uint64_t mgr = rt_call(c, fn_get_mgr, 0);
+    if (mgr && plat_mem_readable(mgr + 0x28, 8)) {
+        uint64_t cfg = *(uint64_t *)(mgr + 0x28);
+        if (cfg && plat_mem_readable(cfg, 0x1e0)) {
+            g_rfa_player_cfg_ptr = cfg;
+            rt_log("[HLE_INFO] rfa: located player_cfg at %#llx (mgr=%#llx)",
+                   (unsigned long long)cfg, (unsigned long long)mgr);
+            return;
+        }
+    }
+    rt_log("[HLE_WARN] rfa: mgr=%#llx invalid or player_cfg unreadable", (unsigned long long)mgr);
+}
+
+
 // Result OfflineWebSession::Start(nn::os::SystemEventType **outEvent, const ShowOfflineHtmlPageArg &arg)
 static void ov_web_session_start(Cpu *c) {
     uint64_t *out_event = arg_p(c, 1);
@@ -1427,6 +1457,7 @@ static void ov_web_session_start(Cpu *c) {
         *out_event = ev_addr;
     }
 
+    cache_rfa_player_cfg(c);
     plat_xchg32(&rfa_profile_popup_open, 1);
     gfx_present_menu_refresh();
     rt_log("[HLE_INFO] nn::web::OfflineWebSession::Start -> opening ImGui Profile Settings popup");

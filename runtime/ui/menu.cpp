@@ -46,6 +46,7 @@ extern const char rt_game_name[];   // the game version shown, "2.0.0" (tools/bu
 extern const char rt_port_version[];
 int rfa_profile_popup_is_open(void);
 void rfa_profile_popup_close(void);
+uint64_t rfa_get_player_cfg_ptr(void);
 }
 
 // Roboto Medium (Apache-2.0, ui/fonts/LICENSE-Roboto.txt) with Latin and Cyrillic glyphs.
@@ -921,12 +922,7 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
 
 // ==== 《健身环大冒险》个人菜单与运动强度设置弹窗 ====
 static uint64_t get_rfa_player_cfg(void) {
-    if (!plat_mem_readable(0x700227d008ull, 8)) return 0;
-    uint64_t root = *(uint64_t *)0x700227d008ull;
-    if (!root || !plat_mem_readable(root, 8)) return 0;
-    uint64_t mgr = *(uint64_t *)root;
-    if (!mgr || !plat_mem_readable(mgr + 0x28, 8)) return 0;
-    uint64_t cfg = *(uint64_t *)(mgr + 0x28);
+    uint64_t cfg = rfa_get_player_cfg_ptr();
     if (!cfg || !plat_mem_readable(cfg, 0x1e0)) return 0;
     return cfg;
 }
