@@ -36,6 +36,7 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "cfg.h"    // XC3_RINGCON_SQUEEZE_RANGE / XC3_RINGCON_PULL_RANGE 固定行程配置
 #include "host.h"
 #include "input.h"
 #include "ipc.h"   // hid_push_input_sample_now：按键状态变化时立即刷新 guest Npad Lifo
@@ -53,6 +54,10 @@
 #include <setupapi.h>
 #include <hidsdi.h>
 #include <hidpi.h>
+// 《健身环大冒险》适配：gfx_window_handle() 用来判断游戏窗口是否在前台，
+// 保证 F6/F7/F9 校准热键只在游戏窗口聚焦时生效（避免在桌面/其它程序里误触发）。
+// 该头文件本身包含 windows.h，所以必须放在上面的 Windows 头之后。
+#include "input_win.h"
 
 #define JOYCON_VID 0x057Eu
 #define JOYCON_L_PID 0x2006u
@@ -72,9 +77,43 @@
 // 首帧日志仍会同时打印 38 与 39 两组候选值，方便现场复核。
 #define RINGCON_FORCE_OFFSET 39u
 
-// Ring-Con 默认量程：yuzu 的 CalibrationProtocol::GetRingCalibration 在还没有
-// 观察到真实极值时用 ±800 作为初始范围；这里沿用，避免第一次挤压就饱和。
-#define RINGCON_DEFAULT_RANGE 800
+// ---- 《健身环大冒险》实机修复：固定标准行程（2026-12-02 实机反馈） -------------------
+//
+// 实机确认“推压 Ring-Con 一开始有效、之后越来越没反应”的物理根因：
+//   旧实现把“历史上见过的最大/最小原始力值”当作量程两端（ring_min/ring_max 动态
+//   扩张）。玩家只要用力挤压过一次（例如原始增量 5088），满格行程就被永久撑大；
+//   之后正常力度的推压（约 +450）归一化后只剩 450/5088 ≈ 0.09，远低于游戏判定
+//   阈值，表现就是“越玩越推不动”，只有重启（重新锁零点）才恢复。
+// 新方案：行程完全固定，推压（正方向）默认 450、拉伸（负方向）默认 650；任何一次
+// 正常推压都能稳定到达 1.0，不再被历史峰值影响。两个值可以通过环境变量或 xc3.ini
+// 覆盖（cfg_get 会先查环境变量，再查 xc3.ini）：
+//   XC3_RINGCON_SQUEEZE_RANGE = 推压满格行程（相对静止零点的原始力值增量，默认 450）
+//   XC3_RINGCON_PULL_RANGE    = 拉伸满格行程（相对静止零点的原始力值增量，默认 650）
+// 另外提供 F6/F7/F9 三个实时校准热键（见下方热键说明与 ringcon_hotkeys_poll）。
+#define RINGCON_SQUEEZE_RANGE_DEFAULT 450
+#define RINGCON_PULL_RANGE_DEFAULT    650
+#define RINGCON_RANGE_MIN             50     // 允许的最小行程（防止误校准把量程设成 0）
+#define RINGCON_RANGE_MAX             8000   // 允许的最大行程（原始 s16 力值的合理上限）
+
+// ---- Ring-Con 实时校准热键（仅游戏窗口聚焦时生效；上升沿触发一次） ----
+//
+// 热键冲突核查（Grep 全 runtime，排除 third_party）：
+//   F1  = 游戏内菜单开关（runtime/ui/menu_win.cpp）
+//   F8  = 飞行记录热键（runtime/input_win.c 的 input_flight_key），不能用；
+//   F10 = 性能图层切换（runtime/ui/menu_win.cpp）
+//   F11 = 全屏切换（runtime/gfx_window_win.c）
+//   F6/F7/F9 = 默认键位表（runtime/input_map.c 的 DEFAULT_KEYS）里没有任何绑定，
+//              也没有其它宿主功能使用 —— 因此选作 Ring-Con 校准热键，绝不与现有
+//              快捷键冲突。F2-F5/F12 虽然默认也未绑定，但保留给玩家自定义键位。
+// 说明：input_win.c 的 key_vk 里出现 F6/F7/F9 只是因为它们可以作为“可重映射键位”
+// 出现在键位表里，并不代表有默认游戏绑定或宿主快捷键。
+#define RINGCON_HK_IDLE_ZERO   VK_F6   // 一键静止归零：把当前力值设为新的 idle
+#define RINGCON_HK_SQUEEZE_CAL VK_F7   // 一键推压满格标定：2 秒内采集最大增量
+#define RINGCON_HK_RESET       VK_F9   // 重置校准：idle 重新 2 帧自动锁定，行程恢复默认
+
+// 推压满格标定窗口：按 F7 后 2 秒内采集“相对静止零点的最大增量”。
+#define RINGCON_CAL_PEAK_NS  2000000000ull
+#define RINGCON_CAL_MIN_RISE 150   // 增量低于该值视为“没有真正推压”，不采用
 
 // 《健身环大冒险》适配：Ring-Con 静止零点（idle）的锁定窗口（2026-12-02 实机反馈）。
 // 实机多份日志测得物理 Ring-Con 的静止零点稳定在 2788..2816 左右。
@@ -189,6 +228,11 @@ typedef struct {
     uint64_t noise_seed;
     int noise_logged;
     int other_reply_logs;
+
+    // 《健身环大冒险》适配：F6/F7/F9 校准热键的上升沿状态（只有该手柄自己的
+    // 设备线程访问，不需要加锁）。prev 保存上一帧“按住”状态，用于只在按下瞬间
+    // 触发一次，按住不放不会反复校准。
+    int hk_idle_prev, hk_squeeze_prev, hk_reset_prev;
 } JoyDev;
 
 // 一侧的最新输入快照，受 g_lock 保护。
@@ -200,7 +244,17 @@ typedef struct {
     int ring_ready;                 // 右手柄：Ring-Con 轮询配置成功
     int16_t ring_raw;               // 最近一次原始压力值
     int16_t ring_idle;              // 稳定静止窗口的均值（归一化零点）
-    int16_t ring_min, ring_max;     // 动态跟踪的最小/最大值
+    // 《健身环大冒险》适配：固定标准行程（归一化的分母），不再是历史峰值的 min/max。
+    //   squeeze_range：推压（force > idle）从 0 到满格所需的原始增量，默认 450；
+    //   pull_range   ：拉伸（force < idle）从 0 到满格所需的原始增量，默认 650。
+    // 0 表示尚未初始化（例如刚重连），读取时回退到环境变量/默认值。
+    int32_t squeeze_range, pull_range;
+    // F7 推压满格标定窗口（2 秒）：active=1 时每个样本更新 rise（相对 idle 的正增量），
+    // 截止时间到后取窗口内最大值作为新的 squeeze_range（至少 RINGCON_CAL_MIN_RISE）。
+    int ring_calpeak_active;
+    uint64_t ring_calpeak_deadline_ns;   // 标定窗口的绝对截止时间（kern_now_ns）
+    int ring_calpeak_rise;               // 窗口内见过的最大正增量
+    int ring_raw_seen;                   // 至少收到过一帧真实 Ring-Con 压力值（热键前提）
     // 《健身环大冒险》适配：idle 零点防误锁。旧实现把“第一帧压力值”直接当零点，如果玩家
     // 在第一次采样时正握着/推着健身环，零点就被锁到了施力值上，之后游戏的推压方向/幅度
     // 全部错位（实机表现：首次启动推压无反应，重启后玩家手松开了就正常）。
@@ -226,6 +280,155 @@ static volatile int32_t g_logged_pair, g_logged_pair_ring;
 
 static const char *side_name(int side) { return side == RINGCON_SIDE_LEFT ? "Left" : "Right"; }
 static uint16_t side_pid(int side) { return side == RINGCON_SIDE_LEFT ? JOYCON_L_PID : JOYCON_R_PID; }
+
+// ---- 《健身环大冒险》固定行程配置 ----------------------------------------------------
+// 进程级默认行程：启动时从 cfg_get 读取一次（环境变量优先，其次 xc3.ini），
+// 之后作为“未单独校准”时的回退值与 F9 重置的目标值。
+static int g_default_squeeze = RINGCON_SQUEEZE_RANGE_DEFAULT;
+static int g_default_pull = RINGCON_PULL_RANGE_DEFAULT;
+static volatile int32_t g_defaults_loaded;   // 保证只读取/打印一次
+static volatile int32_t g_hotkey_hint_logged; // 首次连接成功时只打印一次热键提示
+
+// 解析一个行程环境变量。返回合法的原始力值增量；未设置/解析失败/超出合理范围时
+// 打印警告并回退到默认值，避免手滑把量程设成 0 或负数导致归一化异常。
+static int ringcon_range_env(const char *name, int def) {
+    const char *s = cfg_get(name);
+    if (!s || !*s) return def;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end || v < RINGCON_RANGE_MIN || v > RINGCON_RANGE_MAX) {
+        rt_log("[HLE_WARN] ringcon-hid: %s=%s is not an integer in %d..%d; using default %d",
+               name, s, RINGCON_RANGE_MIN, RINGCON_RANGE_MAX, def);
+        return def;
+    }
+    return (int)v;
+}
+
+// 读取固定行程配置（只在启动时执行一次）。日志里会打印最终生效的两个行程，
+// 实机上可以直接核对是不是 450 / 650 或玩家自定义的值。
+static void ringcon_defaults_load(void) {
+    if (plat_xchg32(&g_defaults_loaded, 1)) return;
+    g_default_squeeze = ringcon_range_env("XC3_RINGCON_SQUEEZE_RANGE", RINGCON_SQUEEZE_RANGE_DEFAULT);
+    g_default_pull = ringcon_range_env("XC3_RINGCON_PULL_RANGE", RINGCON_PULL_RANGE_DEFAULT);
+    rt_log("[HLE_INFO] ringcon-hid: Ring-Con fixed travel: squeeze +%d (push), pull -%d (stretch) "
+           "(override with XC3_RINGCON_SQUEEZE_RANGE / XC3_RINGCON_PULL_RANGE; "
+           "no historical peak expansion)", g_default_squeeze, g_default_pull);
+}
+
+// 首次检测到 Ring-Con 时打印最终绑定的（零冲突）校准热键提示。
+// 只在游戏窗口位于前台时生效；F6/F7/F9 均未被宿主菜单/全屏/飞行记录等快捷键占用。
+static void ringcon_log_hotkey_hint(void) {
+    if (plat_xchg32(&g_hotkey_hint_logged, 1)) return;
+    rt_log("[HLE_INFO] ringcon-hid: Ring-Con calibration hotkeys (only while the game window is focused): "
+           "F6 = take the current force as the idle zero, F7 = squeeze fully within 2 s to set the "
+           "full-scale squeeze travel, F9 = reset calibration (idle re-locks automatically; travel %d/%d)",
+           g_default_squeeze, g_default_pull);
+}
+
+// 读取“游戏窗口在前台时”某个虚拟键是否按住。
+// GetForegroundWindow 与 gfx_window_handle 的比较与 input_win.c 的 input_flight_key 一致：
+// 只有本程序窗口拥有焦点时热键才生效，避免玩家在桌面或其它程序里按 F6/F7/F9 误校准。
+static int ringcon_hotkey_down(HWND w, int vk) {
+    if (!w || w != GetForegroundWindow()) return 0;
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;   // bit 15：当前是否按下
+}
+
+// F6/F7/F9 校准热键轮询：只在右手柄的设备线程里调用（handle_report 每收到一帧 0x30
+// 报告调用一次，约 60 Hz），因此不需要额外的线程。
+//
+//   F6 一键静止归零：把当前原始力值立即设为新的静止零点 ring_idle，并强制
+//      ring_valid = 1（跳过 2 帧自动锁定）。适合“连接瞬间手扶着健身环导致零点锁偏”
+//      的场景：玩家松手后按一下 F6 即可立即纠正。
+//   F7 一键推压满格标定：开启 2 秒峰值窗口，采集玩家接下来正常推压的相对增量，
+//      窗口结束后取最大值（至少 150）作为新的 squeeze_range。玩家只要正常推压一次
+//      就能让满格行程贴合自己的力度，不再依赖出厂假设的 450。
+//   F9 重置校准：零点重新进入 2 帧自动锁定流程，推压/拉伸行程恢复默认 450/650。
+//
+// 三个动作都是上升沿触发（按住不放只执行一次），日志打印在校准结果之后，
+// 便于实机运行时通过最后一行日志确认热键确实被接收。
+static void ringcon_hotkeys_poll(JoyDev *d) {
+    if (!d || d->side != RINGCON_SIDE_RIGHT) return;   // 只由右手柄（Ring-Con）线程处理
+
+    HWND w = gfx_window_handle();
+    int k_idle = ringcon_hotkey_down(w, RINGCON_HK_IDLE_ZERO);
+    int k_sq = ringcon_hotkey_down(w, RINGCON_HK_SQUEEZE_CAL);
+    int k_rst = ringcon_hotkey_down(w, RINGCON_HK_RESET);
+    int e_idle = k_idle && !d->hk_idle_prev;      // 上升沿：上一帧没按、这一帧按下
+    int e_sq = k_sq && !d->hk_squeeze_prev;
+    int e_rst = k_rst && !d->hk_reset_prev;
+    d->hk_idle_prev = k_idle;
+    d->hk_squeeze_prev = k_sq;
+    d->hk_reset_prev = k_rst;
+    if (!e_idle && !e_sq && !e_rst) return;
+
+    int warn_no_raw = 0;      // F6/F7：还没有收到过真实压力值
+    int warn_no_idle = 0;     // F7：还没有静止零点
+    int16_t idle_zero = 0;    // F6 执行后的新零点（日志用）
+    int32_t reset_sq = 0, reset_pull = 0;   // F9 执行后的默认行程（日志用）
+    const uint64_t now = kern_now_ns();
+
+    plat_mutex_lock(&g_lock);
+    SideState *st = &g_side[RINGCON_SIDE_RIGHT];
+    if (e_idle) {
+        if (st->ring_raw_seen) {
+            st->ring_idle = st->ring_raw;
+            st->ring_valid = 1;             // 立即生效，不再等 2 帧自动锁定
+            st->ring_cal_n = 0;             // 清空自动锁定窗口状态
+            st->ring_cal_pos = 0;
+            st->ring_cal_logs = 0;
+            st->ring_calpeak_active = 0;    // 零点变了，正在进行的推压标定作废
+            idle_zero = st->ring_raw;
+        } else {
+            warn_no_raw = 1;
+        }
+    }
+    if (e_sq) {
+        if (!st->ring_raw_seen)
+            warn_no_raw = 1;
+        else if (!st->ring_valid)
+            warn_no_idle = 1;
+        else {
+            st->ring_calpeak_active = 1;
+            st->ring_calpeak_deadline_ns = now + RINGCON_CAL_PEAK_NS;
+            st->ring_calpeak_rise = 0;
+        }
+    }
+    if (e_rst) {
+        // 重新触发 2 帧自动锁定：invalid + 清空候选缓冲/计数。
+        st->ring_valid = 0;
+        st->ring_cal_n = 0;
+        st->ring_cal_pos = 0;
+        st->ring_cal_logs = 0;
+        st->ring_calpeak_active = 0;
+        st->squeeze_range = g_default_squeeze;
+        st->pull_range = g_default_pull;
+        reset_sq = st->squeeze_range;
+        reset_pull = st->pull_range;
+    }
+    plat_mutex_unlock(&g_lock);
+
+    if (e_idle) {
+        if (warn_no_raw)
+            rt_log("[HLE_WARN] ringcon-hid: F6 idle-zero ignored: no Ring-Con force sample has arrived yet "
+                   "(is the Ring-Con attached and polling active?)");
+        else
+            rt_log("[HLE_INFO] ringcon-hid: [F6] calibrated idle zero = %d", (int)idle_zero);
+    }
+    if (e_sq) {
+        if (warn_no_raw)
+            rt_log("[HLE_WARN] ringcon-hid: F7 squeeze calibration ignored: no Ring-Con force sample has arrived yet");
+        else if (warn_no_idle)
+            rt_log("[HLE_WARN] ringcon-hid: F7 squeeze calibration needs an idle zero first; "
+                   "release the ring and press F6, then press F7 again");
+        else
+            rt_log("[HLE_INFO] ringcon-hid: [F7] squeeze calibration started: squeeze the Ring-Con fully "
+                   "within 2.0 s (need a rise of at least %d over idle)", RINGCON_CAL_MIN_RISE);
+    }
+    if (e_rst)
+        rt_log("[HLE_INFO] ringcon-hid: [F9] reset Ring-Con calibration to defaults "
+               "(idle re-locks from the next 2 quiet frames; squeeze=%d pull=%d)", (int)reset_sq,
+               (int)reset_pull);
+}
 
 // 0x30 报告解析（定义在文件后面）。send_sub_n / pump_reports 在等待子命令回复、
 // 等待 MCU 稳定的窗口里也要把收到的 0x30 按键/六轴/压力报告正常发布出去，
@@ -682,9 +885,11 @@ static int joy_init(JoyDev *d) {
 
     if (d->side == RINGCON_SIDE_RIGHT) {
         d->ring_enabled = ring_setup(d);
-        if (d->ring_enabled)
+        if (d->ring_enabled) {
             rt_log("[HLE_INFO] ringcon-hid: Ring-Con detected on the right Joy-Con (MCU polling enabled)");
-        else
+            // 首次连接成功：打印最终绑定的热键（只打印一次，F6/F7/F9 与现有快捷键无冲突）。
+            ringcon_log_hotkey_hint();
+        } else
             rt_log("[HLE_WARN] ringcon-hid: right Joy-Con is up, but no Ring-Con answered on the external bus; "
                    "will retry every 1 s");
     }
@@ -1101,9 +1306,12 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
     }
 
     int first_ring = 0;
+    int first_sq = 0, first_pull = 0;
     int ring_moved = 0;
     int16_t idle = 0;
     int cal_wait = 0, cal_lo = 0, cal_hi = 0;
+    // F7 推压满格标定窗口的结束标志（锁内计算，解锁后再打印日志，避免持锁写日志）。
+    int calpeak_done = 0, calpeak_rise = 0, calpeak_kept = 0;
 
     plat_mutex_lock(&g_lock);
     SideState *st = &g_side[d->side];
@@ -1114,6 +1322,7 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
     st->stick_y = sy;
     st->reports++;
     if (ring_now) {
+        st->ring_raw_seen = 1;   // 热键校准的前提：至少收到过一帧真实压力值
         if (!st->ring_valid) {
             // 《健身环大冒险》适配：idle 零点防误锁（常量说明见文件顶部的 RINGCON_IDLE_*）。
             // 只要最近 2 帧原始压力值都落在 RINGCON_IDLE_MIN..RINGCON_IDLE_MAX、且两帧差值
@@ -1132,12 +1341,14 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
                 }
                 if (hi - lo < RINGCON_IDLE_SPREAD && lo >= RINGCON_IDLE_MIN && hi <= RINGCON_IDLE_MAX) {
                     int base = (sum + RINGCON_IDLE_LOCK_FRAMES / 2) / RINGCON_IDLE_LOCK_FRAMES;   // 两帧均值（四舍五入）
-                    int32_t vlo = base - RINGCON_DEFAULT_RANGE;
-                    int32_t vhi = base + RINGCON_DEFAULT_RANGE;
                     st->ring_valid = 1;
                     st->ring_idle = (int16_t)base;
-                    st->ring_min = (int16_t)(vlo < -32768 ? -32768 : vlo);
-                    st->ring_max = (int16_t)(vhi > 32767 ? 32767 : vhi);
+                    // 《健身环大冒险》适配：固定标准行程。零点锁定时只补默认值（450/650），
+                    // 绝不再按历史峰值扩大量程 —— 这是“推压一开始有效、之后越来越没反应”的根因。
+                    if (st->squeeze_range <= 0) st->squeeze_range = g_default_squeeze;
+                    if (st->pull_range <= 0) st->pull_range = g_default_pull;
+                    first_sq = (int)st->squeeze_range;
+                    first_pull = (int)st->pull_range;
                     first_ring = 1;
                 } else if (st->ring_cal_logs < 4) {
                     // 限流诊断：说明是“抖动太大”还是“不在静止区间”。等待期间不发布力度，
@@ -1146,9 +1357,30 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
                     cal_wait = 1, cal_lo = lo, cal_hi = hi;
                 }
             }
-        } else {
-            if (force < st->ring_min) st->ring_min = force;
-            if (force > st->ring_max) st->ring_max = force;
+        }
+        // F7 推压满格标定窗口：ring_valid 时持续记录“相对 idle 的最大正增量”，
+        // 2 秒截止后取窗口峰值作为新的 squeeze_range（至少 150、至多 8000）。
+        // 这里不再跟踪任何历史 min/max，旧实现的“峰值撑大量程”逻辑已彻底移除。
+        if (st->ring_calpeak_active) {
+            if (!st->ring_valid) {
+                st->ring_calpeak_active = 0;   // 零点被 F6/F9 重置：本次标定作废
+            } else {
+                int rise = (int)force - (int)st->ring_idle;
+                if (rise > st->ring_calpeak_rise) st->ring_calpeak_rise = rise;
+                if (now >= st->ring_calpeak_deadline_ns) {
+                    st->ring_calpeak_active = 0;
+                    calpeak_done = 1;
+                    calpeak_rise = st->ring_calpeak_rise;
+                    if (calpeak_rise >= RINGCON_CAL_MIN_RISE) {
+                        // 上限保护：原始 s16 增量再大也不把整个行程撑到离谱的值。
+                        int adopt = calpeak_rise > RINGCON_RANGE_MAX ? RINGCON_RANGE_MAX : calpeak_rise;
+                        st->squeeze_range = adopt;
+                        calpeak_kept = adopt;
+                    } else {
+                        calpeak_kept = st->squeeze_range > 0 ? (int)st->squeeze_range : g_default_squeeze;
+                    }
+                }
+            }
         }
         st->ring_raw = force;
         idle = st->ring_idle;
@@ -1156,6 +1388,11 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
     }
     st->ring_ready = d->ring_enabled;
     plat_mutex_unlock(&g_lock);
+
+    // 《健身环大冒险》适配：右手柄线程每个 0x30 报告轮询一次 F6/F7/F9 校准热键
+    // （约 60 Hz，上升沿触发；只有游戏窗口聚焦时生效）。放在解锁之后调用：热键处理
+    // 内部会自己加 g_lock，也保证它读取的是本帧刚写入的 ring_raw。
+    ringcon_hotkeys_poll(d);
 
     if (!d->logged_first_report) {
         d->logged_first_report = 1;
@@ -1171,8 +1408,19 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
                d->side == RINGCON_SIDE_RIGHT ? cand39 : 0);
     }
     if (first_ring)
-        rt_log("[HLE_INFO] ringcon-hid: Ring-Con idle force=%d (range starts at ±%d); squeeze/pull now registers",
-               idle, RINGCON_DEFAULT_RANGE);
+        rt_log("[HLE_INFO] ringcon-hid: Ring-Con idle force=%d; fixed travel squeeze +%d / pull -%d "
+               "(no peak expansion; F6 zero / F7 squeeze calibration / F9 reset)", (int)idle,
+               first_sq, first_pull);
+    // F7 标定窗口结束：打印最终采用的行程，实机上可以通过这一行确认标定是否成功。
+    if (calpeak_done) {
+        if (calpeak_rise >= RINGCON_CAL_MIN_RISE)
+            rt_log("[HLE_INFO] ringcon-hid: [F7] calibrated squeeze range = %d "
+                   "(peak rise over idle = %d; full squeeze now reaches 1.0)", calpeak_kept,
+                   calpeak_rise);
+        else
+            rt_log("[HLE_WARN] ringcon-hid: [F7] squeeze calibration got only %d (need >= %d); "
+                   "keeping squeeze range %d", calpeak_rise, RINGCON_CAL_MIN_RISE, calpeak_kept);
+    }
     if (cal_wait)
         rt_log("[HLE_INFO] ringcon-hid: Ring-Con idle zero not locked yet: last 2 raw samples %d..%d "
                "(need %d..%d with spread < %d); let the ring rest", cal_lo, cal_hi,
@@ -1300,6 +1548,8 @@ static void device_thread(void *arg) {
                 if (ring_setup(d)) {
                     d->ring_enabled = 1;
                     rt_log("[HLE_INFO] ringcon-hid: Ring-Con detected on the right Joy-Con (MCU polling enabled)");
+                    // 晚插入/热插拔场景同样补一次热键提示（内部原子标志保证只打印一次）。
+                    ringcon_log_hotkey_hint();
                     plat_mutex_lock(&g_lock);
                     g_side[RINGCON_SIDE_RIGHT].ring_ready = 1;
                     int left = g_side[RINGCON_SIDE_LEFT].connected;
@@ -1343,6 +1593,8 @@ static void device_thread(void *arg) {
 // ---- 对外接口（Windows） ----------------------------------------------------------------
 static void start_once(void *arg) {
     (void)arg;
+    // 先读取固定行程配置（环境变量/xc3.ini），保证两个设备线程启动时默认值已就绪。
+    ringcon_defaults_load();
     // 左右各一个独立融合器：腿部（左）和 Ring-Con（右）的姿态互不影响。
     g_motion[RINGCON_SIDE_LEFT] = motion_new();
     g_motion[RINGCON_SIDE_RIGHT] = motion_new();
@@ -1386,13 +1638,22 @@ int ringcon_hid_force(int16_t *raw, float *normalized) {
         ok = 1;
         if (raw) *raw = st->ring_raw;
         if (normalized) {
+            // 《健身环大冒险》适配：固定标准行程归一化（不再使用历史峰值量程）。
+            //   v > 0（推压）：除以 squeeze_range（默认 450，或 F7 校准值）
+            //   v < 0（拉伸）：除以 pull_range（默认 650）
+            // 结果严格钳位到 [-1, 1]；行程为 0/未初始化时回退到编译期默认值，
+            // 杜绝除零，也杜绝“用力挤过一次后正常推压只剩 0.1”的旧问题。
             int32_t v = (int32_t)st->ring_raw - (int32_t)st->ring_idle;
             float f = 0.0f;
             if (v > 0) {
-                int32_t range = st->ring_max > st->ring_idle ? st->ring_max - st->ring_idle : 1;
+                int32_t range = st->squeeze_range > 0 ? st->squeeze_range
+                                                      : (g_default_squeeze > 0 ? g_default_squeeze
+                                                                               : RINGCON_SQUEEZE_RANGE_DEFAULT);
                 f = (float)v / (float)range;
             } else if (v < 0) {
-                int32_t range = st->ring_idle > st->ring_min ? st->ring_idle - st->ring_min : 1;
+                int32_t range = st->pull_range > 0 ? st->pull_range
+                                                   : (g_default_pull > 0 ? g_default_pull
+                                                                         : RINGCON_PULL_RANGE_DEFAULT);
                 f = (float)v / (float)range;
             }
             if (f > 1.0f) f = 1.0f;

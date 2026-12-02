@@ -31,6 +31,23 @@
 #include "platform/platform.h"
 #include "ringcon_hid.h"   // 原装蓝牙 Ring-Con 的实时压力值
 
+// 《健身环大冒险》适配：键盘辅助双保险（空格 = 满格推压 / PageUp = 满格拉伸）。
+// 只在 Windows 构建启用；其它平台保持“物理 Ring-Con 或静态 idle”的原有行为。
+// Windows 头文件放在项目头之后，避免 min/max 宏污染项目代码。
+#if defined(_WIN32)
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include "input_win.h"   // gfx_window_handle：判断游戏窗口是否在前台
+#endif
+
 // 《健身环大冒险》适配：高频手柄诊断默认关闭，只有 XC3_HID_DIAG=1（环境变量或 xc3.ini
 // 的同名键）才输出。hidbus 的轮询写入线程每秒都会检查一次 diag，格式化一整行 11 槽位
 // 环形缓冲会让这个 125 Hz 线程多做一次字符串/整数格式化并写日志；设备连接/错误等
@@ -377,10 +394,65 @@ static void make_ringcon_reply(HidbusSlot *slot) {
 // Enable 时先填满 0..9 号条目（sampling_number 1..10，latest_entry=9），保证客户端
 // 第一次读取就是完整合法的历史缓冲；之后由 8 ms 后台线程持续追加真实 Ring-Con 力度。
 //
+// ---- 键盘辅助双保险（《健身环大冒险》适配，用户要求保留） --------------------------
+//
+// 即使物理 Ring-Con 没连上、或者现场校准失败，玩家仍然可以完成需要推压/拉伸的
+// 动作（例如 3D 主菜单前的“推压进入”）：
+//   Space  （VK_SPACE）按住 -> RingConData.data 直接写满格推压 3500
+//   PageUp （VK_PRIOR）按住 -> RingConData.data 直接写满格拉伸 1100
+// 只有在游戏窗口位于前台时生效（与 input_win.c 的 input_flight_key 相同的判定），
+// 否则保持实时物理 Ring-Con 的校准后力值。两个数值是 RingConData 的原始轴：
+// 静止 2280，3500 相当于 +1220（远高于游戏判定阈值），1100 相当于 -1180。
+#define RINGCON_KB_SQUEEZE_VALUE 3500
+#define RINGCON_KB_PULL_VALUE    1100
+
+// 0 = 无键盘覆盖，1 = 满格推压，2 = 满格拉伸；只在状态跃迁时打印日志，
+// 避免 8 ms 轮询线程刷屏（通过 plat_xchg32 原子交换并比较旧值）。
+static volatile int32_t g_kb_override;
+
+static int ringcon_keyboard_override(int16_t *out) {
+#if defined(_WIN32)
+    HWND w = gfx_window_handle();
+    int mode = 0;
+    if (w && w == GetForegroundWindow()) {
+        // 两个键同时按住时推压优先；GetAsyncKeyState bit 15 = 当前按下。
+        if (GetAsyncKeyState(VK_SPACE) & 0x8000)
+            mode = 1;
+        else if (GetAsyncKeyState(VK_PRIOR) & 0x8000)
+            mode = 2;
+    }
+    int32_t prev = plat_xchg32(&g_kb_override, mode);
+    if (mode != prev) {
+        if (mode == 1)
+            rt_log("[HLE_INFO] hidbus: keyboard Ring-Con override: Space held -> full squeeze "
+                   "(RingConData=%d)", RINGCON_KB_SQUEEZE_VALUE);
+        else if (mode == 2)
+            rt_log("[HLE_INFO] hidbus: keyboard Ring-Con override: PageUp held -> full stretch "
+                   "(RingConData=%d)", RINGCON_KB_PULL_VALUE);
+        else
+            rt_log("[HLE_INFO] hidbus: keyboard Ring-Con override released; back to the native "
+                   "calibrated force");
+    }
+    if (mode == 1) {
+        if (out) *out = RINGCON_KB_SQUEEZE_VALUE;
+        return 1;
+    }
+    if (mode == 2) {
+        if (out) *out = RINGCON_KB_PULL_VALUE;
+        return 1;
+    }
+    return 0;
+#else
+    (void)out;
+    return 0;
+#endif
+}
+
 // 读取当前 Ring-Con 力度并映射到设备原始值轴：
 //   normalized -1..1 -> idle(2280) ± range(2500)。
 // 没有物理 Ring-Con（还没连上/拔掉）时返回 idle 值，保证游戏每 8 ms 仍能拿到
 // sampling_number 递增的合法样本（否则 SDK 会以为轮询停了）。
+// 键盘覆盖（空格/PageUp）优先级最高：命中时直接返回 3500 / 1100。
 static int16_t ringcon_poll_value(int16_t *raw_out, float *norm_out, int *have_out) {
     int16_t raw = 0;
     float norm = 0.0f;
@@ -388,6 +460,9 @@ static int16_t ringcon_poll_value(int16_t *raw_out, float *norm_out, int *have_o
     if (raw_out) *raw_out = raw;
     if (norm_out) *norm_out = norm;
     if (have_out) *have_out = have;
+
+    int16_t kb = 0;
+    if (ringcon_keyboard_override(&kb)) return kb;
 
     int32_t v = RINGCON_IDLE_VALUE;
     if (have) {
