@@ -57,11 +57,18 @@ void ringcon_hid_merge_side(int side, uint64_t host_buttons, int32_t host_x, int
                             uint64_t *buttons, int32_t *x, int32_t *y);
 
 // Ring-Con 压力值（仅右手柄）。
-//   raw        ：Input Report 0x30 里的原始有符号 16 位压力值（report[38..39]）；
-//   normalized ：以首次读到的静止值为 0、动态跟踪的最小/最大值为两端，归一到 -1..1。
+//   raw        ：Input Report 0x30 里的原始有符号 16 位压力值（report[39..40]）；
+//   normalized ：以静止零点为 0，推压按 squeeze_range（默认 1500）、拉伸按
+//                pull_range（默认 1800）归一到 -1..1。
 // 返回 1 表示右手柄在线且已识别到 Ring-Con；0 表示没有物理数据（调用方应回退到
 // 静态 idle 值 2280，保证游戏轮询不会因为没有样本而停住）。
 int ringcon_hid_force(int16_t *raw, float *normalized);
+
+// 《健身环大冒险》适配：HD 震动。游戏送来的两个频带（幅度 0..1，频率 Hz）由
+// 原生驱动编码成 Joy-Con 的 4 字节震动块，通过输出报告 0x10 发送；ms 为保持时间
+// （游戏每帧刷新，停止刷新后到期自动回中性）。side：0 左 / 1 右 / -1 两侧。
+// 非 Windows 平台为空实现，震动仍由 SDL 手柄路径负责。
+void ringcon_hid_rumble(int side, float amp_low, float freq_low, float amp_high, float freq_high, uint32_t ms);
 
 // 取一侧的六轴样本（newest first），语义与 motion_read() 相同：
 // 返回写入 out 的条数，0 表示该侧没有新的物理样本（调用方回退到全局 MotionFusion）。

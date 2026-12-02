@@ -2090,6 +2090,13 @@ static int dbg_readable(uint64_t a, uint64_t n) {
     return ok;
 }
 
+// 《健身环大冒险》适配：带缓存的 Guest 可读性检查，供其它模块的热诊断使用
+// （ipc_hid.c 的 InstallGuide/控制器观察者）。语义与 plat_mem_readable 相同，
+// 但命中每线程可读区间缓存时零系统调用。教程场景里观察者每帧被调用两次、
+// 每次检查约 20 个字段；未缓存的 VirtualQuery 在慢状态下会变成每帧十几毫秒。
+// 声明在 host.h。
+int kern_readable_cached(uint64_t a, uint64_t n) { return dbg_readable(a, n); }
+
 static int dbg_u32(uint64_t a, uint32_t *out) {
     if (!dbg_readable(a, 4)) return 0;
     *out = __atomic_load_n((const uint32_t *)(uintptr_t)a, __ATOMIC_RELAXED);

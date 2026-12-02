@@ -619,6 +619,11 @@ static void play(int side, const VibrationValue *v) {
     vib_at[side] = now;
     rumble_update(now);
     plat_mutex_unlock(&vib_lock);
+    // 《健身环大冒险》适配：同一组 VibrationValue 也交给原生蓝牙 Joy-Con 的 HD 震动
+    // 编码器。ringcon_hid 接管 Joy-Con 后 SDL 手柄不存在，input_rumble 走不到；
+    // 幅度都为 0 时发送中性波形停止震动，250 ms 内没有新值也会自动回中性。
+    int vib_on = c.amp_low > 0.001f || c.amp_high > 0.001f;
+    ringcon_hid_rumble(side, c.amp_low, c.freq_low, c.amp_high, c.freq_high, vib_on ? RUMBLE_MS : 0);
 }
 
 // Result detail::InitializeVibrationDevice(const VibrationDeviceHandle &)

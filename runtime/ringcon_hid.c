@@ -84,22 +84,22 @@
 //   扩张）。玩家只要用力挤压过一次（例如原始增量 5088），满格行程就被永久撑大；
 //   之后正常力度的推压（约 +450）归一化后只剩 450/5088 ≈ 0.09，远低于游戏判定
 //   阈值，表现就是“越玩越推不动”，只有重启（重新锁零点）才恢复。
-// 新方案：行程完全固定，推压（正方向）默认 320、拉伸（负方向）默认 650；任何一次
-// 正常推压都能稳定到达 1.0，不再被历史峰值影响。两个值可以通过环境变量或 xc3.ini
-// 覆盖（cfg_get 会先查环境变量，再查 xc3.ini）：
-//   XC3_RINGCON_SQUEEZE_RANGE = 推压满格行程（相对静止零点的原始力值增量，默认 320）
-//   XC3_RINGCON_PULL_RANGE    = 拉伸满格行程（相对静止零点的原始力值增量，默认 650）
+// 新方案：行程完全固定，推压（正方向）与拉伸（负方向）各有一个默认满格增量；
+// 任何一次正常推压都能稳定到达 1.0，不再被历史峰值影响。两个值可以通过环境变量或
+// xc3.ini 覆盖（cfg_get 会先查环境变量，再查 xc3.ini）：
+//   XC3_RINGCON_SQUEEZE_RANGE = 推压满格行程（相对静止零点的原始力值增量）
+//   XC3_RINGCON_PULL_RANGE    = 拉伸满格行程（相对静止零点的原始力值增量）
 // 另外提供 F6/F7/F9 三个实时校准热键（见下方热键说明与 ringcon_hotkeys_poll）。
 //
-// 2026-12-02 实机调整（F5 冷重连后手扶 Ring-Con，idle≈2868）：
-//   默认推压行程从 450 收紧到 320。重连时玩家通常正扶着健身环，2 帧自动归零会把
-//   零点锁在 2868 左右（比平放的 2788 高约 80），此时再做“轻到中等力度”的推压，
-//   原始增量往往只有 +320 上下；旧默认 450 让归一化只到 0.7，游戏判定显得偏“硬”，
-//   要明显加力才能确认。320 让日常力度即可稳定到满格 1.0。
-//   该值仍可用 XC3_RINGCON_SQUEEZE_RANGE 环境变量/xc3.ini 覆盖；玩家也可以按 F7
-//   在实机一键标定自己的满格力度，F9 则恢复到这里的新默认 320/650。
-#define RINGCON_SQUEEZE_RANGE_DEFAULT 320
-#define RINGCON_PULL_RANGE_DEFAULT    650
+// 2026-12-02 第二次实机标定（用户反馈“稍微动一下就判定为推压/拉开，强度直接满”）：
+//   旧默认 320 / 650 明显太小。Ringcon-Driver（ringrunnermg/Ringcon-Driver，读取
+//   同一个 Ring-Con 压力字段的高字节）给出的中性带是 0x08..0x0B、重推 >= 0x11、
+//   重拉 <= 0x03；换算回本驱动的 16 位原始值（idle≈2864）约等于 +1500 / -1800。
+//   现在默认改为 squeeze 1500 / pull 1800：轻碰只有 10~30%，正常推压/拉开
+//   60~100% 才满格。仍可用 XC3_RINGCON_SQUEEZE_RANGE / XC3_RINGCON_PULL_RANGE
+//   或 F7/F9 按个人力度重新标定。
+#define RINGCON_SQUEEZE_RANGE_DEFAULT 1500
+#define RINGCON_PULL_RANGE_DEFAULT    1800
 #define RINGCON_RANGE_MIN             50     // 允许的最小行程（防止误校准把量程设成 0）
 #define RINGCON_RANGE_MAX             8000   // 允许的最大行程（原始 s16 力值的合理上限）
 
@@ -137,17 +137,17 @@
 #define RINGCON_REINIT_COOLDOWN_NS  3000000000ull    // 自动重初始化限流：3 秒
 
 // 《健身环大冒险》适配：Ring-Con 静止零点（idle）的锁定窗口（2026-12-02 实机反馈）。
-// 实机多份日志测得物理 Ring-Con 的静止零点稳定在 2788..2816 左右。
-// 旧实现要求“最近 5 帧原始值极差 < 40、且全部落在 1800..3600”才锁零点：手持健身环时
-// 哪怕只有几十的轻微晃动，5 帧窗口的极差就会超过 40，ring_valid 迟迟不锁定，玩家推压
-// Ring-Con 也无法进入 3D 主菜单。现在改为只要求连续 2 帧（约 33 ms@60 Hz）都落在
-// 2100..3400 的合理静止区间、且两帧差值 < 120，立即锁定两帧均值，做到“秒连、秒推压”。
-// 区间下限 2100 排除“推入未松开”的明显施力值，上限 3400 排除“反向拉伸”的高值；
-// 120 的差值上限足以容忍手持微颤，又能在真的在用力时拒绝锁定（避免把施力值误当成零点）。
-#define RINGCON_IDLE_LOCK_FRAMES 2
-#define RINGCON_IDLE_MIN 2100
-#define RINGCON_IDLE_MAX 3400
-#define RINGCON_IDLE_SPREAD 120
+// 实机多份日志测得物理 Ring-Con 的静止零点稳定在 2788..2868 左右。
+// 2026-12-02 第二次调整：旧窗口 2100..3400 + 2 帧会把“玩家正在推压/拉伸时的值”
+// 误锁成零点（多见于安装后第一次启动：玩家正握着/按着健身环）。零点锁低以后，
+// 松手静止时的 2860 会被当成“满格推压”，标题界面一直显示强度 100、进度不涨，
+// 只能重启才恢复。现在要求连续 4 帧（约 66 ms）都在 2650..3000 的静止窗口内、
+// 极差 < 100：明显推压（>3000）或拉伸（<2650）期间不会锁零点；手持微颤仍能
+// 在几十毫秒内锁定，不影响“秒连、秒推压”。
+#define RINGCON_IDLE_LOCK_FRAMES 4
+#define RINGCON_IDLE_MIN 2650
+#define RINGCON_IDLE_MAX 3000
+#define RINGCON_IDLE_SPREAD 100
 
 // 摇杆死区：与 runtime/input.c 的 STICK_DEAD 一致，避免原装摇杆回中抖动。
 #define RINGCON_STICK_DEAD 2500
@@ -210,6 +210,13 @@ typedef struct {
     HANDLE read_ev, write_ev;       // overlapped 读写事件
     uint16_t in_len, out_len;       // HID 报告的字节长度（含 Report ID）
     uint8_t counter;                // 子命令包计数器（低 4 位循环）
+    // 《健身环大冒险》适配：HD 震动上报状态（只由该手柄自己的设备线程访问）。
+    //   rumble_last_gen  ：上一次发送的震动代次（游戏每次更新震动都会 +1）；
+    //   rumble_last_ns   ：上一次发送录音报告的时间（限制到 60 Hz 左右）；
+    //   rumble_sent_active：1 = 电机正在震动，到期后必须补发一次中性波形让它停下。
+    uint32_t rumble_last_gen;
+    uint64_t rumble_last_ns;
+    int rumble_sent_active;
     uint8_t in_buf[JOYCON_HID_BUF_MAX], out_buf[JOYCON_HID_BUF_MAX];   // 512 字节：>= 64，且容得下 bthhid 报告的较大长度
     DWORD last_error;               // 最近一次失败的 GetLastError（诊断日志用）
     int logged_first_report;
@@ -272,8 +279,8 @@ typedef struct {
     int16_t ring_raw;               // 最近一次原始压力值
     int16_t ring_idle;              // 稳定静止窗口的均值（归一化零点）
     // 《健身环大冒险》适配：固定标准行程（归一化的分母），不再是历史峰值的 min/max。
-    //   squeeze_range：推压（force > idle）从 0 到满格所需的原始增量，默认 320；
-    //   pull_range   ：拉伸（force < idle）从 0 到满格所需的原始增量，默认 650。
+    //   squeeze_range：推压（force > idle）从 0 到满格所需的原始增量，默认 1500；
+    //   pull_range   ：拉伸（force < idle）从 0 到满格所需的原始增量，默认 1800。
     // 0 表示尚未初始化（例如刚重连），读取时回退到环境变量/默认值。
     int32_t squeeze_range, pull_range;
     // F7 推压满格标定窗口（2 秒）：active=1 时每个样本更新 rise（相对 idle 的正增量），
@@ -292,14 +299,23 @@ typedef struct {
     // 《健身环大冒险》适配：idle 零点防误锁。旧实现把“第一帧压力值”直接当零点，如果玩家
     // 在第一次采样时正握着/推着健身环，零点就被锁到了施力值上，之后游戏的推压方向/幅度
     // 全部错位（实机表现：首次启动推压无反应，重启后玩家手松开了就正常）。
-    // 现在要求连续 RINGCON_IDLE_LOCK_FRAMES（2）帧原始值都落在 RINGCON_IDLE_MIN..MAX 的
-    // 合理静止区间且两帧差值 < RINGCON_IDLE_SPREAD，取两帧均值锁零点；实机静止零点约
-    // 2788..2816，手持微颤也能在约 33 ms 内锁定，不会错过“推压进入 3D 主菜单”的输入窗口。
-    int16_t ring_cal[RINGCON_IDLE_LOCK_FRAMES];   // 最近 2 帧候选原始值（环形缓冲）
+    // 现在要求连续 RINGCON_IDLE_LOCK_FRAMES（4）帧原始值都落在 RINGCON_IDLE_MIN..MAX 的
+    // 合理静止区间且极差 < RINGCON_IDLE_SPREAD，取均值锁零点；实机静止零点约
+    // 2788..2868，手持微颤也能在约 66 ms 内锁定，不会错过“推压进入 3D 主菜单”的输入窗口。
+    int16_t ring_cal[RINGCON_IDLE_LOCK_FRAMES];   // 最近 4 帧候选原始值（环形缓冲）
     int ring_cal_n;                 // 已收集帧数（0..RINGCON_IDLE_LOCK_FRAMES）
     int ring_cal_pos;               // 下一次写入位置
     int ring_cal_logs;              // “尚未锁定”诊断日志次数（限流）
     uint32_t reports;               // 收到的 0x30 报告数（诊断）
+    // 《健身环大冒险》适配：HD 震动（Joy-Con 的 0x10 输出报告）。
+    //   rumble_blk        ：该侧当前要发送的 4 字节 HD 震动块（编码后的两个频带）；
+    //   rumble_until_ns   ：震动截止时间（游戏每帧刷新，停止发送后 250 ms 到期）；
+    //   rumble_active     ：1 = 正在震动，0 = 应发送中性波形；
+    //   rumble_gen        ：每次更新 +1，设备线程据此立即发送新值。
+    uint8_t rumble_blk[4];
+    uint64_t rumble_until_ns;
+    int rumble_active;
+    uint32_t rumble_gen;
 } SideState;
 
 static PlatMutex g_lock = PLAT_MUTEX_INIT;
@@ -353,7 +369,7 @@ static int ringcon_range_env(const char *name, int def) {
 }
 
 // 读取固定行程配置（只在启动时执行一次）。日志里会打印最终生效的两个行程，
-// 实机上可以直接核对是不是 320 / 650 或玩家自定义的值。
+// 实机上可以直接核对是不是 1500 / 1800 或玩家自定义的值。
 static void ringcon_defaults_load(void) {
     if (plat_xchg32(&g_defaults_loaded, 1)) return;
     g_default_squeeze = ringcon_range_env("XC3_RINGCON_SQUEEZE_RANGE", RINGCON_SQUEEZE_RANGE_DEFAULT);
@@ -398,7 +414,7 @@ static int ringcon_hotkey_down(HWND w, int vk) {
 //   F7 一键推压满格标定：开启 2 秒峰值窗口，采集玩家接下来正常推压的相对增量，
 //      窗口结束后取最大值（至少 150）作为新的 squeeze_range。玩家只要正常推压一次
 //      就能让满格行程贴合自己的力度，不再依赖默认的 320。
-//   F9 重置校准：零点重新进入 2 帧自动锁定流程，推压/拉伸行程恢复默认 320/650。
+//   F9 重置校准：零点重新进入 4 帧自动锁定流程，推压/拉伸行程恢复默认 1500/1800。
 //
 // 四个动作都是上升沿触发（按住不放只执行一次），日志打印在执行结果之后，
 // 便于实机运行时通过最后一行日志确认热键确实被接收。
@@ -570,6 +586,149 @@ static int dev_write(JoyDev *d, const uint8_t *buf, DWORD len) {
         }
     }
     return (int)wrote;
+}
+
+// ---- 《健身环大冒险》适配：Joy-Con HD 震动（输出报告 0x10） -----------------------------
+//
+// 游戏通过 nn::hid::detail::SendVibrationValues 每帧送来 {低频幅度/频率, 高频幅度/频率}。
+// 原实现只把合并后的马达强度交给 SDL（原生 ringcon_hid 接管 Joy-Con 后 SDL 手柄不存在），
+// 所以蓝牙 Joy-Con 完全不震。这里按任天堂公开逆向资料（dekuNukem/Nintendo_Switch_Reverse_
+// Engineering 的 rumble_data_table.md，MIT）把幅度/频率编码成 Joy-Con 的 4 字节 HD 震动块，
+// 用输出报告 0x10（只带震动、不带子命令）在设备线程里发送；报告里的左右两份数据相同
+// （每只 Joy-Con 只读取自己那一半，与 yuzu 的做法一致）。
+//
+// 4 字节编码：
+//   [0] = 高频频率低 8 位
+//   [1] = 高频幅度码(0..0xC8，偶数) | 高频频率第 9 位
+//   [2] = 低频频率(0x01..0x7F) | 低频幅度码 bit8
+//   [3] = 低频幅度码低 8 位
+// 频率刻度是 32*log2(f/10) 的指数曲线；幅度用 101 级安全表，超过表中最大值
+// （0x80 0x72）可能损伤线性马达，Switch 自己的 HID 库同样限制在这个范围。
+static const uint16_t k_rumble_amp_milli[101] = {
+    0,    10,   12,   14,   17,   20,   24,   28,   33,   40,   47,   56,   67,   80,   95,
+    112,  117,  123,  128,  134,  140,  146,  152,  159,  166,  173,  181,  189,  198,  206,
+    215,  225,  230,  235,  240,  245,  251,  256,  262,  268,  273,  279,  286,  292,  298,
+    305,  311,  318,  325,  332,  340,  347,  355,  362,  370,  378,  387,  395,  404,  413,
+    422,  431,  440,  450,  460,  470,  480,  491,  501,  512,  524,  535,  547,  559,  571,
+    584,  596,  609,  623,  636,  650,  665,  679,  694,  709,  725,  741,  757,  773,  790,
+    808,  825,  843,  862,  881,  900,  920,  940,  960,  981,  1003,
+};
+
+// 幅度 -> 0..100 的等级（安全表里的下标）。表按升序排列，二分即可。
+static int rumble_amp_index(float a) {
+    if (!(a > 0.0f)) return 0;
+    int lo = 0, hi = 100;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (a <= (float)k_rumble_amp_milli[mid] / 1000.0f) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo;
+}
+
+// 高频频率 -> 9 位编码（低字节 + bit8）。范围 81.75..1252.57 Hz。
+static uint16_t rumble_freq_high(float f) {
+    if (!(f > 81.75f)) f = 81.75f;
+    if (f > 1252.57f) f = 1252.57f;
+    int n = (int)lrintf(log2f(f / 10.0f) * 32.0f);
+    int code = (n - 0x60) * 4;
+    if (code < 0) code = 0;
+    if (code > 0x1FC) code = 0x1FC;
+    return (uint16_t)code;
+}
+
+// 低频频率 -> 7 位编码（0x01..0x7F）。范围 40.87..626.28 Hz。
+static uint8_t rumble_freq_low(float f) {
+    if (!(f > 40.87f)) f = 40.87f;
+    if (f > 626.28f) f = 626.28f;
+    int n = (int)lrintf(log2f(f / 10.0f) * 32.0f);
+    int code = n - 0x40;
+    if (code < 1) code = 1;
+    if (code > 0x7F) code = 0x7F;
+    return (uint8_t)code;
+}
+
+// 把两个频带的幅度/频率编码成 4 字节。幅度和超过 1 时按比例缩小（保护马达）。
+static void rumble_encode(float amp_lo, float freq_lo, float amp_hi, float freq_hi, uint8_t out[4]) {
+    float sum = amp_lo + amp_hi;
+    float scale = sum > 1.0f ? 1.0f / sum : 1.0f;
+    int i_hi = rumble_amp_index(amp_hi * scale);
+    int i_lo = rumble_amp_index(amp_lo * scale);
+    uint16_t hf = rumble_freq_high(freq_hi);
+    uint8_t lf = rumble_freq_low(freq_lo);
+    uint8_t ha = (uint8_t)(2 * i_hi);                                          // 0x00..0xC8
+    // 低频幅度码是 16 位“高字节 = 0x80 | 低字节 = 0x40+i/2”的形式（奇数为中间档）：
+    // 0x0040、0x8040、0x0041、0x8041 ... 0x0072。
+    uint16_t la = (uint16_t)((0x40 + i_lo / 2) | ((i_lo & 1) ? 0x8000u : 0u));
+    out[0] = (uint8_t)(hf & 0xFF);
+    out[1] = (uint8_t)(ha | ((hf >> 8) & 0x01));
+    out[2] = (uint8_t)(lf | ((la >> 8) & 0x80));
+    out[3] = (uint8_t)(la & 0xFF);
+}
+
+// 公开接口：游戏线程调用。只把编码后的块和截止时间放进 SideState（受 g_lock 保护），
+// 真正的 HID 写由该手柄自己的设备线程在 rumble_pump 里完成，避免跨线程操作 HID 句柄。
+void ringcon_hid_rumble(int side, float amp_lo, float freq_lo, float amp_hi, float freq_hi, uint32_t ms) {
+    if (!isfinite(amp_lo)) amp_lo = 0.0f;
+    if (!isfinite(freq_lo)) freq_lo = 0.0f;
+    if (!isfinite(amp_hi)) amp_hi = 0.0f;
+    if (!isfinite(freq_hi)) freq_hi = 0.0f;
+    int active = ms > 0 && (amp_lo > 0.001f || amp_hi > 0.001f);
+    uint8_t blk[4] = {0x00, 0x01, 0x40, 0x40};   // 中性波形（0 幅度，160/320 Hz）
+    if (active) rumble_encode(amp_lo, freq_lo, amp_hi, freq_hi, blk);
+    uint64_t until = kern_now_ns() + (uint64_t)ms * 1000000ull;
+    plat_mutex_lock(&g_lock);
+    for (int s = 0; s < 2; s++) {
+        if (side >= 0 && side != s) continue;
+        SideState *st = &g_side[s];
+        memcpy(st->rumble_blk, blk, sizeof blk);
+        st->rumble_until_ns = until;
+        st->rumble_active = active;
+        st->rumble_gen++;
+    }
+    plat_mutex_unlock(&g_lock);
+}
+
+// 设备线程每个 0x30 报告之后调用：游戏值变化（gen 改变）时立即发；持续震动时每
+// 50 ms 补发一次；到期或幅度归零后补发一次中性波形让马达停下。
+static void rumble_pump(JoyDev *d) {
+    if (!d || !d->h) return;
+    uint8_t blk[4];
+    uint64_t until;
+    int active;
+    uint32_t gen;
+    plat_mutex_lock(&g_lock);
+    SideState *st = &g_side[d->side];
+    memcpy(blk, st->rumble_blk, sizeof blk);
+    until = st->rumble_until_ns;
+    active = st->rumble_active;
+    gen = st->rumble_gen;
+    plat_mutex_unlock(&g_lock);
+    uint64_t now = kern_now_ns();
+    if (active && now < until) {
+        if (gen != d->rumble_last_gen || now - d->rumble_last_ns >= 50000000ull) {
+            uint8_t o[JOYCON_HID_BUF_MAX];
+            memset(o, 0, sizeof o);
+            o[0] = 0x10;                                   // Output Report: Rumble only
+            o[1] = (uint8_t)(d->counter++ & 0x0F);
+            memcpy(o + 2, blk, 4);
+            memcpy(o + 6, blk, 4);
+            if (dev_write(d, o, d->out_len) >= 0) {
+                d->rumble_last_gen = gen;
+                d->rumble_last_ns = now;
+                d->rumble_sent_active = 1;
+            }
+        }
+    } else if (d->rumble_sent_active) {
+        static const uint8_t neutral[4] = {0x00, 0x01, 0x40, 0x40};
+        uint8_t o[JOYCON_HID_BUF_MAX];
+        memset(o, 0, sizeof o);
+        o[0] = 0x10;
+        o[1] = (uint8_t)(d->counter++ & 0x0F);
+        memcpy(o + 2, neutral, 4);
+        memcpy(o + 6, neutral, 4);
+        if (dev_write(d, o, d->out_len) >= 0) d->rumble_sent_active = 0;
+    }
 }
 
 // 部分 Windows HID 栈会在报告前面多补一个 0x00（非编号报告的习惯）。Joy-Con 的
@@ -950,6 +1109,13 @@ static int joy_init(JoyDev *d) {
     const uint8_t imu_on = 1;
     if (!send_sub(d, 0x40, &imu_on, 1, rep, sizeof rep))
         rt_log("[HLE_WARN] ringcon-hid: Joy-Con %s: ENABLE_IMU(1) failed; six-axis reads at rest",
+               side_name(d->side));
+
+    // 《健身环大冒险》适配：启用 HD 震动（子命令 0x48 = EnableVibration）。真实 Switch
+    // 的系统层会先打开震动马达；不发送时部分固件会忽略后续的 0x10 震动报告。
+    const uint8_t vib_on = 1;
+    if (!send_sub(d, 0x48, &vib_on, 1, rep, sizeof rep))
+        rt_log("[HLE_WARN] ringcon-hid: Joy-Con %s: ENABLE_VIBRATION failed; HD rumble may stay off",
                side_name(d->side));
 
     load_calibration(d);
@@ -1398,9 +1564,9 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
         st->ring_raw_seen = 1;   // 热键校准的前提：至少收到过一帧真实压力值
         if (!st->ring_valid) {
             // 《健身环大冒险》适配：idle 零点防误锁（常量说明见文件顶部的 RINGCON_IDLE_*）。
-            // 只要最近 2 帧原始压力值都落在 RINGCON_IDLE_MIN..RINGCON_IDLE_MAX、且两帧差值
-            // < RINGCON_IDLE_SPREAD，就把两帧均值锁成零点；否则继续等待（玩家正捏着/推着
-            // 健身环时不会误锁）。实机静止零点约 2788..2816，2 帧（约 33 ms）即可锁定。
+            // 只要最近 4 帧原始压力值都落在 RINGCON_IDLE_MIN..RINGCON_IDLE_MAX、且极差
+            // < RINGCON_IDLE_SPREAD，就把 4 帧均值锁成零点；否则继续等待（玩家正捏着/推着
+            // 健身环时不会误锁）。实机静止零点约 2788..2868，4 帧（约 66 ms）即可锁定。
             st->ring_cal[st->ring_cal_pos] = force;
             st->ring_cal_pos = (st->ring_cal_pos + 1) % RINGCON_IDLE_LOCK_FRAMES;
             if (st->ring_cal_n < RINGCON_IDLE_LOCK_FRAMES) st->ring_cal_n++;
@@ -1413,10 +1579,10 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
                     sum += v;
                 }
                 if (hi - lo < RINGCON_IDLE_SPREAD && lo >= RINGCON_IDLE_MIN && hi <= RINGCON_IDLE_MAX) {
-                    int base = (sum + RINGCON_IDLE_LOCK_FRAMES / 2) / RINGCON_IDLE_LOCK_FRAMES;   // 两帧均值（四舍五入）
+                    int base = (sum + RINGCON_IDLE_LOCK_FRAMES / 2) / RINGCON_IDLE_LOCK_FRAMES;   // 4 帧均值（四舍五入）
                     st->ring_valid = 1;
                     st->ring_idle = (int16_t)base;
-                    // 《健身环大冒险》适配：固定标准行程。零点锁定时只补默认值（320/650），
+                    // 《健身环大冒险》适配：固定标准行程。零点锁定时只补默认值（1500/1800），
                     // 绝不再按历史峰值扩大量程 —— 这是“推压一开始有效、之后越来越没反应”的根因。
                     if (st->squeeze_range <= 0) st->squeeze_range = g_default_squeeze;
                     if (st->pull_range <= 0) st->pull_range = g_default_pull;
@@ -1673,6 +1839,11 @@ static void device_thread(void *arg) {
             }
             d->logged_first_report = 0;
             d->logged_imu = 0;          // 重连后重新打印首个 IMU 样本（核对轴/符号）
+            // 《健身环大冒险》适配：新连接的 Joy-Con 可能还保留上一次的震动状态，
+            // 让第一次 rumble_pump 先补发一次中性波形。
+            d->rumble_sent_active = 1;
+            d->rumble_last_gen = 0;
+            d->rumble_last_ns = 0;
             // 重新连接后陀螺仪的静态零偏可能不同（温度/装配差异），必须重新学习；
             // 否则会把上一次手柄的零偏继续减掉，静立标定反而更不稳。
             memset(d->gyro_bias, 0, sizeof d->gyro_bias);
@@ -1758,6 +1929,10 @@ static void device_thread(void *arg) {
         // 热键。F5 因此可以在“MCU 假死且报告停流”的情况下强制关闭/重开 HID 句柄；
         // F6/F7 会按“还没有压力样本”给出警告，F9 仍可重置校准状态。
         else if (side == RINGCON_SIDE_RIGHT) ringcon_hotkeys_poll(d);
+        // 《健身环大冒险》适配：在每个 0x30 报告之后发送 HD 震动。设备线程通常
+        // 60 Hz 循环一次，正好与 Joy-Con 的震动刷新节奏一致；跨线程只传 SideState
+        // 里的 4 字节块和截止时间，HID 写永远由本线程完成。
+        rumble_pump(d);
     }
 }
 
@@ -1810,8 +1985,8 @@ int ringcon_hid_force(int16_t *raw, float *normalized) {
         if (raw) *raw = st->ring_raw;
         if (normalized) {
             // 《健身环大冒险》适配：固定标准行程归一化（不再使用历史峰值量程）。
-            //   v > 0（推压）：除以 squeeze_range（默认 320，或 F7 校准值）
-            //   v < 0（拉伸）：除以 pull_range（默认 650）
+            //   v > 0（推压）：除以 squeeze_range（默认 1500，或 F7 校准值）
+            //   v < 0（拉伸）：除以 pull_range（默认 1800）
             // 结果严格钳位到 [-1, 1]；行程为 0/未初始化时回退到编译期默认值，
             // 杜绝除零，也杜绝“用力挤过一次后正常推压只剩 0.1”的旧问题。
             int32_t v = (int32_t)st->ring_raw - (int32_t)st->ring_idle;
@@ -1900,6 +2075,16 @@ int ringcon_hid_motion_read(int side, MotionState *out, int max, uint64_t now_ns
 void ringcon_hid_motion_restart(int side) { (void)side; }
 
 int ringcon_hid_any_connected(void) { return 0; }
+
+// 非 Windows：没有原生 HID 通道，震动继续由 SDL 手柄路径处理。
+void ringcon_hid_rumble(int side, float amp_lo, float freq_lo, float amp_hi, float freq_hi, uint32_t ms) {
+    (void)side;
+    (void)amp_lo;
+    (void)freq_lo;
+    (void)amp_hi;
+    (void)freq_hi;
+    (void)ms;
+}
 
 #endif   // _WIN32
 

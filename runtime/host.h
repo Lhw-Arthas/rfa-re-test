@@ -260,6 +260,7 @@ extern int kern_host_track;
 static inline int *kern_host_depth(void *thread) { return (int *)thread + 1; }
 void kern_host_left(void *thread);                         // back at depth 0 with a preempt request pending
 int kern_is_main_thread(void);                             // 《健身环大冒险》perf 诊断：当前宿主线程是否在执行 Guest 主线程 0x1001
+int kern_readable_cached(uint64_t a, uint64_t n);          // 《健身环大冒险》：带每线程缓存的 Guest 可读性检查（热诊断用）
 int kern_core_diag_on(void);                               // XC3_CORE_DIAG
 void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns);   // perf_present, every present (also logs the
                                                            // asynchronous preemption counters)

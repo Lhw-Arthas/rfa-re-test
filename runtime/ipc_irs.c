@@ -216,7 +216,25 @@ void irs_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
                idx, sample);
         return;
     }
-    case 310:   // RunTeraPluginProcessor
+    case 310: {   // RunTeraPluginProcessor：开场“把拇指放到红外摄像头上”的同步步骤
+        // 《健身环大冒险》适配：与 yuzu TeraPluginProcessor 的构造函数完全一致。
+        // 旧实现只返回成功、不写 DeviceFormat：设备仍停在 Available/Ready/None，
+        // 游戏以为红外相机已就绪，会一直轮询 TeraPlugin 的 plugin_data（未公开协议，
+        // 无法伪造），于是同步步骤永远没有反应。这里把相机标成 Unconnected、
+        // 处理器 Stopped、mode 写 TeraPluginProcessor(5)：游戏按“红外相机不可用”
+        // 走降级/跳过分支（yuzu 上可以正常通过这一步）。
+        uint32_t handle = arg_u32(rq, 0);
+        unsigned idx = device_index_from_handle(handle);
+        uint8_t *d = irs_shared() + idx * IRS_DEVICE_SIZE;
+        plat_mutex_lock(&g_lock);
+        poke32(d, 0x00, 2);   // IrCameraStatus::Unconnected
+        poke32(d, 0x04, 0);   // IrCameraInternalStatus::Stopped
+        poke64(d, 0x08, 5);   // IrSensorMode::TeraPluginProcessor
+        plat_mutex_unlock(&g_lock);
+        rt_log("[HLE_INFO] irs: RunTeraPluginProcessor(handle=%#x, camera=%u) -> camera unavailable "
+               "(Unconnected/Stopped; yuzu-compatible)", handle, idx);
+        return;
+    }
     case 312:   // RunPointingProcessor
     case 317:   // RunIrLedProcessor
         rt_log("[HLE_INFO] irs: cmd %u -> 0 (processor stub)", rq->cmd);

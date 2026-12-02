@@ -860,17 +860,17 @@ void hid_push_input_sample_now(void) {
 #define RT_IG_UI29_ID       0x29u
 
 static int ig_u64(uint64_t a, uint64_t *out) {
-    if (!a || !plat_mem_readable(a, 8)) return 0;
+    if (!a || !kern_readable_cached(a, 8)) return 0;
     memcpy(out, (const void *)(uintptr_t)a, 8);
     return 1;
 }
 static int ig_u32(uint64_t a, uint32_t *out) {
-    if (!a || !plat_mem_readable(a, 4)) return 0;
+    if (!a || !kern_readable_cached(a, 4)) return 0;
     memcpy(out, (const void *)(uintptr_t)a, 4);
     return 1;
 }
 static int ig_u8(uint64_t a, uint8_t *out) {
-    if (!a || !plat_mem_readable(a, 1)) return 0;
+    if (!a || !kern_readable_cached(a, 1)) return 0;
     memcpy(out, (const void *)(uintptr_t)a, 1);
     return 1;
 }
@@ -934,6 +934,17 @@ static void obs_install_guide(Cpu *c) {
         rt_fatal("hid: [InstallGuide] observer entered at unexpected pc %s", rt_guest_name(c->pc, d, sizeof d));
     }
     uint64_t seq = arg_x(c, 0);
+    // 《健身环大冒险》适配：字段采样限速。教程期间这个回调每帧被调用两次，旧实现
+    // 每次都要读约 20 个 Guest 字段（更早是未缓存的 plat_mem_readable，慢状态下
+    // 每帧十几毫秒，fnprof 把时间记在分发 thunk 上）；诊断日志本身 500 ms 才一行，
+    // 没必要每帧采样。calls/last_cb 仍然每次更新，用来判断回调是否还在运行。
+    static volatile int64_t next_sample_ns;
+    uint64_t now_ns = kern_now_ns();
+    if (now_ns >= (uint64_t)__atomic_load_n(&next_sample_ns, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&next_sample_ns, (int64_t)(now_ns + 100000000ull), __ATOMIC_RELAXED);
+    } else {
+        seq = 0;   // 本帧不采样字段，直接转调原函数
+    }
     if (seq) {
         uint32_t v = 0;
         if (ig_u32(seq + 0x20, &v)) __atomic_store_n(&g_ig.seq_state, v, __ATOMIC_RELAXED);
@@ -990,7 +1001,7 @@ static int legcal_candidate(uint64_t page, uint64_t *helper_out, uint64_t *manag
     if (!page || !ig_u64(page + 0xF0, &helper) || !helper) return 0;
     if (!ig_u32(helper + 8, &mode) || mode > 8) return 0;
     if (!ig_u64(helper + 0x128, &manager) || !manager) return 0;
-    if (!plat_mem_readable(manager + 0x0C, 4)) return 0;
+    if (!kern_readable_cached(manager + 0x0C, 4)) return 0;
     if (helper_out) *helper_out = helper;
     if (manager_out) *manager_out = manager;
     if (mode_out) *mode_out = mode;
