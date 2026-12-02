@@ -187,6 +187,55 @@
 #define RINGCON_IR_FRAG_STALL_NS 20000000000ull
 // 当前分片数下连续 2.5 s 没有任何数据片：重发 ConfigureIR 换下一个分片数候选。
 #define RINGCON_IR_FRAG_RETRY_NS 2500000000ull
+// 相机在出 0x31 数据片、但连续 3 s 没有任何“全帧形状”包（游戏解码器唯一接受的
+// 手形包）：说明当前模式/寄存器组合下插件没识别到手指，换下一个变体。
+#define RINGCON_IR_SHAPE_RETRY_NS 3000000000ull
+
+// 手部分析自适应变体。实机日志（2026-12）显示：相机在 mode 0x08 + 0x0009=7 下
+// 以 ~67 Hz 持续输出 mode-1 包，但 jaimev2 包头里 HasFullFrameShape 一直是 0，
+// 游戏因此停在 WaitingForUser。游戏解码器要求：HasNextHand=0、HasNextShape=0、
+// HasFullFrameShape=1（见 main.i64 的 sub_7101566180/7101566390）。
+// 下面按“最可疑的差异点”排序，每 3 s 没有手形包就换一个：
+//   cam    : MCU IR 模式（8=Silhouette, 9=TeraImage, 10=SilhouetteTeraImage）
+//   frags  : ConfigureIR 的 no_of_frags
+//   res    : 寄存器 0x002E 分辨率（0x69=40x30, 0x64=80x60）
+//   reg09  : 寄存器 0x0009（6=图像+手部分析, 7=仅手部分析）
+//   c2     : 1 = 额外写 0x000C=2（更新手部分析缓冲）
+//   exp/gain/leds/led_int: 0 / 0 / 0xFF / 0xFFFF 表示沿用环境变量默认值。
+typedef struct {
+    uint8_t cam, frags, res, reg09, c2;
+    uint16_t exp;
+    uint8_t gain, leds;
+    uint16_t led_int;
+} IrVariant;
+
+static const IrVariant k_ir_variants[] = {
+    // 1) 最接近“真实服务”的组合：0x0009=7 + 阈值 0x10 + 刷新手部分析缓冲
+    {0x08, 0x03, 0x69, 7, 1, 0, 0, 0xFF, 0xFFFF},
+    // 2) “图像 + 手部分析数据”（0x0009=6）——插件可能需要图像通路才会输出手形
+    {0x08, 0x03, 0x69, 6, 0, 0, 0, 0xFF, 0xFFFF},
+    // 3) 回到基线寄存器（如果上面两个都会停流，这里马上恢复数据流）
+    {0x08, 0x03, 0x69, 7, 0, 0, 0, 0xFF, 0xFFFF},
+    // 4) 图像太暗：最大数字增益 / 600 us 曝光（先不动相机模式）
+    {0x08, 0x03, 0x69, 7, 0, 0, 0x0F, 0xFF, 0xFFFF},
+    {0x08, 0x03, 0x69, 7, 0, 0x4920, 0, 0xFF, 0xFFFF},
+    // 5) 图像过曝：128 us
+    {0x08, 0x03, 0x69, 7, 0, 0x0FA0, 0, 0xFF, 0xFFFF},
+    // 6) 刷新缓冲 + 增益的组合
+    {0x08, 0x03, 0x69, 7, 1, 0, 0x0F, 0xFF, 0xFFFF},
+    // 6) 换相机模式（图像+剪影 / Tera 图像）
+    {0x0A, 0x03, 0x69, 7, 0, 0, 0, 0xFF, 0xFFFF},
+    {0x0A, 0x03, 0x69, 6, 0, 0, 0, 0xFF, 0xFFFF},
+    {0x09, 0x03, 0x69, 6, 0, 0, 0, 0xFF, 0xFFFF},
+    // 7) 分片数/分辨率（插件包固定 300 字节时 0 片/包更自然；80x60 给检测更多细节）
+    {0x08, 0x00, 0x69, 7, 0, 0, 0, 0xFF, 0xFFFF},
+    {0x08, 0x0F, 0x64, 7, 0, 0, 0, 0xFF, 0xFFFF},
+    {0x0A, 0x0F, 0x64, 6, 0, 0, 0, 0xFF, 0xFFFF},
+    // 8) LED 组（近距离只用 Near/Wide）与频闪（bit7；同时关闭外部光滤波）
+    {0x08, 0x03, 0x69, 7, 0, 0, 0, 0x10, 0x0F10},
+    {0x08, 0x03, 0x69, 7, 1, 0, 0, 0x80, 0x0F10},
+};
+#define RINGCON_IR_VARIANTS (sizeof k_ir_variants / sizeof k_ir_variants[0])
 
 // 2π：motion_feed 要 rad/s，而 Joy-Con 解算出来的是 revolutions/s。
 #define RINGCON_TWO_PI 6.283185307179586476925286766559
@@ -304,20 +353,36 @@ typedef struct {
     // 游戏在 cmd 310 配置里要求的 IR MCU 版本（SDK RunHandAnalysis 固定 8.27）。
     // ConfigureIR 会把它原样写给相机；固件据此判断是否具备所需功能。
     unsigned ir_mcu_major, ir_mcu_minor;
-    // 红外寄存器配置（ConfigureIR 之后可能因“无数据”重配分片数，寄存器要重写，
+    // 红外寄存器配置（ConfigureIR 之后可能因“无数据/无手形包”重配，寄存器要重写，
     // 因此把这些值从 ir_start_session 的局部变量提升为会话状态）。
     unsigned ir_res, ir_exp, ir_leds, ir_led_int, ir_gain, ir_exf, ir_denoise;
-    // 分片数候选序列（默认 3 / 0x0F / 0）：如果当前分片数下相机一直不发数据，
-    // 依次重配下一个候选。40x30 图像 = 1200 字节 = 4 片，所以 3 是标准值。
+    // 环境变量给的初始值；自适应变体只改 ir_*，这些默认值用来做“变体没指定时”的回退。
+    unsigned ir_res_default, ir_exp_default, ir_leds_default, ir_led_int_default, ir_gain_default;
+    unsigned ir_exf_default;
+    // 手部分析相关寄存器：0x0009 的取值（5=普通图像, 6=图像+手部分析, 7=仅手部分析），
+    // 以及是否额外写 0x000C=2（“更新手部分析缓冲”）。这两个是实机最可疑的差异点。
+    unsigned ir_reg09;
+    int ir_ha_buf;
+    // 自适应变体搜索：当前配置能收到 0x31 数据片，但一个“全帧形状”包都没有时，
+    // 说明相机没把手/手指识别出来；依次尝试不同的模式/分辨率/寄存器/曝光组合。
+    // 一旦收到游戏解码器需要的手形包，就锁定当前配置，不再打扰测量。
+    uint32_t ir_variant_tries;      // 已尝试的变体次数（循环使用变体表，直到出现手形包）
+    int ir_config_locked;
+    uint32_t ir_shape_packets;      // 满足游戏解码条件（无 hand/shape、有 full frame shape）的包数
+    uint32_t ir_blobs_since_switch; // 本次变体切换后转发的包数（至少收一批再判断）
+    // 最近一个 mode-1 插件包的解码头（jaimev2：2 bit 模式 + 18 bit 强度 + 3 bit 标志）。
+    unsigned ir_last_mode, ir_last_has_hand, ir_last_has_shape, ir_last_has_ffs;
+    unsigned ir_last_intensity;     // SDK 公式解码出的强度（诊断/曝光判据）
+    uint32_t ir_last_hash;          // 300 字节载荷的 FNV-1a，用来判断图像是否在变化
+    unsigned ir_last_payload_nonzero; // 载荷里非零字节数（判断是否真的带图像/形状）
+    unsigned ir_last_payload_max;     // 载荷最大字节值
+    // 分片数候选序列（默认 3 / 0 / 0x0F）：仅用于会话初始化时找相机能接受的配置。
     uint8_t ir_frag_cand[3];
     uint8_t ir_frag_ncand;
     // 相机模式候选（目标手部分析模式 / 0x09 纯 Tera 图像 / 0x0A 两者 /
-    // 0x07 图像传输诊断）。相机模式与分片数组成一个扁平搜索空间：
-    // 每 2.5 s 无数据就换下一个组合。
+    // 0x07 图像传输诊断）：仅用于会话初始化时的 ConfigureIR 回退。
     uint8_t ir_cam_cand[4];
     uint8_t ir_cam_ncand;
-    uint8_t ir_search_idx;
-    uint8_t ir_search_total;
     unsigned ir_last_frag;          // 上一次 ACK 的片号（诊断）
     uint32_t ir_blobs;              // 已转发的插件包数量
     uint32_t ir_frag_errors;        // 片号不连续/短报告次数
@@ -334,7 +399,8 @@ typedef struct {
     uint32_t ir_probe_frags;        // 探针期间收到的 0x03 数据片数
     uint64_t ir_last_empty_ack_ns;  // 最近一次为空报告补发 ACK 的时间
     uint64_t ir_session_ns;         // 会话开始时间
-    uint64_t ir_last_frag_ns;       // 最近一次收到 0x31 数据片的时间
+    uint64_t ir_last_frag_ns;       // 最近一次收到 0x31 数据片的时间（变体切换时重置）
+    uint64_t ir_last_data_ns;       // 真正收到数据片的最后时间（变体切换不重置，用于 20 s 判死）
     uint64_t ir_last_req_ns;        // 最近一次发送“请求数据片”ACK 的时间
     uint64_t ir_last_reconfig_ns;   // 最近一次自适应重配的时间（流着但无可接受包时也重配）
     uint64_t ir_next_log_ns;        // 会话内低频统计日志的下一时间点
@@ -2135,20 +2201,62 @@ static int ir_write_ir_registers(JoyDev *d) {
     };
     if (!ir_write_regs_step(d, regs2, 8)) return 0;
 
-    // hand analysis 专用寄存器（CTCaer 的寄存器表）：0x0009=7 启用手部分析，
-    // 阈值 0x0020=0x10；最后再 finalize 一次。失败只告警，不终止会话。
-    // 0x07（ImageTransfer）是纯图像诊断模式，不写手部分析寄存器，保持默认图像路径。
+    // hand analysis 专用寄存器（CTCaer 的寄存器表）：
+    //   0x0009 = ir_reg09（5=普通图像, 6=图像+手部分析, 7=仅手部分析）
+    //   0x000C = 2（可选，“更新手部分析缓冲”；很多固件要求它才会刷新分析数据）
+    //   0x0020 = 0x10（手部分析阈值的推荐默认）
+    //   0x0007 = 1（finalize，寄存器才生效）
+    // 失败只告警，不终止会话。0x07（ImageTransfer）是纯图像诊断模式，不写这批寄存器。
     if (d->ir_cam_mode != 0x07) {
-        uint8_t regs_ha[3 * 3] = {
-            0x00, 0x09, 0x07,
-            0x00, 0x20, 0x10,
-            0x00, 0x07, 0x01,
-        };
-        if (!ir_write_regs_step(d, regs_ha, 3))
-            rt_log("[HLE_WARN] ringcon-hid: hand-analysis registers (0x0009=7, 0x0020=10) were not "
-                   "acknowledged; continuing with the camera defaults");
+        uint8_t regs_ha[4 * 3];
+        unsigned nreg = 0;
+        regs_ha[nreg * 3 + 0] = 0x00;
+        regs_ha[nreg * 3 + 1] = 0x09;
+        regs_ha[nreg * 3 + 2] = (uint8_t)d->ir_reg09;
+        nreg++;
+        if (d->ir_ha_buf) {
+            regs_ha[nreg * 3 + 0] = 0x00;
+            regs_ha[nreg * 3 + 1] = 0x0C;
+            regs_ha[nreg * 3 + 2] = 0x02;
+            nreg++;
+        }
+        regs_ha[nreg * 3 + 0] = 0x00;
+        regs_ha[nreg * 3 + 1] = 0x20;
+        regs_ha[nreg * 3 + 2] = 0x10;
+        nreg++;
+        regs_ha[nreg * 3 + 0] = 0x00;
+        regs_ha[nreg * 3 + 1] = 0x07;
+        regs_ha[nreg * 3 + 2] = 0x01;
+        nreg++;
+        if (!ir_write_regs_step(d, regs_ha, nreg))
+            rt_log("[HLE_WARN] ringcon-hid: hand-analysis registers (0x0009=%u, 0x000C=%s, "
+                   "0x0020=10) were not acknowledged; continuing with the camera defaults",
+                   d->ir_reg09, d->ir_ha_buf ? "2" : "default");
     }
     return 1;
+}
+
+// 应用一个自适应变体：按需换相机模式/分片数（ConfigureIR），再重写全部寄存器。
+// 寄存器-only 的变体不重发 ConfigureIR，切换只需几百毫秒。
+// 返回 1 表示 ConfigureIR（若需要）和寄存器都成功。
+static int ir_apply_variant(JoyDev *d, const IrVariant *v) {
+    int mode_changed = (v->cam != (uint8_t)d->ir_cam_mode || v->frags != (uint8_t)d->ir_frag_total);
+    d->ir_res = v->res;
+    d->ir_exp = v->exp ? v->exp : d->ir_exp_default;
+    d->ir_gain = v->gain ? v->gain : d->ir_gain_default;
+    d->ir_leds = (v->leds == 0xFF) ? d->ir_leds_default : v->leds;
+    d->ir_led_int = (v->led_int == 0xFFFF) ? d->ir_led_int_default : v->led_int;
+    // jctool：启用 LED 频闪（bit7）时应关闭外部光滤波（暗帧相减与频闪互斥）。
+    d->ir_exf = (d->ir_leds & 0x80) ? 0x00 : d->ir_exf_default;
+    d->ir_reg09 = v->reg09;
+    d->ir_ha_buf = v->c2;
+    if (mode_changed) {
+        if (!ir_send_configure_ir(d, v->cam, v->frags)) return 0;
+        d->ir_cam_mode = v->cam;
+        d->ir_frag_total = v->frags;
+        __atomic_store_n(&g_ir_cam_mode, (int32_t)v->cam, __ATOMIC_RELEASE);
+    }
+    return ir_write_ir_registers(d);
 }
 
 // 传输诊断探针：用 ImageTransfer(0x07) 配置相机。0x07 是 jctool/yuzu 完整验证过的
@@ -2278,22 +2386,39 @@ static int ir_start_session(JoyDev *d) {
     d->ir_probe_active = 0;
     d->ir_probe_frags = 0;
     d->ir_last_empty_ack_ns = 0;
+    d->ir_variant_tries = 0;
+    d->ir_config_locked = 0;
+    d->ir_shape_packets = 0;
+    d->ir_blobs_since_switch = 0;
+    d->ir_last_mode = 0;
+    d->ir_last_has_hand = 0;
+    d->ir_last_has_shape = 0;
+    d->ir_last_has_ffs = 0;
+    d->ir_last_intensity = 0;
+    d->ir_last_hash = 0;
+    d->ir_last_payload_nonzero = 0;
+    d->ir_last_payload_max = 0;
     memset(d->ir_packet_modes, 0, sizeof d->ir_packet_modes);
     d->ir_stream_ready = 0;
     d->ir_session_ns = kern_now_ns();
     d->ir_last_frag_ns = d->ir_session_ns;
+    d->ir_last_data_ns = d->ir_session_ns;
     d->ir_last_reconfig_ns = d->ir_session_ns;
     d->ir_next_log_ns = d->ir_session_ns + 1000000000ull;
     d->ir_next_warn_ns = 0;
     __atomic_store_n(&g_ir_state, 1, __ATOMIC_RELEASE);   // 1 = setup
 
-    d->ir_res = ir_env_u32("XC3_IR_RES", 0x69, 0, 0xFF);           // 0x69 = 40x30（默认）
-    d->ir_exp = ir_env_u32("XC3_IR_EXPOSURE", 0x2490, 0, 0xFFFF);  // 0x2490 = 300 us
-    d->ir_leds = ir_env_u32("XC3_IR_LEDS", 0x00, 0, 0xFF);         // 0 = far+near 两组都开
-    d->ir_led_int = ir_env_u32("XC3_IR_LED_INTENSITY", 0x0F10, 0, 0xFFFF);
-    d->ir_gain = ir_env_u32("XC3_IR_GAIN", 0x01, 0, 0xFF);
-    d->ir_exf = ir_env_u32("XC3_IR_EXT_LIGHT_FILTER", 0x03, 0, 0xFF);
+    d->ir_res = d->ir_res_default = ir_env_u32("XC3_IR_RES", 0x69, 0, 0xFF);          // 0x69 = 40x30
+    d->ir_exp = d->ir_exp_default = ir_env_u32("XC3_IR_EXPOSURE", 0x2490, 0, 0xFFFF); // 0x2490 = 300 us
+    d->ir_leds = d->ir_leds_default = ir_env_u32("XC3_IR_LEDS", 0x00, 0, 0xFF);       // 0 = 两组都开
+    d->ir_led_int = d->ir_led_int_default = ir_env_u32("XC3_IR_LED_INTENSITY", 0x0F10, 0, 0xFFFF);
+    d->ir_gain = d->ir_gain_default = ir_env_u32("XC3_IR_GAIN", 0x01, 0, 0xFF);
+    d->ir_exf = d->ir_exf_default = ir_env_u32("XC3_IR_EXT_LIGHT_FILTER", 0x03, 0, 0xFF);
     d->ir_denoise = ir_env_u32("XC3_IR_DENOISE", 0x012344, 0, 0xFFFFFF);
+    // 初始配置：CTCaer 的手部分析推荐值（0x0009=7 + 阈值 0x10），不额外刷新分析缓冲。
+    // 自适应变体会从 k_ir_variants[] 里按顺序尝试其它组合。
+    d->ir_reg09 = 7;
+    d->ir_ha_buf = 0;
 
     // 分片数候选：XC3_IR_FRAGS（默认 3）优先，然后 0（TeraPlugin 的 plugin_data
     // 固定 300 字节，1 片/包最自然），最后 0x0F。40x30 灰度图 = 1200 字节 = 4 片，
@@ -2315,8 +2440,6 @@ static int ir_start_session(JoyDev *d) {
     if (d->ir_cam_mode != 0x0A) d->ir_cam_cand[d->ir_cam_ncand++] = 0x0A;
     if (d->ir_cam_mode != 0x09) d->ir_cam_cand[d->ir_cam_ncand++] = 0x09;
     if (d->ir_cam_mode != 0x07) d->ir_cam_cand[d->ir_cam_ncand++] = 0x07;
-    d->ir_search_total = (uint8_t)(d->ir_cam_ncand * d->ir_frag_ncand);
-    d->ir_search_idx = 0;
 
     rt_log("[HLE_INFO] ringcon-hid: IR session starting (TeraPlugin mode=%u -> MCU IR mode=0x%02x; "
            "required MCU %u.%u; res=0x%02x exposure=0x%04x leds=0x%02x led_int=0x%04x gain=0x%02x "
@@ -2464,6 +2587,11 @@ static int ir_start_session(JoyDev *d) {
     d->ir_session = 1;
     d->ir_stream_ready = 1;
     d->ir_last_frag_ns = kern_now_ns();
+    d->ir_last_data_ns = d->ir_last_frag_ns;
+    // 初始配置也要完整观察 3 s 再判断“没有手形包”，否则初始化耗时会把计时器
+    // 提前耗尽，刚开流就立刻切走。
+    d->ir_last_reconfig_ns = d->ir_last_frag_ns;
+    d->ir_blobs_since_switch = 0;
     __atomic_store_n(&g_ir_cam_mode, (int32_t)d->ir_cam_mode, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ir_state, 2, __ATOMIC_RELEASE);   // 2 = streaming
     // 主动请求第 0 片，避免某些固件要等第一个 ACK 才开始输出。请求失败也无妨：
@@ -2523,69 +2651,59 @@ static void ir_stream_loop(JoyDev *d) {
         }
         if (d->ir_stream_ready) {
             uint64_t silent_ns = now - d->ir_last_frag_ns;
-            // 两种触发条件：
-            //  1) 当前组合完全静默超过 2.5 s：换下一个 (相机模式, 分片数) 重发
-            //     ConfigureIR 并重写寄存器；
-            //  2) 相机在出数据，但一个 mode-1 包都没有（游戏只接受 plugin_data
-            //     低两位 = 10b 的 silhouette 包）：说明传输链路正常，但当前相机
-            //     模式/寄存器组合不是游戏要的数据，同样继续搜索。
-            int need_switch = silent_ns > RINGCON_IR_FRAG_RETRY_NS;
-            if (!need_switch && d->ir_blobs >= 8 && d->ir_packet_modes[1] == 0 &&
-                now - d->ir_last_reconfig_ns >= 3000000000ull)
-                need_switch = 1;
-            if (need_switch && d->ir_search_idx < d->ir_search_total) {
-                d->ir_last_reconfig_ns = now;
-                uint8_t next_cam = 0, next_frags = 0;
-                int found = 0;
-                // 找下一个不同于当前生效组合的 (cam, frags)。每次静默只尝试一个，
-                // 避免在设备线程里连续阻塞几十秒。
-                while (d->ir_search_idx < d->ir_search_total) {
-                    uint8_t ci = (uint8_t)(d->ir_search_idx / d->ir_frag_ncand);
-                    uint8_t fi = (uint8_t)(d->ir_search_idx % d->ir_frag_ncand);
-                    d->ir_search_idx++;
-                    uint8_t cam = d->ir_cam_cand[ci];
-                    uint8_t frags = d->ir_frag_cand[fi];
-                    if (cam == d->ir_cam_mode && frags == d->ir_frag_total) continue;
-                    next_cam = cam;
-                    next_frags = frags;
-                    found = 1;
-                    break;
-                }
-                if (found) {
-                    // 每次尝试都重启 20 s 静默计时：否则 12 个组合（4 模式 × 3 分片数）
-                    // 还没试完就可能被硬超时截断（图像传输诊断组合排在后面，必须能跑到）。
-                    d->ir_last_frag_ns = now;
-                    silent_ns = 0;
-                    rt_log("[HLE_INFO] ringcon-hid: IR camera silent (mode=0x%02x frags=0x%02x); "
-                           "trying mode=0x%02x frags=0x%02x",
-                           d->ir_cam_mode, d->ir_frag_total, next_cam, next_frags);
-                    if (ir_send_configure_ir(d, next_cam, next_frags)) {
-                        // 先更新 d->ir_cam_mode 再写寄存器：ir_write_ir_registers 依据
-                        // 当前模式决定是否追加 hand-analysis 专用寄存器（0x07 图像模式
-                        // 必须跳过），否则从 0x08 切到 0x07 时会把分析寄存器写进图像模式。
-                        d->ir_cam_mode = next_cam;
-                        d->ir_frag_total = next_frags;
-                        __atomic_store_n(&g_ir_cam_mode, (int32_t)next_cam, __ATOMIC_RELEASE);
-                        d->ir_last_frag = 0xFF;
-                        d->ir_last_frag_ns = now;
-                        d->ir_last_req_ns = 0;   // 下一轮立即重发首片请求
-                        d->ir_next_warn_ns = 0;
-                        silent_ns = 0;
-                        if (ir_write_ir_registers(d)) {
-                            rt_log("[HLE_INFO] ringcon-hid: IR reconfigured to mode=0x%02x frags=0x%02x; "
-                                   "re-requesting data", next_cam, next_frags);
-                        } else {
-                            rt_log("[HLE_WARN] ringcon-hid: IR reconfigured to mode=0x%02x frags=0x%02x but "
-                                   "register writes timed out", next_cam, next_frags);
-                        }
-                    } else {
-                        rt_log("[HLE_WARN] ringcon-hid: IR reconfiguration to mode=0x%02x frags=0x%02x failed",
-                               next_cam, next_frags);
-                    }
+            // 自适应判据（实机 2026-12 日志）：相机以 ~67 Hz 输出 mode-1 包，
+            // 但 jaimev2 包头 HasFullFrameShape 一直是 0，游戏停在 WaitingForUser。
+            //  1) 完全静默 >2.5 s：当前变体把相机弄停或配置无效，换下一个；
+            //  2) 有数据但 3 s 内没有任何“全帧形状”包：插件没识别到手指，换下一个。
+            // 一旦出现全帧形状包（游戏解码器唯一接受的形式），锁定配置不再切换。
+            int need_switch = 0;
+            if (!d->ir_config_locked) {
+                if (silent_ns > RINGCON_IR_FRAG_RETRY_NS) {
+                    need_switch = 1;
+                } else if (d->ir_blobs_since_switch >= 24 && d->ir_shape_packets == 0 &&
+                           now - d->ir_last_reconfig_ns >= RINGCON_IR_SHAPE_RETRY_NS) {
+                    need_switch = 1;
                 }
             }
-            if (silent_ns > RINGCON_IR_FRAG_STALL_NS) {
-                ir_fail_session(d, "no IR fragments for 20 s");
+            if (need_switch) {
+                // 变体表循环使用：用户可能比测量界面晚几秒才把拇指放上去，
+                // 单次遍历可能错过正确配置；循环到出现手形包/游戏停止为止。
+                unsigned vidx = (unsigned)(d->ir_variant_tries % RINGCON_IR_VARIANTS);
+                unsigned vtry = d->ir_variant_tries + 1;
+                const IrVariant *v = &k_ir_variants[vidx];
+                d->ir_variant_tries++;
+                d->ir_next_warn_ns = 0;
+                silent_ns = 0;
+                rt_log("[HLE_INFO] ringcon-hid: IR no full-frame shape yet (shapes=%u blobs=%u); "
+                       "trying variant %u/%u (try %u): cam=0x%02x frags=0x%02x res=0x%02x reg09=%u "
+                       "c2=%u exp=0x%04x gain=%u leds=0x%02x", d->ir_shape_packets, d->ir_blobs,
+                       vidx + 1, (unsigned)RINGCON_IR_VARIANTS, vtry, v->cam, v->frags, v->res,
+                       v->reg09, v->c2, v->exp ? v->exp : d->ir_exp_default,
+                       v->gain ? v->gain : d->ir_gain_default,
+                       (v->leds == 0xFF) ? d->ir_leds_default : v->leds);
+                int applied = ir_apply_variant(d, v);
+                // 计时器从配置真正生效之后开始算：ConfigureIR/寄存器写入本身可能
+                // 花 1~3 s，若从切换前开始计时，新配置只有不到 1 s 的观察窗口。
+                uint64_t done_ns = kern_now_ns();
+                d->ir_last_reconfig_ns = done_ns;
+                d->ir_last_frag_ns = done_ns;
+                d->ir_blobs_since_switch = 0;
+                if (applied) {
+                    d->ir_last_frag = 0xFF;
+                    d->ir_last_req_ns = 0;   // 下一轮立即重发首片请求
+                    d->ir_hdr_logs = 0;      // 每个变体都打印一次片头统计，便于对比
+                    rt_log("[HLE_INFO] ringcon-hid: IR variant applied (cam=0x%02x frags=0x%02x "
+                           "res=0x%02x reg09=%u c2=%u); re-requesting data", d->ir_cam_mode,
+                           d->ir_frag_total, d->ir_res, d->ir_reg09, d->ir_ha_buf);
+                } else {
+                    rt_log("[HLE_WARN] ringcon-hid: IR variant switch failed; the next silence "
+                           "timeout will try another one");
+                }
+            }
+            // 变体切换会重置 silent_ns，这里改用“距最后一个真实数据片的绝对时间”，
+            // 避免相机彻底死掉时无限循环切换配置：20 s 没有任何数据片就让游戏回退。
+            if (now - d->ir_last_data_ns > RINGCON_IR_FRAG_STALL_NS) {
+                ir_fail_session(d, "no IR fragments for 20 s (variant cycling)");
                 return;
             }
             if (silent_ns > RINGCON_IR_FRAG_WARN_NS && now >= d->ir_next_warn_ns) {
@@ -2599,11 +2717,14 @@ static void ir_stream_loop(JoyDev *d) {
             d->ir_next_log_ns = now + 1000000000ull;
             __atomic_store_n(&g_ir_blobs, d->ir_blobs, __ATOMIC_RELAXED);
             __atomic_store_n(&g_ir_frag_errors, d->ir_frag_errors, __ATOMIC_RELAXED);
-            rt_log("[HLE_INFO] ringcon-hid: IR stream: blobs=%u packet_modes m0=%u m1=%u m2=%u m3=%u "
+            rt_log("[HLE_INFO] ringcon-hid: IR stream: blobs=%u shapes=%u packet_modes m0=%u m1=%u "
+                   "m2=%u m3=%u last(mode=%u hand=%u shape=%u ffs=%u inten=%u hash=%08x nz=%u max=%u) "
                    "frag_errors=%u last_frag=0x%02x stat_reports=%u empty_reports=%u", d->ir_blobs,
-                   d->ir_packet_modes[0], d->ir_packet_modes[1], d->ir_packet_modes[2],
-                   d->ir_packet_modes[3], d->ir_frag_errors, d->ir_last_frag, d->ir_stat_reports,
-                   d->ir_empty_reports);
+                   d->ir_shape_packets, d->ir_packet_modes[0], d->ir_packet_modes[1],
+                   d->ir_packet_modes[2], d->ir_packet_modes[3], d->ir_last_mode, d->ir_last_has_hand,
+                   d->ir_last_has_shape, d->ir_last_has_ffs, d->ir_last_intensity, d->ir_last_hash,
+                   d->ir_last_payload_nonzero, d->ir_last_payload_max, d->ir_frag_errors,
+                   d->ir_last_frag, d->ir_stat_reports, d->ir_empty_reports);
         }
     }
 }
@@ -2679,6 +2800,7 @@ static void ir_note_report(JoyDev *d, const uint8_t *r, int n) {
         }
         d->ir_last_frag = frag;
         d->ir_last_frag_ns = now_ns;
+        d->ir_last_data_ns = now_ns;
         if (frag > d->ir_frag_total) {
             // 片号超出配置通常意味着固件把 no_of_frags 当成了别的含义。这里不丢数据：
             // 每个 300 字节片本身就是一条 TeraPluginProcessorState 的 plugin_data，
@@ -2689,11 +2811,63 @@ static void ir_note_report(JoyDev *d, const uint8_t *r, int n) {
     if (!d->ir_stream_ready) return;
 
     // 每个 300 字节片 = 一个 TeraPluginProcessorState.plugin_data。
-    // 包模式位（jaimev2：bit0*2 + bit1，LSB first）只用于日志，筛选由游戏完成。
-    unsigned pm = (((r[59] & 1u) << 1) | ((r[59] >> 1) & 1u)) & 3u;
+    // jaimev2 ROK 包头（main.i64 的 DecodePacketModeROK/DecodeIntensityROK/
+    // DecodeHasNextHandROK/... 已核对）：
+    //   bit0..1  : 2 bit 模式，游戏过滤条件 = 低两位 10b（mode 1）
+    //   bit2..19 : 18 bit 强度（首 bit 为最高位）
+    //   bit20    : HasNextHand   bit21: HasNextShape   bit22: HasFullFrameShape
+    // 游戏解码器只有在 HasNextHand=0 && HasNextShape=0 && HasFullFrameShape=1 时
+    // 才会产出一条手形（sub_7101566180）；这是判断插件是否看到手指的关键。
+    const uint8_t *p = r + 59;
+    unsigned pm = (((p[0] & 1u) << 1) | ((p[0] >> 1) & 1u)) & 3u;
     d->ir_packet_modes[pm]++;
     d->ir_blobs++;
+    d->ir_blobs_since_switch++;
     d->ir_last_frag = frag;
+    d->ir_last_mode = pm;
+    // 载荷指纹与非零/最大值统计：如果图像在变化，hash 会每个包都不同；
+    // 如果 nonzero 很少且 max 很小，说明插件输出的只是包头，没有真实图像/形状。
+    uint32_t h = 2166136261u;
+    unsigned nz = 0, mx = 0;
+    for (unsigned i = 0; i < RINGCON_IR_FRAG_BYTES; i++) {
+        uint8_t b = p[i];
+        h ^= b;
+        h *= 16777619u;
+        if (b) nz++;
+        if (b > mx) mx = b;
+    }
+    d->ir_last_hash = h;
+    d->ir_last_payload_nonzero = nz;
+    d->ir_last_payload_max = mx;
+    if (pm == 1) {
+        unsigned has_hand = (p[20 >> 3] >> (20 & 7)) & 1u;
+        unsigned has_shape = (p[21 >> 3] >> (21 & 7)) & 1u;
+        unsigned has_ffs = (p[22 >> 3] >> (22 & 7)) & 1u;
+        uint32_t iv = 0;
+        for (unsigned i = 0; i < 18; i++) {
+            unsigned bp = 2 + i;
+            iv = (iv << 1) | ((p[bp >> 3] >> (bp & 7)) & 1u);
+        }
+        d->ir_last_has_hand = has_hand;
+        d->ir_last_has_shape = has_shape;
+        d->ir_last_has_ffs = has_ffs;
+        // 强度 = v/2^18 * 143900 + 100（SDK 的 jaimev1 Serialize 公式）。
+        d->ir_last_intensity = 100u + (unsigned)((uint64_t)iv * 143900u / 262144u);
+        if (!has_hand && !has_shape && has_ffs) {
+            if (d->ir_shape_packets == 0) {
+                rt_log("[HLE_INFO] ringcon-hid: IR packet has a FULL-FRAME SHAPE (hand detected)! "
+                       "intensity=%u hash=%08x cam=0x%02x frags=0x%02x res=0x%02x reg09=%u c2=%u",
+                       d->ir_last_intensity, h, d->ir_cam_mode, d->ir_frag_total, d->ir_res,
+                       d->ir_reg09, d->ir_ha_buf);
+            }
+            d->ir_shape_packets++;
+            if (!d->ir_config_locked) {
+                d->ir_config_locked = 1;
+                rt_log("[HLE_INFO] ringcon-hid: IR hand shape seen; locking the working camera "
+                       "configuration for this measurement");
+            }
+        }
+    }
     if (d->ir_hdr_logs < 8) {
         // 前 8 片打印 0x31 头里的相机统计：平均亮度（0..255）、白像素数、外部光
         // （环境红外）计数。即使手部分析模式下没有原始图像，也能据此判断曝光是否
@@ -2702,10 +2876,13 @@ static void ir_note_report(JoyDev *d, const uint8_t *r, int n) {
         unsigned avg = r[53];
         unsigned white = (unsigned)r[55] | ((unsigned)r[56] << 8);
         unsigned ambient = (unsigned)r[57] | ((unsigned)r[58] << 8);
-        rt_log("[RingCon] right: IR fragment frag=%u avg=%u white=%u ambient=%u packet_mode=%u",
-               frag, avg, white, ambient, pm);
+        rt_log("[RingCon] right: IR fragment frag=%u avg=%u white=%u ambient=%u packet_mode=%u "
+               "hand=%u shape=%u ffs=%u inten=%u payload=%02x %02x %02x %02x %02x %02x %02x %02x",
+               frag, avg, white, ambient, pm, d->ir_last_has_hand, d->ir_last_has_shape,
+               d->ir_last_has_ffs, d->ir_last_intensity, p[0], p[1], p[2], p[3], p[4], p[5],
+               p[6], p[7]);
     }
-    irs_hle_tera_push(r + 59, RINGCON_IR_FRAG_BYTES);
+    irs_hle_tera_push(p, RINGCON_IR_FRAG_BYTES);
 }
 
 // ---- 连接状态发布 ----------------------------------------------------------------------
