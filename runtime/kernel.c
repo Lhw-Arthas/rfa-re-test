@@ -156,7 +156,8 @@ static uint64_t g_main_stack;
 static uint64_t g_wa_lock_ns, g_wa_check_ns, g_wa_block_ns, g_wa_post_ns, g_wa_calls;
 static uint64_t g_sig_lock_ns, g_sig_scan_ns, g_sig_wake_ns, g_sig_post_ns, g_sig_calls;
 static uint64_t g_memq_ns, g_memq_n;         // 主线程在 dbg_readable 里做可读性查询的墙钟时间/次数
-static uint64_t g_memq_all;                  // 所有线程的 dbg_readable 调用次数（判断 worker 侧轮询开销）
+static uint64_t g_memq_all;                  // 所有线程真正进入 plat_mem_readable 的次数
+static uint64_t g_memq_hit;                  // 所有线程被每线程可读区间缓存挡下的次数
 static uint32_t g_teb_n, g_walk_n;           // 主线程执行的 task_executor_busy / Guest 帧链遍历次数
 
 // 当前宿主线程是否是“被 fnprof 采样的主线程”。主线程完全阻塞时其它线程调用为假，
@@ -2034,13 +2035,58 @@ static void dump_host_stack(uint32_t tid) { (void)tid; }
 // XC3_FNPROF 打开时，主线程上的可读性查询（VirtualQuery）单独计时：SVC 0x34 的救援判定
 // 每个等待会做十几次这样的查询，若地址空间锁争用严重，它们就是“每次等待 5~8 ms CPU”
 // 的主要嫌疑；计数结果由 kern_sched_report 打印。
+//
+// 《健身环大冒险》适配：每线程的可读区间缓存。实测慢状态里单次 VirtualQuery 会从 ~0.6 µs
+// 涨到 300~400 µs（进程地址空间锁被驱动分配/写监视长时间占用），而同一个任务/slot 对象
+// 会被连续验证成百上千次；只缓存“整段可读”的成功结果，命中时零系统调用：
+//   - generation = mem_unmap_count()：decommit / 权限变更（memory.c 的 decommit/protect）
+//     都会推进它，缓存整体失效；只缓存成功结果，失败可能只是暂未 commit。
+//   - mem_freeze 只会把页面改成只读，读取仍然安全，不需要失效。
+//   - 命中只说明“区间可读”，字段内容仍由调用方每次直接读取。
+#define DBG_RD_CACHE 32
+typedef struct {
+    uint64_t lo, hi;
+    uint32_t gen;
+} DbgReadCache;
+static _Thread_local DbgReadCache dbg_rd_cache[DBG_RD_CACHE];
+static _Thread_local unsigned dbg_rd_next;
+
 static int dbg_readable(uint64_t a, uint64_t n) {
+    uint64_t end = a + n;
+    if (__builtin_expect(n != 0 && end > a, 1)) {
+        uint32_t gen = mem_unmap_count();
+        for (unsigned i = 0; i < DBG_RD_CACHE; i++) {
+            const DbgReadCache *c = &dbg_rd_cache[i];
+            if (c->gen == gen && a >= c->lo && end <= c->hi) {
+                if (__builtin_expect(g_fnprof != 0, 0)) __atomic_fetch_add(&g_memq_hit, 1, __ATOMIC_RELAXED);
+                return 1;
+            }
+        }
+        if (__builtin_expect(g_fnprof != 0, 0)) __atomic_fetch_add(&g_memq_all, 1, __ATOMIC_RELAXED);
+        int meas = svc_diag();
+        uint64_t t0 = meas ? kern_now_ns() : 0;
+        int ok = plat_mem_readable(a, n);
+        if (meas) {
+            g_memq_ns += kern_now_ns() - t0;
+            g_memq_n++;
+        }
+        if (ok) {
+            DbgReadCache *c = &dbg_rd_cache[dbg_rd_next++ & (DBG_RD_CACHE - 1)];
+            c->lo = a;
+            c->hi = end;
+            c->gen = gen;
+        }
+        return ok;
+    }
+    // 0 长度/地址回绕的极端输入：不缓存，沿用原来的检查。
     if (__builtin_expect(g_fnprof != 0, 0)) __atomic_fetch_add(&g_memq_all, 1, __ATOMIC_RELAXED);
-    if (!svc_diag()) return plat_mem_readable(a, n);
-    uint64_t t0 = kern_now_ns();
+    int meas = svc_diag();
+    uint64_t t0 = meas ? kern_now_ns() : 0;
     int ok = plat_mem_readable(a, n);
-    g_memq_ns += kern_now_ns() - t0;
-    g_memq_n++;
+    if (meas) {
+        g_memq_ns += kern_now_ns() - t0;
+        g_memq_n++;
+    }
     return ok;
 }
 
@@ -3849,17 +3895,18 @@ void kern_sched_report(uint64_t frame) {
         double sg_w = (double)g_sig_wake_ns / 1e6 / 120.0, sg_p = (double)g_sig_post_ns / 1e6 / 120.0;
         double mq = (double)g_memq_ns / 1e6 / 120.0;
         unsigned teb = g_teb_n, walks = g_walk_n;
-        uint64_t mq_all = g_memq_all;
+        uint64_t mq_all = g_memq_all, mq_hit = g_memq_hit;
         g_wa_lock_ns = g_wa_check_ns = g_wa_block_ns = g_wa_post_ns = g_wa_calls = 0;
         g_sig_lock_ns = g_sig_scan_ns = g_sig_wake_ns = g_sig_post_ns = g_sig_calls = 0;
         g_memq_ns = g_memq_n = 0;
-        g_memq_all = 0;
+        g_memq_all = g_memq_hit = 0;
         g_teb_n = g_walk_n = 0;
         rt_log("kernel: main SVC profile per frame: WaitForAddress %llu calls: lock %.2f ms, checks %.2f ms, "
                "block %.2f ms, post %.2f ms; SignalToAddress %llu calls: lock %.2f, scan %.2f, wake %.2f, post %.2f; "
-               "memory queries %.2f ms (%llu on main, %llu all threads), executor scans %u, frame walks %u",
+               "memory queries %.2f ms (%llu on main, %llu all threads, %llu cache hits), executor scans %u, "
+               "frame walks %u",
                (unsigned long long)wa_n, wa_l, wa_c, wa_b, wa_p, (unsigned long long)sg_n, sg_l, sg_s, sg_w, sg_p,
-               mq, (unsigned long long)mq_n, (unsigned long long)mq_all, teb, walks);
+               mq, (unsigned long long)mq_n, (unsigned long long)mq_all, (unsigned long long)mq_hit, teb, walks);
     }
     rt_log("sched: frame %llu: %.2f s, cores busy %.2f of %d, core wait %.2f thread-s, preempt req %llu released %llu "
            "avg %.2f ms max %.2f ms, WaitSynchronization %llu calls %llu blocks, stale preempt %llu%s",

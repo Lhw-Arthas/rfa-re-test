@@ -196,6 +196,9 @@ static void decommit(uint64_t a, uint64_t n, const char *what) {
 static void protect(uint64_t a, uint64_t n, int prot, const char *what) {
     plat_mutex_lock(&frz_lock);
     thaw_range_locked(a, n, 3);
+    // 《健身环大冒险》适配：权限变化同样可能让页面变得不可读（PERM_NONE），推进映射代数，
+    // 使 kernel.c 的“可读区间”缓存与 vk_texture.c 的 storage_readable 缓存立即失效。
+    __atomic_add_fetch(&n_unmapped, 1, __ATOMIC_RELEASE);
     int ok = !n || plat_mem_protect(a, n, prot);
     plat_mutex_unlock(&frz_lock);
     if (!ok) rt_fatal("memory: protect %s %#llx+%#llx failed", what, (unsigned long long)a, (unsigned long long)n);
