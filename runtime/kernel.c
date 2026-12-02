@@ -2933,10 +2933,30 @@ void kern_job_poll(void) {
             int ready = 0;
             // 情况 1：f_7001397dc0 / f_7001398730 显示列表调度器（LightEvent 在 sched+0x48，活跃掩码在 sched+0x858）
             uint64_t sched = waddr - 0x48ull;
-            uint32_t st48 = 0, act858 = 1, act854 = 1;
+            uint32_t st48 = 0, act858 = 0, act854 = 0;
             if (dbg_u32(sched + 0x48ull, &st48) && dbg_u32(sched + 0x858ull, &act858) &&
                 dbg_u32(sched + 0x854ull, &act854)) {
-                if ((st48 == 4u || st48 == 5u) && act858 == 0u && act854 == 0u) ready = 1;
+                if ((st48 == 4u || st48 == 5u) && act858 == 0u && act854 == 0u) {
+                    ready = 1;
+                } else if (now - le_since >= 2000000ull && (act858 & 7u) != 0u) {
+                    // 超过 2ms 仍有 Worker 位未清：检查对应 Worker 槽位是否睡在 slot+0x130 上丢了信号
+                    for (int wi = 0; wi < 3; wi++) {
+                        if (!((act858 >> wi) & 1u)) continue;
+                        uint64_t slot = 0;
+                        if (dbg_u64(sched + 8ull * (uint32_t)wi, &slot) && slot > 0x10000ull) {
+                            uint64_t wev = slot + 0x130ull; // Worker 的 LightEvent
+                            uint32_t wword = 0;
+                            if (dbg_u32(wev, &wword) && wword == 1u) {
+                                lock();
+                                if (__atomic_load_n((const uint32_t *)(uintptr_t)wev, __ATOMIC_RELAXED) == 1u) {
+                                    __atomic_store_n((uint32_t *)(uintptr_t)wev, 2u, __ATOMIC_RELEASE);
+                                    for (RtThread *w; (w = pick(W_ADDRESS, wev)) != NULL;) wake(w, 0);
+                                }
+                                unlock();
+                            }
+                        }
+                    }
+                }
             }
             lock();
             if (m->wkind == W_ADDRESS && m->waddr == waddr &&
