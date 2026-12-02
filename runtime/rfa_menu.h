@@ -26,7 +26,7 @@ extern "C" {
 typedef struct RfaMenuValues {
     int valid;            // 1 = URL 解析成功，至少拿到部分字段
     int outgame;          // [1]  菜单是否在冒险外（OutGame）打开：0/1
-    int exercise_load;    // [3]  运动强度（原版范围 1-30）
+    int exercise_load;    // [3]  运动强度（游戏内部 0 基 0-29；原版显示为 +1 的 1-30）
     int bgm;              // [6]  BGM 音量（0-100）
     int se;               // [7]  效果音量（0-100，游戏 +676）
     int voice;            // [8]  语音音量（0-100，游戏 +680）

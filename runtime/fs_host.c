@@ -1003,6 +1003,38 @@ static uint32_t delete_recursive(const char *path) {
     return remove_tree(p) ? FS_R_INVALID_ARGUMENT : 0;
 }
 
+// 《健身环大冒险》适配：nn::fs::CleanDirectoryRecursively(path)。
+//
+// 实机崩溃（从“个人菜单”退出时，保存/不保存都会触发）：
+//   FATAL: NN_ABORT ... result=0x35f202
+//   caller sdk+0x65968 (_ZN2nn2fs25CleanDirectoryRecursivelyEPKc+0x198)
+// 0x35f202 是 fs 客户端的 MountNameNotFound。游戏退出菜单时会清理
+// "temp:/Icon%04d"（用户/好友图标缓存），但本运行时的 nn::fs::
+// MountTemporaryStorage 是宿主 override（fs_host.c 的 mount_temp），从未填充
+// SDK fs 客户端内部的挂载表；于是 SDK 的 CleanDirectoryRecursively 在
+// FindFileSystem 阶段就查不到 "temp" 挂载，按“程序错误”调用 diag::AbortImpl。
+//
+// 这里直接按宿主挂载表解析路径：清空目录内容并保留目录本身；目录不存在时
+// 视为已经干净（本运行时没有生成过图标缓存，这是常态），避免再次 abort。
+static uint32_t clean_recursive(const char *path) {
+    char p[PATH_CAP];
+    uint32_t r = save_change_path(path, p, sizeof p);
+    if (r) return r;
+    int kind = plat_fs_kind(p);
+    if (kind == PLAT_FS_MISSING) return 0;   // 临时图标目录不存在：本来就干净
+    if (kind != PLAT_FS_DIR) return FS_R_PATH_NOT_FOUND;
+    if (remove_tree(p)) return FS_R_INVALID_ARGUMENT;
+    int e = plat_fs_mkdir(p);
+    return e == PLAT_FS_OK || e == PLAT_FS_EXISTS ? 0 : fs_result(e);
+}
+
+static void ov_clean_recursive(Cpu *c) {
+    const char *path = arg_p(c, 0);
+    uint32_t r = clean_recursive(path);
+    rt_log("[HLE_INFO] nn::fs::CleanDirectoryRecursively(%s) -> %#x", path ? path : "(null)", r);
+    ret_x(c, r);
+}
+
 // ---- RomFS 目录遍历
 // 《健身环大冒险》适配：content:/ 挂载在 RomFS 上时，nn::fs::OpenDirectory / ReadDirectory 也必须工作。
 // romfs.c 已经把 romfs-index.bin 按路径排序加载成内存索引（Index 只保存文件路径与大小），因此目录项
@@ -1271,6 +1303,8 @@ static void ov_save_exists_own(Cpu *c) { ret_x(c, save_exists(RINGFIT_APPLICATIO
 #define S_RENAME_FILE "_ZN2nn2fs10RenameFileEPKcS2_"
 #define S_CREATE_DIRECTORY "_ZN2nn2fs15CreateDirectoryEPKc"
 #define S_DELETE_RECURSIVE "_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc"
+// 退出个人菜单时会调用；SDK 实现依赖内部挂载表，必须宿主接管（见 clean_recursive）。
+#define S_CLEAN_RECURSIVE "_ZN2nn2fs25CleanDirectoryRecursivelyEPKc"
 #define S_OPEN_DIRECTORY "_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci"
 #define S_READ_DIRECTORY "_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl"
 #define S_CLOSE_DIRECTORY "_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE"
@@ -1307,6 +1341,7 @@ HOST_OVERRIDE(S_DELETE_FILE, ov_delete_file);
 HOST_OVERRIDE(S_RENAME_FILE, ov_rename_file);
 HOST_OVERRIDE(S_CREATE_DIRECTORY, ov_create_directory);
 HOST_OVERRIDE(S_DELETE_RECURSIVE, ov_delete_recursive);
+HOST_OVERRIDE(S_CLEAN_RECURSIVE, ov_clean_recursive);
 HOST_OVERRIDE(S_OPEN_DIRECTORY, ov_open_directory);
 HOST_OVERRIDE(S_READ_DIRECTORY, ov_read_directory);
 HOST_OVERRIDE(S_CLOSE_DIRECTORY, ov_close_directory);

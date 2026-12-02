@@ -130,8 +130,8 @@ static int clamp_int(int x, int lo, int hi) { return x < lo ? lo : x > hi ? hi :
 //   [0]  常量 0
 //   [1]  OutGame 标志（菜单在冒险外打开）
 //   [2]  存档内某项计数（本菜单不用）
-//   [3]  sub_71002B9CD0：当前运动强度
-//   [4]  sub_71002B9D20：上一次运动强度
+//   [3]  sub_71002B9CD0：当前运动强度（0 基 0..29；原版网页显示时 +1 成 1..30）
+//   [4]  sub_71002B9D20：上一次运动强度（同样是 0 基）
 //   [5]  sub_71002B9D50：是否存在上一次强度
 //   [6]  BGM 音量百分比（sub_7100818010 -> +672）
 //   [7]  效果音量百分比（sub_7100818020 -> +676，SeVolume 消息写这里）
@@ -190,7 +190,9 @@ static void parse_url(const char *url, RfaMenuValues *v) {
 #define FIELD(i, dflt) ((i) < n ? (int)f[(i)] : (dflt))
     v->valid = n > 0;
     v->outgame = FIELD(1, 0) ? 1 : 0;
-    v->exercise_load = clamp_int(FIELD(3, 1), 1, 30);
+    // 运动强度在存档/游戏内部是 0 基（0..29），原版网页显示为 +1 后的 1..30。
+    // 用户存档显示 2 -> URL data[3]=1；这里保留 0 基，UI 层负责显示 +1。
+    v->exercise_load = clamp_int(FIELD(3, 0), 0, 29);
     v->bgm = clamp_int(FIELD(6, 100), 0, 100);
     v->se = clamp_int(FIELD(7, 100), 0, 100);     // [7] 是效果音（+676）
     v->voice = clamp_int(FIELD(8, 100), 0, 100);  // [8] 是语音（+680）
@@ -213,10 +215,11 @@ static void parse_url(const char *url, RfaMenuValues *v) {
 
     // 把解析结果打进日志：用户下一次运行就能直接从 xc3.log 核对下标是否与
     // 自己的存档一致（这是后续修正字段含义的唯一可靠依据）。
-    rt_log("[RFA_MENU] data[%d] outgame=%d load=%d bgm=%d voice=%d se=%d ring=%d leg=%d "
+    rt_log("[RFA_MENU] data[%d] outgame=%d load=%d(display %d) bgm=%d voice=%d se=%d ring=%d leg=%d "
            "legmode=%d unit=%d wA=%d wB=%d lang=%d support=%d age=%d voiceon=%d voicelang=%d "
            "langcount=%d fitbattle=%d",
-           n, v->outgame, v->exercise_load, v->bgm, v->voice, v->se, v->ring_vib, v->leg_vib,
+           n, v->outgame, v->exercise_load, v->exercise_load + 1, v->bgm, v->voice, v->se, v->ring_vib,
+           v->leg_vib,
            v->leg_mode, v->weight_unit, v->weight_a, v->weight_b, v->language, v->support_mask,
            v->age, v->voice_on, v->voice_language, v->voice_lang_count, v->fit_battle);
 }

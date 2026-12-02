@@ -149,8 +149,14 @@ extern "C" void rfa_menu_layout(uint32_t w, uint32_t h, float scale) {
         }
 
         if (ImGui::CollapsingHeader("Profile and exercise", ImGuiTreeNodeFlags_DefaultOpen)) {
-            slider("Exercise load", &g_cur.exercise_load, 1, ImMax(30, g_cur.exercise_load),
-                   "SetExerciseLoad");
+            // 运动强度：游戏/存档是 0 基（0..29），原版个人菜单显示 +1 后的 1..30。
+            // 用户存档显示 2 时 URL data[3] 是 1。界面显示 1 基，回传仍用 0 基，
+            // 因为游戏的 SetExerciseLoad 处理函数把消息里的数值直接存进存档字段。
+            int load_ui = g_cur.exercise_load + 1;
+            if (ImGui::SliderInt("Exercise load", &load_ui, 1, 30)) {
+                g_cur.exercise_load = load_ui - 1;
+                send_int("SetExerciseLoad", g_cur.exercise_load);
+            }
             int age_hi = ImMax(120, g_cur.age);
             if (ImGui::SliderInt("Age (0 = not set)", &g_cur.age, 0, age_hi))
                 send_int("Age", g_cur.age);
