@@ -9,8 +9,10 @@
 // 函数。没有返回钩子，所以调用者/被调用者之间的归属是近似的：
 //   - 不调用其它生成函数的叶子函数：整段执行时间归它（正是要找的热点）；
 //   - 调用其它函数时：调用前的时间归调用者（近似自耗时），被调函数执行期间归被调者；
-//   - 进入 SVC 时（rt_svc 调用 fnprof_pause）清空“上一函数”，等待时间不算给任何函数。
-// 每 60 个 Present 由 perf.c 打印耗时前 10 名，不 SuspendThread、不分配内存。
+//   - 进入 SVC / 最外层 host 调用时先结算已运行的 Guest 时间，返回后恢复同一函数并
+//     重新计时；外部调用（尤其是阻塞等待）的时间单独记入 SVC/host 桶，不算给任何函数。
+// 每 60 个 Present 由 perf.c 打印 guest/SVC/host 总时间、最耗时的 SVC 立即数和耗时前
+// 10 名的函数；不 SuspendThread、不分配内存。
 //
 // 注意：统计包含“上一次 fnprof_hit 的处理时间”之外的一切 Guest 执行；调用次数极多时
 // profiler 自身的 rdtsc/哈希开销会摊进热点函数，读数时结合 entries 一起看。
@@ -40,8 +42,17 @@ static FnpSlot fnp_tab[FNP_SETS][FNP_WAYS];
 static volatile int fnp_busy;      // 汇总/清零期间让 fnprof_hit 直接返回
 static int fnp_ready;              // fnp_hz 已校准
 static uint64_t fnp_hz;            // 每秒的计数器刻度数（启动时用 QPC 校准）
+// SVC / 最外层 host 调用的时间桶：按 SVC 立即数分开，报告里打印前几名。
+#define FNP_SVC_N 0x100
+static uint64_t fnp_svc_ticks[FNP_SVC_N], fnp_svc_calls[FNP_SVC_N];
+static uint64_t fnp_host_ticks;
 static _Thread_local int fnp_is_main = -1;   // 本宿主线程是否 Guest 主线程（懒判断）
 static _Thread_local uint64_t fnp_last_t, fnp_last_fn;
+static _Thread_local int fnp_ext_depth;      // SVC/host 嵌套深度（外层负责计时）
+static _Thread_local int fnp_ext_kind;       // 0 = SVC, 1 = host
+static _Thread_local uint32_t fnp_ext_imm;   // SVC 立即数（& 0xFF）
+static _Thread_local uint64_t fnp_ext_t0;    // 进入外部调用的时刻
+static _Thread_local uint64_t fnp_saved_fn;  // 进入外部调用前正在执行的 Guest 函数
 
 // 优先用 TSC：rdtsc 比 QPC 便宜得多。非 x86 平台退化为纳秒时钟。
 #if defined(__x86_64__) || defined(__i386__)
@@ -70,8 +81,36 @@ static FnpSlot *fnp_slot(uint64_t addr, int create) {
     FnpSlot *s = &set[victim];
     s->ticks = 0;
     s->entries = 0;
+    s->caller = 0;
     __atomic_store_n(&s->addr, addr, __ATOMIC_RELAXED);
     return s;
+}
+
+// 本宿主线程是否 Guest 主线程：第一次调用时与 prof_main_tid 比较，之后只读 TLS。
+static int fnp_attached;   // 已打印过“挂到主线程”的日志（诊断用，允许并发重复一次）
+static inline int fnp_main(void) {
+    if (__builtin_expect(fnp_is_main < 0, 0)) {
+        fnp_is_main = plat_thread_id() == prof_main_tid;
+        if (fnp_is_main && !__atomic_exchange_n(&fnp_attached, 1, __ATOMIC_RELAXED))
+            rt_log("[fnprof] attached to guest main thread tid %u", (unsigned)prof_main_tid);
+    }
+    return fnp_is_main;
+}
+
+// 把“上一个函数入口（或上一次外部调用返回）到 now”的 Guest 执行时间结算给 last_fn。
+// 单段最长按 20 ms 计：一个真正跑 60 ms 的叶子函数仍会以 20 ms 高居榜首；而宿主
+// 调度/页错误造成的长停顿不会把某个无关函数抬到第一。
+static void fnp_flush(uint64_t now) {
+    uint64_t prev = fnp_last_fn;
+    if (!prev) return;
+    uint64_t dt = now - fnp_last_t;
+    uint64_t cap = fnp_hz / 50ull + 1;
+    if (dt > cap) dt = cap;
+    if (dt) {
+        FnpSlot *s = fnp_slot(prev, 1);
+        if (s) s->ticks += dt;
+    }
+    fnp_last_fn = 0;
 }
 
 void fnprof_init(void) {
@@ -90,30 +129,45 @@ void fnprof_init(void) {
            (double)fnp_hz / 1e6);
 }
 
-void fnprof_pause(void) {
-    // 进入 SVC：上一段 Guest 执行到此为止；SVC 里的等待/阻塞不算给任何函数。
-    fnp_last_fn = 0;
+void fnprof_pause(int kind, uint32_t imm) {
+    if (!fnp_main()) return;
+    if (fnp_ext_depth++ != 0) return;   // 嵌套在两个外部调用之间：外层已经计时
+    uint64_t now = fnp_now();
+    fnp_saved_fn = fnp_last_fn;         // 进入外部调用前正在执行的 Guest 函数
+    fnp_flush(now);                     // 先结算进入前的 Guest 自耗时
+    fnp_ext_kind = kind;
+    fnp_ext_imm = imm & (FNP_SVC_N - 1);
+    fnp_ext_t0 = now;
+}
+
+void fnprof_resume(int kind) {
+    (void)kind;
+    if (!fnp_main()) return;
+    if (fnp_ext_depth <= 0) return;
+    if (--fnp_ext_depth != 0) return;
+    uint64_t now = fnp_now();
+    uint64_t dt = now - fnp_ext_t0;
+    if (fnp_ext_kind == 0) {
+        fnp_svc_ticks[fnp_ext_imm] += dt;
+        fnp_svc_calls[fnp_ext_imm]++;
+    } else {
+        fnp_host_ticks += dt;
+    }
+    // SVC / host 调用返回后仍在该 Guest 函数里继续执行：恢复计时，但把起点移到返回时刻，
+    // 外部调用（尤其是阻塞等待）的时间不会被算进 Guest 自耗时。
+    if (fnp_saved_fn) {
+        fnp_last_fn = fnp_saved_fn;
+        fnp_last_t = now;
+    }
+    fnp_saved_fn = 0;
 }
 
 void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) {
     (void)x0;
     if (__builtin_expect(__atomic_load_n(&fnp_busy, __ATOMIC_RELAXED), 0)) return;
-    if (__builtin_expect(fnp_is_main < 0, 0)) fnp_is_main = plat_thread_id() == prof_main_tid;
-    if (!fnp_is_main) return;   // 只统计 Guest 主线程 0x1001
+    if (!fnp_main()) return;   // 只统计 Guest 主线程 0x1001
     uint64_t now = fnp_now();
-    uint64_t prev = fnp_last_fn;
-    if (prev) {
-        uint64_t dt = now - fnp_last_t;
-        // 单段最长按 20 ms 计：一个真正跑 60 ms 的叶子函数仍会以 20 ms 高居榜首；
-        // 而宿主调度/页错误造成的长停顿不会把某个无关函数抬到第一。SVC 内的等待
-        // 已由 fnprof_pause 清掉，主线程的 host 调用接近 0，因此这里只需防外部停顿。
-        uint64_t cap = fnp_hz / 50ull + 1;
-        if (dt > cap) dt = cap;
-        if (dt) {
-            FnpSlot *s = fnp_slot(prev, 1);
-            if (s) s->ticks += dt;
-        }
-    }
+    fnp_flush(now);
     FnpSlot *s = fnp_slot(addr, 1);
     if (s) {
         s->entries++;
@@ -127,6 +181,28 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) {
 void fnprof_report(uint64_t frame, uint64_t span_ns) {
     if (!fnp_ready || !span_ns) return;
     __atomic_store_n(&fnp_busy, 1, __ATOMIC_RELAXED);
+    // 外部调用（SVC / host）的时间桶：本窗口内最耗时的几个 SVC 立即数。
+    enum { SVC_TOP = 5 };
+    struct SvcTop {
+        uint32_t imm;
+        uint64_t ticks, calls;
+    } stop[SVC_TOP];
+    memset(stop, 0, sizeof stop);
+    uint64_t svc_total = 0, svc_calls = 0;
+    for (int i = 0; i < FNP_SVC_N; i++) {
+        if (!fnp_svc_ticks[i]) continue;
+        svc_total += fnp_svc_ticks[i];
+        svc_calls += fnp_svc_calls[i];
+        for (int k = 0; k < SVC_TOP; k++) {
+            if (fnp_svc_ticks[i] > stop[k].ticks) {
+                memmove(&stop[k + 1], &stop[k], (SVC_TOP - 1 - k) * sizeof stop[0]);
+                stop[k].imm = (uint32_t)i;
+                stop[k].ticks = fnp_svc_ticks[i];
+                stop[k].calls = fnp_svc_calls[i];
+                break;
+            }
+        }
+    }
     enum { TOPN = 10 };
     struct Top {
         uint64_t addr, ticks, entries, caller;
@@ -152,8 +228,14 @@ void fnprof_report(uint64_t frame, uint64_t span_ns) {
         }
     double span_ms = (double)span_ns / 1e6;
     double total_ms = (double)total * 1e3 / (double)fnp_hz;
-    rt_log("[fnprof] frame %llu: main guest self-time %.1f ms of %.1f ms window (%.1f%%), top functions:",
-           (unsigned long long)frame, total_ms, span_ms, span_ms > 0 ? 100.0 * total_ms / span_ms : 0.0);
+    double svc_ms = (double)svc_total * 1e3 / (double)fnp_hz;
+    double host_ms = (double)fnp_host_ticks * 1e3 / (double)fnp_hz;
+    rt_log("[fnprof] frame %llu: main window %.1f ms: guest %.1f ms (%.1f%%), SVC %.1f ms (%llu calls), host %.1f ms",
+           (unsigned long long)frame, span_ms, total_ms, span_ms > 0 ? 100.0 * total_ms / span_ms : 0.0, svc_ms,
+           (unsigned long long)svc_calls, host_ms);
+    for (int k = 0; k < SVC_TOP && stop[k].ticks; k++)
+        rt_log("  svc %#04x: %.1f ms, %llu calls", stop[k].imm, (double)stop[k].ticks * 1e3 / (double)fnp_hz,
+               (unsigned long long)stop[k].calls);
     for (int k = 0; k < TOPN && top[k].addr; k++) {
         char d[128], c[160];
         ldr_describe(top[k].addr, d, sizeof d);
@@ -163,5 +245,8 @@ void fnprof_report(uint64_t frame, uint64_t span_ns) {
                (unsigned long long)top[k].entries, d, top[k].caller ? c : "?");
     }
     memset(fnp_tab, 0, sizeof fnp_tab);
+    memset(fnp_svc_ticks, 0, sizeof fnp_svc_ticks);
+    memset(fnp_svc_calls, 0, sizeof fnp_svc_calls);
+    fnp_host_ticks = 0;
     __atomic_store_n(&fnp_busy, 0, __ATOMIC_RELAXED);
 }

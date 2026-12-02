@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "host.h"
+#include "fnprof.h"
 #include "platform/platform.h"   // plat_thread_id: 《健身环大冒险》perf 归因按 host 线程区分统计槽位
 
 #define MAX_HOSTFN 4096   // dispatch.c holds HOST_CAP / 2 host functions
@@ -155,12 +156,17 @@ __attribute__((noinline)) static void hostfn_tracked(Cpu *c, Slot *s) {
     // 正常游玩 rt_trace 没有 PERF 位，这里只多一次判断；开 perf 时每次最外层调用多两次时钟读取。
     int occ_slot = -1;
     uint64_t occ_t0 = 0;
+    int outer = !*d;
     if (!*d && __builtin_expect((rt_trace & RT_TRACE_PERF) != 0, 0)) {
         occ_slot = perf_occ_slot(plat_thread_id());
         if (occ_slot >= 0) occ_t0 = perf_begin();
     }
+    // 《健身环大冒险》适配：XC3_FNPROF —— 只给最外层 host 调用计时；进入前先结算
+    // Guest 自耗时，返回后把 host 调用期间的时间单独记入 host 桶（见 runtime/fnprof.c）。
+    if (outer && __builtin_expect(g_fnprof != 0, 0)) fnprof_pause(1, 0);
     __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
     s->fn(c);
+    if (outer && __builtin_expect(g_fnprof != 0, 0)) fnprof_resume(1);
     if (occ_slot >= 0) {
         uint64_t ns = kern_now_ns() - occ_t0;
         perf_occ_add(occ_slot, s->occ_cat, ns);

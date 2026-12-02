@@ -149,9 +149,9 @@ static void get_info(Cpu *c, uint64_t pc) {
 static void svc_body(Cpu *c, uint32_t imm, uint64_t pc);
 
 void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
-    // 《健身环大冒险》适配：XC3_FNPROF 开启时，SVC 里的等待/阻塞不应算进上一个 Guest
-    // 函数的自耗时（fnprof_pause 只清本线程的 TLS，正常游玩 g_fnprof=0 时不执行）。
-    if (__builtin_expect(g_fnprof != 0, 0)) fnprof_pause();
+    // 《健身环大冒险》适配：XC3_FNPROF 开启时，先结算进入 SVC 前的 Guest 自耗时，并把
+    // SVC 处理/等待时间单独记到该立即数名下（见 runtime/fnprof.c）。
+    if (__builtin_expect(g_fnprof != 0, 0)) fnprof_pause(0, imm);
     // 《健身环大冒险》perf 归因：给“最外层 SVC”计时，归入 PERF_OCC_OS。SVC 里的阻塞等待
     // （WaitSynchronization、SleepThread、互斥量/条件变量等）都发生在 svc_body 内，因此一并计入；
     // 嵌套 SVC（host_depth 非 0）属于外层 host 调用的一部分，不重复计。正常游玩 rt_trace 没有
@@ -166,12 +166,14 @@ void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
     kern_checkpoint();
     if (__builtin_expect(!kern_host_track || !c->thread, 1)) {
         svc_body(c, imm, pc);
+        if (__builtin_expect(g_fnprof != 0, 0)) fnprof_resume(0);
         return;
     }
     void *t = c->thread;   // kern_host_track: the SVC counted in the thread's host depth (hostfn.c hostfn_tracked)
     int *d = kern_host_depth(t);
     __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
     svc_body(c, imm, pc);
+    if (__builtin_expect(g_fnprof != 0, 0)) fnprof_resume(0);
     if (occ_slot >= 0) perf_occ_add(occ_slot, PERF_OCC_OS, kern_now_ns() - occ_t0);
     int n = *d - 1;
     __atomic_store_n(d, n, __ATOMIC_RELAXED);
