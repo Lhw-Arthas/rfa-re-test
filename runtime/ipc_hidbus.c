@@ -115,13 +115,22 @@ typedef struct {
     uint8_t polling;         // EnableJoyPollingReceiveMode
     uint8_t reserved;
     uint32_t polling_mode;   // JoyPollingMode
-    uint64_t tmem_addr;      // transfer memory 的原始 guest 地址（tm->addr）
+    uint64_t tmem_addr;      // transfer memory 的原始 guest 地址（tm->addr 快照，已校验页对齐）
     uint64_t tmem_size;
-    // 《健身环大冒险》适配：客户端传入的 transfer memory 对象。本运行时的映射是
-    // “复制到客户端地址”，tm->mapped_addr 才是 guest 真正读的那份；后台 8 ms
-    // 采样线程在每次写入前读取它。客户端在轮询期间会一直持有这个句柄，因此指针
-    // 在 polling 置位期间有效（与 audren 保存 tm 指针的做法相同）。
-    IpcTransferMemory *tmem;
+    // 《健身环大冒险》适配（2026-12-02，修复“推压 Ring-Con 没反应”）：
+    // 客户端传入的是 transfer memory 的**内核句柄**，不是地址；句柄必须在每次使用时
+    // 通过 kern_handle_get(..., KERN_TMEM) 重新解析。旧实现缓存 IpcTransferMemory*
+    // 裸指针，而 ipc.c 的 ipc_handle_closed() 会在客户端 CloseHandle 时 free() 这个
+    // 对象，8 ms 写入线程随后读取的就是已释放内存（use-after-free）。实机日志里
+    // “transfer memory 0x10000002b+0x1000 is not writable” 中的 0x10000002b 既没有
+    // 4 KiB 对齐、也不在 guest 堆范围内，正是“句柄/垃圾值被当成地址”的典型特征。
+    // 现在只保存句柄 + 两个经过页对齐/范围/可读性校验的地址快照：
+    //   - 任何非页对齐/越界的值都不会被当作写入目标；
+    //   - 句柄失效（CloseHandle 后）时回退到最近一次确认有效的映射副本或源地址，
+    //     合法地址（如 0x13eae6000）绝不会被无效句柄覆盖成 0/垃圾值。
+    uint32_t tmem_handle;    // 客户端传入的 transfer memory 内核句柄（0 = 尚未解析成功）
+    uint32_t tmem_pad;       // 对齐填充，保证后面的 64 位字段自然对齐
+    uint64_t tmem_mapped;    // 客户端真正读写的映射副本地址快照（0 = 未知/非法）
     uint32_t command;        // 最近一次 Ring-Con 命令
     uint8_t reply[64];
     uint32_t reply_size;
@@ -520,6 +529,41 @@ static uint64_t sdk_module_base(void) {
     return base;
 }
 
+// ---- 《健身环大冒险》适配（2026-12-02）：transfer memory 句柄/地址解析 -----------------
+//
+// 实机症状：EnableJoyPollingReceiveMode 日志报告了合法地址 0x13eae6000，但 8 ms
+// 写入线程随后一直警告目标 “0x10000002b+0x1000 不可写”——环形缓冲一个字节都没
+// 写进去，推压 Ring-Con 毫无反应。0x10000002b 没有 4 KiB 对齐，也不是 guest 堆
+// 地址，是把句柄/垃圾值误当成地址的典型特征。下面三条规则从结构上杜绝它：
+//   1) 传给服务的 t_mem 是内核句柄，一律用 kern_handle_get(..., KERN_TMEM) 解析出
+//      IpcTransferMemory，再取 tm->addr；绝不把句柄本身存进 tmem_addr/mapped；
+//   2) 不缓存 IpcTransferMemory*（客户端 CloseHandle 后 ipc_handle_closed() 会
+//      free 它），只保存句柄，每次写入前重新解析，避免 use-after-free；
+//   3) 所有候选地址必须 4 KiB 对齐、低于 RT_ADDRESS_LIMIT 且可读，否则丢弃。
+#define HIDBUS_ADDR_PAGE 0x1000ull
+
+// 判断一个 64 位值能否作为 guest 可写地址使用。
+// svcCreateTransferMemory / svcMapTransferMemory 都要求页对齐，所以“未对齐”本身
+// 就足以判定它是句柄或损坏数据（例如 0x10000002b），绝不能拿去做 memcpy 目标。
+static int hidbus_addr_usable(uint64_t addr, uint64_t size) {
+    if (!addr || (addr & (HIDBUS_ADDR_PAGE - 1))) return 0;   // 空/未页对齐：不是合法地址
+    if (addr >= RT_ADDRESS_LIMIT || size > RT_ADDRESS_LIMIT - addr) return 0;   // 越界
+    return plat_mem_readable(addr, size);
+}
+
+// 通过客户端句柄重新解析它对应的 IpcTransferMemory。
+// 只有对象的大小和源地址都与 Enable 时记录的一致，才认为句柄仍指向同一个轮询
+// 缓冲区；如果句柄被客户端关闭后又被内核表复用给别的 transfer memory，这里会
+// 返回 NULL，写入线程改用地址快照，而不会误写别人的内存。
+static IpcTransferMemory *hidbus_slot_tmem(const HidbusSlot *slot) {
+    if (!slot->tmem_handle) return NULL;
+    IpcTransferMemory *tm = kern_handle_get(slot->tmem_handle, KERN_TMEM);
+    if (!tm) return NULL;                       // 客户端已 CloseHandle（旧指针此刻已悬空）
+    // addr/size 在 CreateTransferMemory 之后不可变，普通读取即可。
+    if (tm->addr != slot->tmem_addr || tm->size != slot->tmem_size) return NULL;
+    return tm;
+}
+
 // 每 1000 ms 打一行（force=1 时立即打）。index 必须等于 BusHandle.internal_index。
 // 《健身环大冒险》适配：默认不输出（XC3_HID_DIAG=1 才输出），避免轮询线程周期性地
 // 扫描 11 个槽位并格式化日志；开启后仍保持原来的 1 秒限频。
@@ -538,10 +582,10 @@ static void hidbus_diag_slot(const HidbusSlot *slot, unsigned index, int force) 
         if (plat_mem_readable(pa, 8)) memcpy(&acc, (const void *)(uintptr_t)pa, 8);
     }
     uint64_t dst = slot ? slot->tmem_addr : 0;
-    if (slot && slot->tmem) {
-        uint64_t mapped = __atomic_load_n(&slot->tmem->mapped_addr, __ATOMIC_RELAXED);
-        if (mapped) dst = mapped;
-    }
+    // 诊断打印必须和写入线程使用同一个目标：优先显示经过校验的映射副本快照，
+    // 否则显示原始 transfer memory 地址；未校验的 tmem->mapped_addr 不再直接采用。
+    if (slot && slot->tmem_mapped && hidbus_addr_usable(slot->tmem_mapped, HIDBUS_ACCESSOR_SIZE))
+        dst = slot->tmem_mapped;
     if (!acc) {
         rt_log("[HidBus] diag slot=%u: sdk accessor pointer is %s (sdk_base=%#llx, writer=%#llx)",
                index, base ? "NULL" : "unknown (sdk module not found)", (unsigned long long)base,
@@ -652,25 +696,66 @@ static void fill_polling_data(uint64_t addr, uint64_t size) {
 static int32_t g_poll_last_have[HIDBUS_MAX_DEVICES];        // 上一帧数据源：0=idle，1=物理 Ring-Con
 static uint64_t g_poll_heartbeat_ns[HIDBUS_MAX_DEVICES];    // 下一次心跳时间（0=立即打印第一条）
 static uint64_t g_poll_unwritable_ns[HIDBUS_MAX_DEVICES];   // “目标不可写”警告限流
+static uint64_t g_poll_badmapped_ns[HIDBUS_MAX_DEVICES];    // “映射地址非法”警告限流
+
+// 刷新并返回 slot 当前可写的目标地址（调用方持有 g_lock）。
+// 顺序：客户端映射副本（guest 真正读的那份）→ 原始 transfer memory 地址。
+// 每次都用句柄重新解析对象，绝不解引用可能已经被 CloseHandle 释放的旧指针。
+static uint64_t hidbus_refresh_target(HidbusSlot *slot, unsigned index) {
+    IpcTransferMemory *tm = hidbus_slot_tmem(slot);
+    if (tm) {
+        uint64_t mapped = __atomic_load_n(&tm->mapped_addr, __ATOMIC_RELAXED);
+        if (mapped) {
+            if (hidbus_addr_usable(mapped, HIDBUS_ACCESSOR_SIZE)) {
+                // 校验通过：这是客户端映射后真正读写的那份副本，记入快照。
+                slot->tmem_mapped = mapped;
+                g_poll_badmapped_ns[index] = 0;
+            } else {
+                // 实机日志里的 0x10000002b 就是走到这里：未对齐/越界/不可读。
+                // 丢弃它，绝不作为 memcpy 目标；继续使用上一轮确认有效的地址。
+                uint64_t now = plat_now_ns();
+                if (!g_poll_badmapped_ns[index] || now - g_poll_badmapped_ns[index] >= 2000000000ull) {
+                    g_poll_badmapped_ns[index] = now;
+                    rt_log("[HLE_WARN] hidbus: slot %u transfer memory handle=%#x reports mapped "
+                           "address %#llx, which is not a page-aligned readable guest address; "
+                           "ignoring it (src=%#llx, cached mapped=%#llx)",
+                           index, slot->tmem_handle, (unsigned long long)mapped,
+                           (unsigned long long)slot->tmem_addr,
+                           (unsigned long long)slot->tmem_mapped);
+                }
+            }
+        }
+    }
+    if (slot->tmem_mapped && hidbus_addr_usable(slot->tmem_mapped, HIDBUS_ACCESSOR_SIZE))
+        return slot->tmem_mapped;
+    if (slot->tmem_addr && slot->tmem_size >= HIDBUS_ACCESSOR_SIZE &&
+        hidbus_addr_usable(slot->tmem_addr, HIDBUS_ACCESSOR_SIZE))
+        return slot->tmem_addr;
+    return 0;
+}
 
 static void hidbus_poll_write(HidbusSlot *slot, unsigned index) {
     if (index >= HIDBUS_MAX_DEVICES) return;
-    uint64_t dst = slot->tmem_addr;
-    if (slot->tmem) {
-        uint64_t mapped = __atomic_load_n(&slot->tmem->mapped_addr, __ATOMIC_RELAXED);
-        if (mapped) dst = mapped;
-    }
+    // 《健身环大冒险》适配（2026-12-02）：写入目标必须由“句柄 → IpcTransferMemory →
+    // 经过校验的地址快照”这条链路得出。旧实现直接信任 cached 的 tmem 裸指针，
+    // 客户端 CloseHandle 后这里读到的是已释放内存，可能把 0x10000002b 这类句柄值
+    // 当成地址；现在非法值会在 hidbus_refresh_target() 里被丢弃并回退到合法地址。
+    uint64_t dst = hidbus_refresh_target(slot, index);
     uint64_t now = plat_now_ns();
-    if (!dst || slot->tmem_size < HIDBUS_ACCESSOR_SIZE || !plat_mem_readable(dst, HIDBUS_ACCESSOR_SIZE)) {
+    if (!dst) {
         // 审计要点：这里以前是静默 return。如果重连流程让客户端重新映射了 transfer
         // memory、而 slot 仍指向旧地址，写入线程会“活着但什么都没写”。现在每 2 秒
         // 打一条警告并继续每 8 ms 重试，直到下一次 EnableJoyPollingReceiveMode 更新
-        // tmem 地址或映射恢复可写——不会悄悄停掉轮询。
+        // tmem 记录或映射恢复可写——不会悄悄停掉轮询。
+        // 日志同时打印句柄、源地址和映射快照，下一轮实机日志可以直接判断是哪一项
+        // 变成了非法值（句柄绝不应该出现在这两个地址字段里）。
         if (!g_poll_unwritable_ns[index] || now - g_poll_unwritable_ns[index] >= 2000000000ull) {
             g_poll_unwritable_ns[index] = now;
-            rt_log("[HLE_WARN] hidbus: polling enabled on slot %u but transfer memory %#llx+%#llx is "
-                   "not writable; writer keeps retrying every 8 ms (waiting for the client mapping)",
-                   index, (unsigned long long)dst, (unsigned long long)slot->tmem_size);
+            rt_log("[HLE_WARN] hidbus: polling enabled on slot %u but transfer memory is not writable "
+                   "(handle=%#x src=%#llx mapped=%#llx size=%#llx); writer keeps retrying every 8 ms "
+                   "(waiting for the client mapping)",
+                   index, slot->tmem_handle, (unsigned long long)slot->tmem_addr,
+                   (unsigned long long)slot->tmem_mapped, (unsigned long long)slot->tmem_size);
         }
         return;
     }
@@ -757,12 +842,14 @@ static void hidbus_polling_main(void *arg) {
         plat_mutex_lock(&g_lock);
         for (unsigned i = 0; i < HIDBUS_MAX_DEVICES; i++) {
             HidbusSlot *s = &g_slots[i];
-            // 《健身环大冒险》适配（F5 审计）：只要 polling 开启就继续写，不因为
-            // Joy-Con 蓝牙会话重连而跳过。目标地址优先用客户端真实映射的副本
-            // （tmem->mapped_addr）；原始 tmem_addr 只作兜底，因此两者任一非零都算
-            // 可写目标。hidbus_poll_write 每帧都会重新读取映射地址。
-            uint64_t mapped = s->tmem ? __atomic_load_n(&s->tmem->mapped_addr, __ATOMIC_RELAXED) : 0;
-            if (!s->handle || !s->polling || (!s->tmem_addr && !mapped)) continue;
+            // 《健身环大冒险》适配（F5 审计 + 2026-12-02 句柄/地址修复）：只要 polling
+            // 开启就继续写，不因为 Joy-Con 蓝牙会话重连而跳过。目标地址由
+            // hidbus_poll_write -> hidbus_refresh_target 每帧用句柄重新解析：
+            // 优先客户端映射副本（tmem_mapped），原始 tmem_addr 只作兜底。这里只做
+            // 粗筛，三种来源任一存在就让写入线程进去校验；即使全部非法，也会按
+            // 2 秒限频打印带 handle/src/mapped 的诊断警告，而不是悄悄停摆。
+            if (!s->handle || !s->polling || (!s->tmem_addr && !s->tmem_mapped && !s->tmem_handle))
+                continue;
             // 只有 internal_index 0 的真实 Ring-Con 总线才写轮询数据；其余总线是
             // HidbusStubbed（见 slot_is_ringcon 处的中文说明）。
             if (!slot_is_ringcon(i)) continue;
@@ -875,7 +962,11 @@ void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
             slot->initialized = 0;
             slot->enabled = 0;
             slot->polling = 0;
-            slot->tmem = NULL;
+            // 《健身环大冒险》适配（2026-12-02）：Finalize 后整组 transfer memory
+            // 记录一起清空。这里只清快照，不 close 客户端句柄（句柄由客户端自己
+            // CloseHandle）；写入线程随后看到的 tmem_handle=0，不会再解引用对象。
+            slot->tmem_handle = 0;
+            slot->tmem_mapped = 0;
             slot->tmem_addr = 0;
             slot->tmem_size = 0;
             if (slot->event_w) {
@@ -1015,8 +1106,39 @@ void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
         if (rq->data_size >= 8) memcpy(&mode, rq->data + 4, 4);
         if (rq->data_size >= 16) memcpy(&h, rq->data + 8, 8);
         HidbusSlot *slot = slot_for_handle(h);
-        uint32_t handle = rq->ncopy ? rq->copy[0] : (rq->nmove ? rq->move[0] : 0);
-        IpcTransferMemory *tm = handle ? kern_handle_get(handle, KERN_TMEM) : NULL;
+        // ---- 《健身环大冒险》适配（2026-12-02）：t_mem 是内核句柄，不是地址 ----
+        // 客户端（SDK）通过 HIPC copy handle 传入 transfer memory 的**内核句柄**，
+        // 例如日志里的 handle=0x10000002b；它必须经 kern_handle_get(..., KERN_TMEM)
+        // 解析成 IpcTransferMemory，再取 tm->addr（真正的 guest 地址，例如
+        // 0x13eae6000）。旧实现只盲取 copy[0]，且对解析结果不做任何校验；一旦
+        // SDK 把句柄放进 move 列表、或 copy[0] 是别的对象，后续写入线程就可能
+        // 把句柄/垃圾值当成地址（“transfer memory 0x10000002b+0x1000 is not
+        // writable” 的由来）。这里改为：
+        //   1) copy 列表 + move 列表里的候选句柄逐个解析，只接受 transfer memory；
+        //   2) 对象大小至少覆盖 JoyEnableSixAxisDataAccessor（0x190 字节）；
+        //   3) 对象 addr 必须 4 KiB 对齐并位于 guest 地址空间内；
+        //   4) 绝不把句柄值本身写进 tmem_addr / tmem_mapped。
+        uint32_t cand[16];
+        unsigned ncand = 0;
+        for (unsigned i = 0; i < rq->ncopy && ncand < 16; i++) cand[ncand++] = rq->copy[i];
+        for (unsigned i = 0; i < rq->nmove && ncand < 16; i++) cand[ncand++] = rq->move[i];
+        IpcTransferMemory *tm = NULL;
+        uint32_t tmem_handle = 0;
+        for (unsigned i = 0; i < ncand; i++) {
+            IpcTransferMemory *t = kern_handle_get(cand[i], KERN_TMEM);
+            if (!t) continue;   // 不是 transfer memory（事件/会话等句柄）：跳过
+            if (t->size < HIDBUS_ACCESSOR_SIZE) continue;   // 装不下 11 槽访问器
+            if ((t->addr & (HIDBUS_ADDR_PAGE - 1)) || t->addr >= RT_ADDRESS_LIMIT) {
+                // 对象里的 addr 未页对齐：数据不可信，绝不能拿它当写入目标。
+                rt_log("[HLE_WARN] hidbus: transfer memory handle=%#x resolved to non-page-aligned "
+                       "address %#llx (size %#llx); ignoring this candidate", cand[i],
+                       (unsigned long long)t->addr, (unsigned long long)t->size);
+                continue;
+            }
+            tm = t;
+            tmem_handle = cand[i];
+            break;
+        }
         if (slot && !slot_is_ringcon(handle_slot(h))) {
             // yuzu HidbusStubbed::OnUpdate 对轮询只打印 “Polling mode not supported”。
             // stub 总线不写 transfer memory，也不启动任何后台写入；游戏看到
@@ -1029,13 +1151,38 @@ void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
         // 除了在 Enable 时写一份完整初始缓冲，还要启动 8 ms 后台线程持续更新
         // latest_entry / sampling_number 并把真实 Ring-Con 力度写进去。
         hidbus_start_polling_thread();
+        uint64_t log_src = 0, log_size = 0, log_mapped = 0;
         if (slot) {
             plat_mutex_lock(&g_lock);
+            // 竞态保护：从解析句柄到进入锁之间，其它 guest 线程可能已经 CloseHandle
+            // 了这个 transfer memory（ipc_handle_closed 会 free 掉对象）。进入锁后
+            // 用句柄重新确认对象仍存在且身份一致，避免读取已释放的 tm。
+            if (tmem_handle) {
+                IpcTransferMemory *live = kern_handle_get(tmem_handle, KERN_TMEM);
+                if (!live || live != tm || live->addr != tm->addr || live->size != tm->size)
+                    tm = NULL;
+            }
             slot->polling = 1;
             slot->polling_mode = mode;
-            slot->tmem = tm;
-            slot->tmem_addr = tm ? tm->addr : 0;
-            slot->tmem_size = tm ? tm->size : tmem_size;
+            if (tm) {
+                // 解析成功：整组“句柄 + 源地址 + 大小 + 映射快照”必须来自同一个对象，
+                // 因此一起替换，避免新旧会话字段混搭。
+                slot->tmem_handle = tmem_handle;
+                slot->tmem_addr = tm->addr;
+                slot->tmem_size = tm->size;
+                // 客户端通常先 MapTransferMemory 再 Enable；映射副本地址只有通过
+                // 页对齐/范围/可读性校验才采纳，否则留 0，由写入线程在句柄仍有效
+                // 期间继续刷新（客户端也可能在 Enable 之后才映射）。
+                uint64_t mapped = __atomic_load_n(&tm->mapped_addr, __ATOMIC_RELAXED);
+                slot->tmem_mapped =
+                    (mapped && hidbus_addr_usable(mapped, HIDBUS_ACCESSOR_SIZE)) ? mapped : 0;
+            } else if (!slot->tmem_addr) {
+                // 解析失败且没有历史合法地址：清掉句柄（大小只用于诊断）。
+                // 若已有历史合法地址（例如 F5 前会话的 0x13eae6000），绝不覆盖它，
+                // 无效句柄不能把好地址冲掉，否则轮询会彻底停摆。
+                slot->tmem_handle = 0;
+                slot->tmem_size = 0;
+            }
             unsigned idx = handle_slot(h);
             if (idx < HIDBUS_MAX_DEVICES) {
                 // 《健身环大冒险》适配：每一轮 EnableJoyPollingReceiveMode（游戏重新初始化
@@ -1043,18 +1190,29 @@ void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
                 // 看到新会话第一帧的 sampling/source，确认写入线程没有停在旧会话。
                 g_poll_heartbeat_ns[idx] = 0;
                 g_poll_unwritable_ns[idx] = 0;
+                g_poll_badmapped_ns[idx] = 0;
             }
             update_entry(slot, handle_slot(h));
-            if (slot->tmem_addr) {
-                // 客户端可能在 Enable 之前就已经映射好了；优先写它真正读的那份副本。
-                uint64_t mapped = tm ? __atomic_load_n(&tm->mapped_addr, __ATOMIC_RELAXED) : 0;
-                fill_polling_data(mapped ? mapped : slot->tmem_addr, slot->tmem_size);
-            }
+            // 客户端可能在 Enable 之前就已经映射好了；优先写它真正读的那份副本。
+            // 目标地址统一走 hidbus_refresh_target() 的校验链路，非法值一律回退。
+            uint64_t target = hidbus_refresh_target(slot, idx);
+            if (target) fill_polling_data(target, slot->tmem_size);
+            log_src = slot->tmem_addr;
+            log_size = slot->tmem_size;
+            log_mapped = slot->tmem_mapped;
             plat_mutex_unlock(&g_lock);
         }
-        rt_log("[HLE_INFO] hidbus: EnableJoyPollingReceiveMode(size=%u, mode=%u, handle=%#llx, tmem=%#llx+%#llx)",
-               tmem_size, mode, (unsigned long long)h, (unsigned long long)(tm ? tm->addr : 0),
-               (unsigned long long)(tm ? tm->size : 0));
+        rt_log("[HLE_INFO] hidbus: EnableJoyPollingReceiveMode(size=%u, mode=%u, handle=%#llx, "
+               "tmem_handle=%#x, tmem=%#llx+%#llx, mapped=%#llx)",
+               tmem_size, mode, (unsigned long long)h, tmem_handle, (unsigned long long)log_src,
+               (unsigned long long)log_size, (unsigned long long)log_mapped);
+        if (slot && !tm)
+            rt_log("[HLE_WARN] hidbus: EnableJoyPollingReceiveMode(handle=%#llx) could not resolve a "
+                   "transfer memory from the request handles (copy=%u move=%u, copy[0]=%#x, move[0]=%#x); "
+                   "keeping the previous validated target (src=%#llx, mapped=%#llx)",
+                   (unsigned long long)h, rq->ncopy, rq->nmove,
+                   rq->ncopy ? rq->copy[0] : 0, rq->nmove ? rq->move[0] : 0,
+                   (unsigned long long)log_src, (unsigned long long)log_mapped);
         // 诊断（《健身环大冒险》力值核对）：把轮询启动这一刻真正会送进
         // RingConData.data 的数值打印出来。have=0 表示原装 Ring-Con 还没连上，
         // 游戏看到的是 idle 2280；have=1 时 raw 是手柄原始压力值（本机静止约
