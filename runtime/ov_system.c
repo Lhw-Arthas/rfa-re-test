@@ -26,6 +26,7 @@
 #include "ipc.h"
 #include "ov.h"
 #include "platform/platform.h"
+void gfx_present_menu_refresh(void);
 
 #define NFP_R_DEVICE_NOT_FOUND 0x8073u     // nfp: no NFC reader on the host
 #define ACCOUNT_R_INVALID 0x7c67u          // MacNativeGames' result for an unknown user handle or uid
@@ -1427,6 +1428,7 @@ static void ov_web_session_start(Cpu *c) {
     }
 
     plat_xchg32(&rfa_profile_popup_open, 1);
+    gfx_present_menu_refresh();
     rt_log("[HLE_INFO] nn::web::OfflineWebSession::Start -> opening ImGui Profile Settings popup");
     ret_x(c, 0);
 }
@@ -1631,4 +1633,13 @@ HOST_OVERRIDE("_ZN2nn3web17OfflineWebSession14WaitForExitEv", ov_web_session_wai
 HOST_OVERRIDE("_ZN2nn3web17OfflineWebSession6AppearEPb", ov_web_session_appear);
 HOST_OVERRIDE("_ZN2nn3web17OfflineWebSession11RequestExitEv", ov_web_session_request_exit);
 HOST_OVERRIDE("_ZN2nn3web17OfflineWebSession13TryPopMessageEPmPvm", ov_web_session_try_pop_msg);
+// 拦截内联展开后的 nn::web::detail::WebSessionImpl 内部方法
+HOST_OVERRIDE("_ZN2nn3web6detail14WebSessionImplC1Ev", ov_nop);
+HOST_OVERRIDE("_ZN2nn3web6detail14WebSessionImplC2Ev", ov_nop);
+HOST_OVERRIDE("_ZN2nn3web6detail14WebSessionImplD1Ev", ov_nop);
+HOST_OVERRIDE("_ZN2nn3web6detail14WebSessionImplD2Ev", ov_nop);
+HOST_OVERRIDE("_ZN2nn3web6detail14WebSessionImpl6appearEv", ov_web_session_wait_exit);
+HOST_OVERRIDE("_ZN2nn3web6detail14WebSessionImpl11waitForExitEv", ov_web_session_wait_exit);
+HOST_OVERRIDE("_ZN2nn3web6detail14WebSessionImpl11requestExitEv", ov_web_session_request_exit);
+HOST_OVERRIDE("_ZN2nn3web6detail14WebSessionImpl13tryPopMessageEPmPvm", ov_web_session_try_pop_msg);
 
