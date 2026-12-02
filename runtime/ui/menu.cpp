@@ -33,6 +33,7 @@ extern "C" {
 #include "vk_fg.h"
 #include "ui/menu.h"
 #include "ui_text.h"
+#include "rfa_menu.h"
 // host.h and vk.h pull in cpu.h, which is C only: the functions the menu needs from them, as declared there.
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void vk_queue_lock(void);
@@ -86,8 +87,17 @@ static void set_open(int open) { change_open(open); }
 static int g_failed_flag();
 extern "C" int menu_is_open(void) { return g_open.load(std::memory_order_relaxed); }
 extern "C" void menu_toggle(void) {
+    // 《健身环大冒险》个人菜单显示期间，F1/Esc 不能把运行时菜单关掉：否则游戏输入
+    // 会被重新放开，而游戏此时正卡在离线网页会话循环里等待我们发消息。
+    if (rfa_menu_active()) return;
     if (!g_failed_flag()) change_open(-1);   // change_open 内会请求宿主 Present（停帧时主动刷新菜单）
 }
+
+// 《健身环大冒险》适配：ov_web.c 的 nn::web::OfflineWebSession::Start/Finalize 调用。
+// 打开时复用现有菜单后端并屏蔽游戏输入；关闭时恢复。真正的窗口内容由
+// ui/rfa_menu.cpp 的 rfa_menu_layout 绘制。
+extern "C" void menu_game_menu_open(void) { set_open(1); }
+extern "C" void menu_game_menu_close(void) { set_open(0); }
 
 // ---- events from the window adapter, queued while the menu is open; the present path hands them to ImGui
 enum { EV_KEY, EV_POS, EV_BUTTON, EV_WHEEL, EV_FOCUS, EV_MAX = 256 };
@@ -1171,7 +1181,10 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     if (g_test.next_set < g_test.n_sets && frame >= g_test.sets[g_test.next_set].frame) test_apply_sets(frame);
     if (g_perf_save.exchange(0)) cfg_save();
     perf_tick(plat_now_ns(), t);
-    bool open = g_open.load(std::memory_order_relaxed);
+    // 《健身环大冒险》：nn::web 会话进行中时，即使 g_open 尚未置位也要绘制；
+    // 布局阶段会改画 rfa_menu_layout（原生个人菜单），而不是运行时的设置页。
+    bool game_menu = rfa_menu_active() != 0;
+    bool open = game_menu || g_open.load(std::memory_order_relaxed);
     if (!open) {
         if (g_save_pending) g_save_pending = opt_save_tick(1);   // closed: the last change goes to xc3.ini now
         if (g_test.at && !g_test.opened && frame >= g_test.at) {
@@ -1228,10 +1241,11 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     }
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
-    if (open) layout_menu(t->width, t->height, scale);
+    if (game_menu) rfa_menu_layout(t->width, t->height, scale);
+    else if (open) layout_menu(t->width, t->height, scale);
     perf_draw(t, scale);
     ImGui::Render();
-    if (open) g_save_pending = opt_save_tick(0);
+    if (open && !game_menu) g_save_pending = opt_save_tick(0);
     g_cost_ns += plat_now_ns() - t0;
     if (g_test.page >= 0 && frame >= g_test.opened + g_test.per_page * (uint64_t)(g_test.page + 1)) {
         static char path[512];   // this frame's image goes to a file; then the next tab, or the menu closes

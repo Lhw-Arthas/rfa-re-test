@@ -25,6 +25,11 @@ extern "C" {
 int menu_is_open(void);
 void menu_toggle(void);                   // F1 / Esc on the keyboard, Minus+Plus on the pad
 void menu_perf_cycle(void);               // F10: the performance overlay off, fps, full
+// 《健身环大冒险》个人菜单（runtime/ov_web.c 的 nn::web 替代实现）：
+// 游戏启动离线网页会话时强制打开运行时菜单并屏蔽游戏输入；会话结束后关闭。
+// 此时 layout_menu 不会绘制，而是由 ui/rfa_menu.cpp 绘制原生个人菜单。
+void menu_game_menu_open(void);
+void menu_game_menu_close(void);
 
 // ---- events from the window adapter, used only while the menu is open. key: an ImGuiKey; coordinates in pixels of the
 // window's client area, which is the swapchain image.

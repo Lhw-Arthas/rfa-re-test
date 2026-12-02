@@ -729,6 +729,48 @@ static void ov_profile_image(Cpu *c) {
     ret_x(c, 0);
 }
 
+// 《健身环大冒险》适配：Result LoadCachedNintendoAccountInfo(CachedNintendoAccountInfo *out,
+//     const UserHandle &user, void *buffer, size_t size)
+//
+// 实机崩溃（进入冒险地图后打开“个人菜单”时 100% 复现）：
+//   FATAL: access violation at host ... reading address 0x1
+//   in lifted function sdk+0x1216b0
+//     (_ZN2nn7account29LoadCachedNintendoAccountInfoEPNS0_25CachedNintendoAccountInfoERKNS0_10UserHandleEPvm)
+//   x1 = UserHandle 指针，pc 在 sdk 的该函数内。
+//
+// 根因：本运行时的 UserHandle 是宿主伪造的 {Uid, token}（24 字节，token 在 +0x10）；
+// SDK 自带的实现把 +0x10 当作内部 account 客户端对象指针直接解引用。Initialize 是宿主
+// stub，该内部对象从未创建，于是 token=1 时读到地址 0x1。与上面 Finalize /
+// IsNetworkServiceAccountAvailable 的说明完全同源。
+//
+// CachedNintendoAccountInfo 的公开布局由 sdk 的 GetBirthday/GetGender/GetCountry/GetRegion
+// 反编译确认（rfa 1.2.0 的 sdk）：
+//   +0x00 birthday[16]  +0x10 gender[8]  +0x20 country[4]  +0x24 region[4]
+// 游戏 f_7100255970 只调用 GetBirthday，并把生日的前 4 个字符（出生年份）写进存档配置；
+// 因此这里填 "1990-01-01" 即可让菜单拿到一个合法年份。其余字段也一并填好，避免将来
+// 其他 UI 路径读取到未初始化内存。
+//
+// 注意：out 是调用方栈上的 104 字节缓冲区（f_7100255970 的 v15[104]），CachedNintendoAccountInfo
+// 的构造函数是空实现，所以这里必须把整块清零后再写字符串。
+static void ov_cached_account_info(Cpu *c) {
+    uint8_t *out = arg_p(c, 0);
+    const void *user = arg_p(c, 1);
+    if (out) {
+        memset(out, 0, 0x68);                    // 游戏为该结构预留 104 字节
+        memcpy(out + 0x00, "1990-01-01", 10);    // 生日：前四位 1990 即出生年份
+        out[0x10] = '0';                         // 性别代码（字符串，NUL 结尾）
+        out[0x20] = 'J'; out[0x21] = 'P';        // 国家代码
+        out[0x24] = 'J'; out[0x25] = 'P';        // 地区代码
+    }
+    static volatile int32_t logs;
+    if (plat_xadd32(&logs, 1) < 4) {
+        char at[128];
+        rt_log("[HLE_INFO] nn::account::LoadCachedNintendoAccountInfo -> offline birthday 1990-01-01 "
+               "(out=%p, user=%p, caller=%s)", (void *)out, (void *)user, caller(c, at, sizeof at));
+    }
+    ret_x(c, 0);   // ResultSuccess
+}
+
 // void Finalize(): 与 Initialize 配对。SDK 实现会销毁内部服务客户端对象，而该对象在
 // 本运行时里从未创建（Initialize 也是宿主 stub），因此必须一并接管为安全的空操作。
 static void ov_account_finalize(Cpu *c) {
@@ -1469,6 +1511,10 @@ HOST_OVERRIDE("_ZN2nn7account12GetUserCountEPi", ov_user_count);
 HOST_OVERRIDE("_ZN2nn7account34IsUserRegistrationRequestPermittedEPb", ov_registration_permitted);
 HOST_OVERRIDE("_ZN2nn7account16LoadProfileImageEPmPvmRKNS0_3UidE", ov_profile_image);
 HOST_OVERRIDE("_ZN2nn7account8FinalizeEv", ov_account_finalize);
+// 《健身环大冒险》个人菜单：必须先于 SDK 客户端实现接管，否则会按伪 UserHandle 的
+// token 字段解引用内部对象（token=1 → 读地址 0x1，见函数上方注释）。
+HOST_OVERRIDE("_ZN2nn7account29LoadCachedNintendoAccountInfoEPNS0_25CachedNintendoAccountInfoERKNS0_10UserHandleEPvm",
+              ov_cached_account_info);
 HOST_OVERRIDE("_ZN2nn7account44EnsureNetworkServiceAccountIdTokenCacheAsyncEPNS0_12AsyncContextERKNS0_10UserHandleE", ov_no_nsa);
 HOST_OVERRIDE("_ZN2nn7account17GetLastOpenedUserEPNS0_3UidE", ov_last_user);
 HOST_OVERRIDE("_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE", ov_no_nsa);
