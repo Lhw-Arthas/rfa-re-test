@@ -779,6 +779,31 @@ static void ov_nsa_is_available(Cpu *c) {
     ret_x(c, 0);   // ResultSuccess：bool 已明确写成“无网络账号”
 }
 
+// 《健身环大冒险》适配：Result LoadCachedNintendoAccountInfo(
+//     CachedNintendoAccountInfo *out_info, const UserHandle &user, void *work_buf, size_t work_buf_size)
+// 根因与 ov_nsa_is_available 相同：原版 SDK 会解引用 Initialize 未创建的服务客户端对象，
+// 导致在个人菜单界面读取地址 0x1 崩溃。离线主机没有关联任天堂账号，清空输出结构体后直接返回
+// ACCOUNT_R_NSA_UNAVAILABLE (0x2307c)，与 GetNetworkServiceAccountId 等接口保持一致。
+static void ov_load_cached_nsa_info(Cpu *c) {
+    void *out_info = arg_p(c, 0);
+    const UserHandle *user = arg_p(c, 1);
+    size_t work_size = (size_t)arg_x(c, 3);
+
+    // CachedNintendoAccountInfo 在 Switch SDK 中大小为 0x100 字节，写前检查 guest 内存可写性
+    if (out_info && plat_mem_readable((uint64_t)(uintptr_t)out_info, 0x100)) {
+        memset(out_info, 0, 0x100);
+    }
+
+    static volatile int32_t logs;
+    if (plat_xadd32(&logs, 1) < 8) {
+        rt_log("[HLE_INFO] nn::account::LoadCachedNintendoAccountInfo -> %#x (offline host, "
+               "out_info=%p, user=%p, work_size=%#llx)",
+               ACCOUNT_R_NSA_UNAVAILABLE, out_info, (const void *)user, (unsigned long long)work_size);
+    }
+    ret_x(c, ACCOUNT_R_NSA_UNAVAILABLE);
+}
+
+
 // Result GetNickname(Nickname *out, const Uid &): 33 bytes, NUL-terminated UTF-8
 static void ov_nickname(Cpu *c) {
     char *out = arg_p(c, 0);
@@ -1477,6 +1502,8 @@ HOST_OVERRIDE("_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10User
 HOST_OVERRIDE("_ZN2nn7account32IsNetworkServiceAccountAvailableEPbRKNS0_10UserHandleE", ov_nsa_is_available);
 HOST_OVERRIDE("_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE", ov_no_nsa);
 HOST_OVERRIDE("_ZN2nn7account37LoadNetworkServiceAccountIdTokenCacheEPmPcmRKNS0_10UserHandleE", ov_no_nsa);
+HOST_OVERRIDE("_ZN2nn7account29LoadCachedNintendoAccountInfoEPNS0_25CachedNintendoAccountInfoERKNS0_10UserHandleEPvm",
+              ov_load_cached_nsa_info);
 
 HOST_OVERRIDE("_ZN2nn2oe31EnterExitRequestHandlingSectionEv", ov_nop);
 HOST_OVERRIDE("_ZN2nn2oe31LeaveExitRequestHandlingSectionEv", ov_nop);
