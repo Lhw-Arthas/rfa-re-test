@@ -2910,9 +2910,6 @@ void kern_job_poll(void) {
     }
     uint32_t word = __atomic_load_n((const uint32_t *)(uintptr_t)waddr, __ATOMIC_RELAXED);
     if (word == 2) {
-        // 《健身环大冒险》适配：事件字已经变成 2（SIGNALLED），但主线程仍留在 W_ADDRESS 队列里
-        // （free_cores 并行模式下 LightEvent 的 signal 落在了主线程登记等待之前，或唤醒丢失）。
-        // 立刻拿 G 锁补发一次 wake，消除 30~250 ms 的假死等待。
         lock();
         if (m->wkind == W_ADDRESS && m->waddr == waddr &&
             __atomic_load_n((const uint32_t *)(uintptr_t)waddr, __ATOMIC_RELAXED) == 2) {
@@ -2921,6 +2918,41 @@ void kern_job_poll(void) {
         unlock();
         g_inflight_job = 0;
         return;
+    }
+    if (word == 1) {
+        // 《健身环大冒险》适配：主线程等在 LightEvent (waddr) 上时，防止因 free_cores 多核时序竞态
+        // 导致 Worker 信号丢失或陈旧活跃位，从而硬等 80ms~4s 超时。
+        static _Thread_local uint64_t le_addr, le_since;
+        uint64_t now = kern_now_ns();
+        if (le_addr != waddr) {
+            le_addr = waddr;
+            le_since = now;
+        }
+        if (now - le_since >= 500000ull) {   // 等待超过 0.5 ms
+            int ready = 0;
+            // 情况 1：f_7001397dc0 / f_7001398730 显示列表调度器（LightEvent 在 sched+0x48，活跃掩码在 sched+0x858）
+            uint64_t sched = waddr - 0x48ull;
+            uint32_t st48 = 0, act858 = 1, act854 = 1;
+            if (dbg_u32(sched + 0x48ull, &st48) && dbg_u32(sched + 0x858ull, &act858) &&
+                dbg_u32(sched + 0x854ull, &act854)) {
+                if ((st48 == 4u || st48 == 5u) && act858 == 0u && act854 == 0u) ready = 1;
+            }
+            lock();
+            if (m->wkind == W_ADDRESS && m->waddr == waddr &&
+                __atomic_load_n((const uint32_t *)(uintptr_t)waddr, __ATOMIC_RELAXED) == 1) {
+                if (!ready && kern_task_event_all_asleep(waddr)) ready = 1;
+                if (ready) {
+                    __atomic_store_n((uint32_t *)(uintptr_t)waddr, 2u, __ATOMIC_RELEASE);
+                    wake(m, 0);
+                    le_addr = 0;
+                }
+            }
+            unlock();
+            if (ready) {
+                g_inflight_job = 0;
+                return;
+            }
+        }
     }
     if (word != 1) {   // 主线程已不在这个事件上等待：清掉“进行中”计时
         g_inflight_job = 0;
