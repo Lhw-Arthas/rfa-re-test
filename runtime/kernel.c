@@ -4955,6 +4955,11 @@ void kern_fiber_current(Cpu *c) {
     c->x[0] = t && t->fiber ? t->fiber->addr : 0;
 }
 
+uint32_t kern_cur_thread_handle(void) {
+    RtThread *t = tcur;
+    return t ? (uint32_t)t->handle : 0u;
+}
+
 
 HOST_OVERRIDE(KERN_SYM_INITIALIZE_FIBER, kern_fiber_initialize);
 HOST_OVERRIDE(KERN_SYM_FINALIZE_FIBER, kern_fiber_finalize);
