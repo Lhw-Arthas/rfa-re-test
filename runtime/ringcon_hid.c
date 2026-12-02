@@ -189,7 +189,7 @@
 #define RINGCON_IR_FRAG_RETRY_NS 2500000000ull
 // 相机在出 0x31 数据片、但连续 3 s 没有任何“全帧形状”包（游戏解码器唯一接受的
 // 手形包）：说明当前模式/寄存器组合下插件没识别到手指，换下一个变体。
-#define RINGCON_IR_SHAPE_RETRY_NS 3000000000ull
+#define RINGCON_IR_SHAPE_RETRY_NS 2500000000ull
 
 // 手部分析自适应变体。实机日志（2026-12）显示：相机在 mode 0x08 + 0x0009=7 下
 // 以 ~67 Hz 持续输出 mode-1 包，但 jaimev2 包头里 HasFullFrameShape 一直是 0，
@@ -2236,11 +2236,56 @@ static int ir_write_ir_registers(JoyDev *d) {
     return 1;
 }
 
-// 应用一个自适应变体：按需换相机模式/分片数（ConfigureIR），再重写全部寄存器。
-// 寄存器-only 的变体不重发 ConfigureIR，切换只需几百毫秒。
-// 返回 1 表示 ConfigureIR（若需要）和寄存器都成功。
+// 让 MCU 重新进入 IR 模式 5。实机日志（2026-12）显示：相机在 0x31 数据流
+// 持续输出时，寄存器写会回 0x21 data=0x03（不是 0x13/0x23）并一直超时——
+// 即流式状态下 MCU 拒绝重新配置。必须先 0x22=0/1 复位 MCU、重新 SetMCUMode(5)，
+// 再 ConfigureIR + 写寄存器（与 yuzu 的 SetIrsConfig -> DisableIrs/EnableIrs 一致）。
+// 返回 1 表示已进入模式 5。
+static int ir_enter_mcu_ir(JoyDev *d) {
+    uint8_t rep[0x30];
+    // 先关 MCU（停止 0x31 数据流），再重发 0x31 报告模式（jctool 的顺序：
+    // SetInputReportMode 必须在 EnableMCU 之前，且不应在 IR 流进行中发送）。
+    uint8_t off = 0;
+    int off_ok = send_sub(d, 0x22, &off, 1, rep, sizeof rep);
+    rt_log("[RingCon] right: IR re-entry: MCU disable (0x22=0) -> %s",
+           off_ok ? "acked" : "no ack (continuing)");
+    pump_reports(d, 40000000ull);
+    // MCU 复位不会改变 HID 报告模式，但重发一次 0x31 更稳（有些固件会回退到 0x3F）。
+    uint8_t mode31 = 0x31;
+    if (!send_sub(d, 0x03, &mode31, 1, rep, sizeof rep))
+        rt_log("[HLE_WARN] ringcon-hid: IR re-entry: SET_REPORT_MODE(0x31) was not acknowledged; "
+               "continuing (the report mode normally survives an MCU reset)");
+    uint8_t on = 1;
+    if (!send_sub(d, 0x22, &on, 1, rep, sizeof rep)) {
+        rt_log("[HLE_WARN] ringcon-hid: IR re-entry: MCU enable (0x22=1) failed");
+        return 0;
+    }
+    pump_reports(d, 70000000ull);
+    if (ir_wait_mcu_mode(d, 0x01, 800000000ull) <= 0)
+        rt_log("[HLE_WARN] ringcon-hid: IR re-entry: no Standby report within 800 ms");
+    pump_reports(d, 100000000ull);
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint8_t cfg[0x26];
+        memset(cfg, 0, sizeof cfg);
+        cfg[0] = 0x21;   // ConfigureMCU
+        cfg[1] = (attempt == 2) ? 0x01 : 0x00;
+        cfg[2] = 0x05;   // MCUMode::IR
+        cfg[37] = mcu_crc8(cfg + 1, 36);
+        if (!ir_write_output01(d, 0x21, cfg, sizeof cfg)) return 0;
+        if (ir_wait_mcu_mode(d, 0x05, RINGCON_IR_MODE_TIMEOUT_NS) > 0) {
+            rt_log("[RingCon] right: IR re-entry: MCU mode 5 accepted (attempt %d/3)", attempt + 1);
+            return 1;
+        }
+    }
+    rt_log("[HLE_WARN] ringcon-hid: IR re-entry: MCU did not enter mode 5");
+    return 0;
+}
+
+// 应用一个自适应变体：完整复位 MCU 到 IR 模式，再 ConfigureIR + 写全部寄存器。
+// 不采用“流式直接改寄存器”的快路径：实机已证明相机会回 0x03 拒绝。
+// 返回 1 表示 MCU 模式、ConfigureIR 和寄存器都成功。
 static int ir_apply_variant(JoyDev *d, const IrVariant *v) {
-    int mode_changed = (v->cam != (uint8_t)d->ir_cam_mode || v->frags != (uint8_t)d->ir_frag_total);
+    if (!ir_enter_mcu_ir(d)) return 0;
     d->ir_res = v->res;
     d->ir_exp = v->exp ? v->exp : d->ir_exp_default;
     d->ir_gain = v->gain ? v->gain : d->ir_gain_default;
@@ -2250,12 +2295,10 @@ static int ir_apply_variant(JoyDev *d, const IrVariant *v) {
     d->ir_exf = (d->ir_leds & 0x80) ? 0x00 : d->ir_exf_default;
     d->ir_reg09 = v->reg09;
     d->ir_ha_buf = v->c2;
-    if (mode_changed) {
-        if (!ir_send_configure_ir(d, v->cam, v->frags)) return 0;
-        d->ir_cam_mode = v->cam;
-        d->ir_frag_total = v->frags;
-        __atomic_store_n(&g_ir_cam_mode, (int32_t)v->cam, __ATOMIC_RELEASE);
-    }
+    if (!ir_send_configure_ir(d, v->cam, v->frags)) return 0;
+    d->ir_cam_mode = v->cam;
+    d->ir_frag_total = v->frags;
+    __atomic_store_n(&g_ir_cam_mode, (int32_t)v->cam, __ATOMIC_RELEASE);
     return ir_write_ir_registers(d);
 }
 
@@ -2700,6 +2743,11 @@ static void ir_stream_loop(JoyDev *d) {
                            "timeout will try another one");
                 }
             }
+            // 变体切换里的 ConfigureIR/寄存器等待可能持续数秒，期间仍会收到数据片，
+            // ir_last_*_ns 会晚于本轮的 now；继续用旧 now 做无符号相减会下溢成
+            // 巨大值，误判成“20 s 没数据”。切换后重新取时间并重算 silent_ns。
+            now = kern_now_ns();
+            silent_ns = now - d->ir_last_frag_ns;
             // 变体切换会重置 silent_ns，这里改用“距最后一个真实数据片的绝对时间”，
             // 避免相机彻底死掉时无限循环切换配置：20 s 没有任何数据片就让游戏回退。
             if (now - d->ir_last_data_ns > RINGCON_IR_FRAG_STALL_NS) {
