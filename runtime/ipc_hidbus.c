@@ -93,6 +93,15 @@ static int hid_diag_on(void) {
 #define RINGCON_IDLE_VALUE 2280
 #define RINGCON_RANGE 2500
 
+// 默认用户标定字节（与 pineapple-src ring_controller.h 的 user_calibration 一致）：
+//   os_max {2500, crc 228}, hk_max {-2500, crc 239}, zero {2280, crc 225}
+// 游戏进入新冒险/角色创建时会先 SaveCalData 再 ReadUserCal 校验；保存命令会覆盖这组值。
+static const uint8_t k_default_user_cal[12] = {
+    0xc4, 0x09, 0xe4, 0x00,   // 2500, 228
+    0x3c, 0xf6, 0xef, 0x00,   // -2500, 239
+    0xe8, 0x08, 0xe1, 0x00,   // 2280, 225
+};
+
 // pineapples-src ring_controller.cpp 的命令码（小端 u32）。
 enum {
     RINGCON_GET_FIRMWARE = 0x00020000u,
@@ -132,6 +141,12 @@ typedef struct {
     uint32_t tmem_pad;       // 对齐填充，保证后面的 64 位字段自然对齐
     uint64_t tmem_mapped;    // 客户端真正读写的映射副本地址快照（0 = 未知/非法）
     uint32_t command;        // 最近一次 Ring-Con 命令
+    // 《健身环大冒险》适配：用户标定（ReadUserCal 回复 / SaveCalData 写入）。
+    // yuzu 的 RingController 在 SaveCalData 时把 payload 里的 3 个 {s16 value, u16 crc}
+    // 保存下来，之后 ReadUserCal 原样返回；否则“写入→回读校验”会失败。
+    // 本作的流程正是 SaveCalData(0x10011A04) 之后立刻 ReadUserCal(0x00021A04) 比对，
+    // 固定回复默认值会让游戏提示 “Ring-Con 写入错误”。
+    uint8_t user_cal[12];    // 3 × {value s16, crc u16}，小端原始字节
     uint8_t reply[64];
     uint32_t reply_size;
     uint32_t event_w;        // SetEventForSendCommandAsycResult 的服务端可写事件句柄
@@ -240,6 +255,7 @@ static HidbusSlot *find_or_make_slot(uint8_t npad_id, uint8_t bus_type, uint64_t
         if (g_slots[i].handle) continue;
         if (g_slots[i].event_w) kern_handle_close(g_slots[i].event_w);
         memset(&g_slots[i], 0, sizeof g_slots[i]);
+        memcpy(g_slots[i].user_cal, k_default_user_cal, sizeof g_slots[i].user_cal);
         g_slots[i].handle = make_bus_handle(i, npad_id, bus_type);
         *out_handle = g_slots[i].handle;
         return &g_slots[i];
@@ -363,12 +379,9 @@ static void make_ringcon_reply(HidbusSlot *slot) {
     }
     case RINGCON_READ_USER_CAL: {      // ReadUserCalReply: status + 3 * {s16 value, u16 crc} + pad
         reply_u32(r, 0);
-        reply_u16(r + 4, 2500);
-        reply_u16(r + 6, 228);
-        reply_u16(r + 8, (uint16_t)-2500);
-        reply_u16(r + 10, 239);
-        reply_u16(r + 12, 2280);
-        reply_u16(r + 14, 225);
+        // 《健身环大冒险》适配：返回最近一次 SaveCalData 写入的用户标定（初始为默认值），
+        // 让游戏“写入→回读校验”通过。旧实现固定返回默认值，新冒险会提示写入错误。
+        memcpy(r + 4, slot->user_cal, sizeof slot->user_cal);
         slot->reply_size = 20;
         break;
     }
@@ -1026,9 +1039,29 @@ void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
         if (n && plat_mem_readable(in.addr, n)) memcpy(&command, (const void *)(uintptr_t)in.addr, (size_t)n);
         uint32_t reply_size = 0;
         uint8_t reply[64] = {0};
+        int cal_saved = 0;              // 本次命令保存了用户标定；日志放到解锁之后写
+        int16_t cal_v[3] = {0, 0, 0};
+        uint16_t cal_c[3] = {0, 0, 0};
         if (slot) {
             plat_mutex_lock(&g_lock);
             slot->command = command;
+            // 《健身环大冒险》适配：保存用户标定。payload 布局与 pineapple-src 的
+            // SaveCalData 一致：4 字节命令 + 12 字节 UserCalibration
+            // （3 × {s16 value, u16 crc}）+ 4 字节填充。这里只保存原始字节，
+            // 随后 ReadUserCal 原样返回；游戏会立刻回读比对，固定返回默认值会让它
+            // 提示 “Ring-Con 写入错误，请从 Ring-Con 中取出 Joy-Con，重新连接”。
+            if (command == RINGCON_SAVE_CAL_DATA && in.size >= 0x14 && plat_mem_readable(in.addr, 0x14)) {
+                uint8_t save[0x14];
+                memcpy(save, (const void *)(uintptr_t)in.addr, sizeof save);
+                memcpy(slot->user_cal, save + 4, sizeof slot->user_cal);
+                cal_saved = 1;
+                memcpy(&cal_v[0], save + 4, 2);
+                memcpy(&cal_c[0], save + 6, 2);
+                memcpy(&cal_v[1], save + 8, 2);
+                memcpy(&cal_c[1], save + 10, 2);
+                memcpy(&cal_v[2], save + 12, 2);
+                memcpy(&cal_c[2], save + 14, 2);
+            }
             if (slot_is_ringcon(handle_slot(h))) {
                 make_ringcon_reply(slot);
             } else {
@@ -1043,6 +1076,12 @@ void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
             // 命令回复就绪：唤醒等待 SetEventForSendCommandAsycResult 的客户端。
             if (slot->event_w) kern_event_signal(slot->event_w);
             plat_mutex_unlock(&g_lock);
+        }
+        if (cal_saved) {   // 不在 g_lock 内写日志，避免拖住 8 ms 轮询写入线程
+            static volatile int32_t cal_logs;
+            if (plat_xadd32(&cal_logs, 1) < 8)
+                rt_log("[RingCon] right: SAVE_CAL_DATA stored os_max=%d/crc %u hk_max=%d/crc %u zero=%d/crc %u",
+                       cal_v[0], (unsigned)cal_c[0], cal_v[1], (unsigned)cal_c[1], cal_v[2], (unsigned)cal_c[2]);
         }
         // 部分 SDK 版本把 cmd 7 直接实现为同步 SendAndReceive：如果客户端带了输出缓冲区，
         // 就把回复写进去（响应数据是 u64 长度）；没有输出缓冲区时按异步命令处理，等 cmd 8 取。

@@ -247,9 +247,43 @@ void fnprof_host_leave(void) {
 }
 
 void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) {
-    (void)x0;
     if (__builtin_expect(__atomic_load_n(&fnp_busy, __ATOMIC_RELAXED), 0)) return;
     if (!fnp_on()) return;   // 只统计选中的线程（默认 Guest 主线程 0x1001）
+    // 《健身环大冒险》诊断：3D 教程场景里主线程每帧有两次调用被记在
+    // main+0x467a60（0x7000467a60，成员函数指针分发 thunk）上，每次约 17 ms，但真正
+    // 尾调用的目标没有 FN_ENTER。这里从对象 x0+0x20 读出 {fn, adj} 并打印：
+    //   - fn 落在 0x7000xxxxxx：Guest 模块内的函数（其 FN_ENTER 缺失，需要再查生成代码）；
+    //   - fn >= RT_HOSTFN_BASE：目标是一个 host 函数（rt_dispatch 进入 hostfn_entry，
+    //     fnprof 的 host 计时因为 nnMain observer 把深度钉在 1 而没有结算）。
+    // 只对这个固定 thunk 生效（每帧 2 次），其它函数入口只多一条比较。
+    if (__builtin_expect(addr == 0x7000467a60ull, 0)) {
+        uint64_t p = x0 + 0x20;
+        if (plat_mem_readable(p, 16)) {
+            uint64_t fn = 0, adj = 0;
+            memcpy(&fn, (const void *)(uintptr_t)p, 8);
+            memcpy(&adj, (const void *)(uintptr_t)(p + 8), 8);
+            // 与 thunk 的 ARM64 序列一致：adj 最低位为 1 表示虚函数（fn 是 vtable 偏移），
+            // 否则 fn 就是直接函数地址、this += adj/2。
+            uint64_t target = fn;
+            const char *kind = "direct";
+            if (adj & 1) {
+                kind = "virtual";
+                uint64_t base = 0, self, vt = 0;
+                if (plat_mem_readable(x0 + 8, 8)) {
+                    memcpy(&base, (const void *)(uintptr_t)(x0 + 8), 8);
+                    self = base + (uint64_t)((int64_t)adj >> 1);
+                    if (plat_mem_readable(self, 8)) memcpy(&vt, (const void *)(uintptr_t)self, 8);
+                    if (vt && plat_mem_readable(vt + fn, 8))
+                        memcpy(&target, (const void *)(uintptr_t)(vt + fn), 8);
+                }
+            }
+            static volatile int32_t thunk_logs;
+            if (plat_xadd32(&thunk_logs, 1) < 16)
+                rt_log("[fnprof] thunk 467a60 %s target=%#llx (fn=%#llx adj=%#llx x0=%#llx)", kind,
+                       (unsigned long long)target, (unsigned long long)fn, (unsigned long long)adj,
+                       (unsigned long long)x0);
+        }
+    }
     uint64_t now = fnp_now();
     fnp_flush(now);
     FnpSlot *s = fnp_slot(addr, 1);

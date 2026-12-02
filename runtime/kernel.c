@@ -2929,6 +2929,58 @@ static int job_nudge_workers_locked(uint32_t *handles, int max_handles) {
     return nw;
 }
 
+// 《健身环大冒险》适配：单执行器任务事件的丢失唤醒救援（2026-12-02 新冒险开场动画）。
+//
+// 停帧现场（logs/xc3.log 第 14154 行起）：
+//   主线程 0x1001 在 slot 0x1350ce390 的完成事件 slot+0x168 上等待（事件字=1，f8=1，q118=1）；
+//   执行器 0x100c 在同一个 slot 当前任务 actorAddJob 的完成事件 task+0x48 上等待；
+//   任务环 c0=1（一个新条目已入队）、c4=0（还没人认领）、task+0x1c 自旋锁空闲。
+//   产生者把新条目入环后，f_7000f41630 里的执行器已经跑完上一轮批处理、进了
+//   f_7000f403A0 的“等任务完成”；Clear/Signal 竞态把这次的唤醒信号丢掉了。
+//   f_403A0 被唤醒后 f_41630 会重新从 slot 环取出同一个任务跑批处理（把 c4 追上 c0），
+//   所以只要补发一次任务完成事件，执行器就会自己把条目处理掉。
+//
+// 判定（全部成立才补发，任何一项不成立都保持原状）：
+//   1) slot 仍是“已投递、未开始”（f8=1）且 slot 环非空（q118!=0）；
+//   2) 任务仍活跃（state 1/2）、任务自旋锁空闲、存在未认领条目（c4 < c0）；
+//   3) 确实有执行器（W_ADDRESS 等待者）睡在任务完成事件 task+0x48 上；
+//   4) 没有其它线程仍在任务调用栈上（task_executor_busy，已睡在事件上的执行器除外），
+//      避免在别人正常跑批处理时提前唤醒、破坏任务生命周期。
+// 执行器醒来后重新取 slot 环里的任务；如果没有这条救援，主线程会一直等到 4 秒看门狗。
+// 持有 G 调用。返回 1 表示确实 CAS 了事件字（1 -> 2）。
+static int job_kick_pending_task_locked(uint64_t job) {
+    if (!job || !dbg_readable(job, 0x16c)) return 0;
+    if (rd32_u(job + 0xf8) != 1) return 0;              // 只认“已投递、未开始”
+    if (rd32_u(job + 0x118) == 0) return 0;             // slot 环必须非空，执行器醒来才有活可干
+    uint64_t task = rd64_u(job + 0x128);
+    if (!task || (task & 7) || !dbg_readable(task, 0x140)) return 0;
+    uint32_t state = rd32_u(task + 0x18);
+    if (state != 1 && state != 2) return 0;             // 任务必须仍活跃
+    if (rd32_u(task + 0x1c) != 0) return 0;             // 任务自旋锁空闲
+    uint32_t c0 = rd32_u(task + 0xc0), c4 = rd32_u(task + 0xc4);
+    if (c4 >= c0) return 0;                             // 没有“已入队、未认领”的条目
+    uint64_t ev = task + 0x48;                          // 任务完成事件（LightEvent 的等待字）
+    if (!pick(W_ADDRESS, ev)) return 0;                 // 没有执行器睡在任务事件上
+    if (task_executor_busy(task, ev, tcur)) return 0;   // 还有执行者在跑，不要提前唤醒
+    uint32_t expect = 1;
+    int released = __atomic_compare_exchange_n((uint32_t *)(uintptr_t)ev, &expect, 2, 0, __ATOMIC_SEQ_CST,
+                                               __ATOMIC_RELAXED);
+    int woke = 0;
+    if (released)
+        for (RtThread *w; (w = pick(W_ADDRESS, ev)) != NULL;) {
+            wake(w, 0);
+            woke++;
+        }
+    static volatile int32_t kick_logs;
+    if (plat_xadd32(&kick_logs, 1) < 8)
+        rt_log("[HLE_INFO] job-wake: task %#llx has unclaimed item(s) (ring c0=%u c4=%u) while executor(s) "
+               "sleep on task event; %s, woke %d (slot %#llx q118=1)",
+               (unsigned long long)task, c0, c4,
+               released ? "signalled the task completion event" : "task event already changed",
+               woke, (unsigned long long)job);
+    return released;
+}
+
 // 2 ms 周期的判定与执行入口（宿主看门狗或任意 unlock() 之后调用，不持有 G）。
 // 同一 slot 的 f8=1/q118>=1 形态必须连续存在 >= 2 ms 才广播。
 static void job_nudge_poll(uint64_t job) {
@@ -2948,13 +3000,16 @@ static void job_nudge_poll(uint64_t job) {
     if (now - g_nudge_since_ms < 2) return;                       // 正常帧的微秒级投递窗口
     if (g_nudge_last_ms && now - g_nudge_last_ms < 2) return;     // 限速：2 ms 内最多广播一次
     uint32_t handles[16];
-    int woke;
+    int woke, kicked;
     lock();
     woke = job_nudge_workers_locked(handles, 16);
+    // 《健身环大冒险》适配：除了广播空闲 worker，还要处理“执行器本身睡在任务完成
+    // 事件上、任务环里已有未认领条目”的单执行器丢唤醒（见上面函数说明）。
+    kicked = job_kick_pending_task_locked(job);
     unlock();
-    if (!woke) return;
-    if (woke > 16) woke = 16;   // 一次广播最多记录 16 个句柄；多出的只计入唤醒数
+    if (!woke && !kicked) return;
     g_nudge_last_ms = now;
+    if (woke > 16) woke = 16;   // 一次广播最多记录 16 个句柄；多出的只计入唤醒数
     for (int i = 0; i < woke; i++)
         if (plat_xadd32(&g_nudge_logs, 1) < 8)
             rt_log("[HLE_INFO] job-wake: nudged idle worker thread %#x for slot %#llx "
@@ -4097,6 +4152,13 @@ uint64_t kern_threads_created(void) {
 // tcur 是 _Thread_local，始终指向本宿主线程当前正在跑的 RtThread；宿主线程不在 Guest
 // 代码里（例如看门狗/采样器）时返回 0。fnprof 用它判断“是不是要采样的 worker”。
 uint32_t kern_current_handle(void) { return tcur ? tcur->handle : 0; }
+
+// 《健身环大冒险》诊断（仅 XC3_FNPROF）：当前宿主线程是否正在执行 Guest 主线程 0x1001。
+// hostfn.c 用它给“nnMain observer 内部（host 深度始终为 1）”的 host 调用单独计时。
+int kern_is_main_thread(void) {
+    RtThread *m = __atomic_load_n(&g_main, __ATOMIC_RELAXED);
+    return m && tcur == m;
+}
 
 Cpu *kern_cpu(void) { return tcur ? tcur->cur : NULL; }
 

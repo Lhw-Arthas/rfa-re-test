@@ -43,6 +43,13 @@ typedef struct {
     // “最外层调用”的累计墙钟纳秒，由 hostfn_occ_report 每 60 帧读取并清零。
     int8_t occ_cat;      // host.h 的 PERF_OCC_*
     uint64_t occ_ns;
+    // 《健身环大冒险》诊断（XC3_FNPROF）：主线程在 nnMain observer 内部（host 深度 1）
+    // 调用该 host 函数的累计墙钟纳秒。occ_ns 只统计“最外层”调用，而主线程的整个生命
+    // 周期都在 nnMain observer 里（深度永远 >= 1），所以主线程发起的 host 调用在
+    // occ_ns 里全部不可见；这些耗时会被 fnprof 归到最后一个 Guest 函数上。这个字段
+    // 单独记录它们，由 hostfn_occ_report 每 60 帧打印一行，用来定位 3D 教程场景里
+    // 每帧 30+ ms 的真实 host 调用。
+    uint64_t nested_ns;
 } Slot;
 static Slot slots[MAX_HOSTFN];
 static int nslots;
@@ -157,6 +164,16 @@ __attribute__((noinline)) static void hostfn_tracked(Cpu *c, Slot *s) {
     int occ_slot = -1;
     uint64_t occ_t0 = 0;
     int outer = !*d;
+    // 《健身环大冒险》诊断（XC3_FNPROF）：主线程的整个游戏过程都包在 HOST_OBSERVER
+    // ("nnMain") 里，host 深度从进程启动起就是 1，因此 occ_ns / fnprof host 桶都只
+    // 统计深度 0 的“最外层”调用 —— 主线程内部那些真正耗时的 host 调用完全不可见。
+    // 对“深度恰好为 1 且当前是 Guest 主线程”的调用单独计时，输出到 nested_ns。
+    int nested_main = 0;
+    uint64_t nested_t0 = 0;
+    if (__builtin_expect(g_fnprof != 0, 0) && *d == 1 && kern_is_main_thread()) {
+        nested_main = 1;
+        nested_t0 = kern_now_ns();
+    }
     if (!*d && __builtin_expect((rt_trace & RT_TRACE_PERF) != 0, 0)) {
         occ_slot = perf_occ_slot(plat_thread_id());
         if (occ_slot >= 0) occ_t0 = perf_begin();
@@ -167,6 +184,7 @@ __attribute__((noinline)) static void hostfn_tracked(Cpu *c, Slot *s) {
     if (outer && __builtin_expect(g_fnprof != 0, 0)) fnprof_host_enter(s->name);
     __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
     s->fn(c);
+    if (nested_main) __atomic_fetch_add(&s->nested_ns, kern_now_ns() - nested_t0, __ATOMIC_RELAXED);
     if (outer && __builtin_expect(g_fnprof != 0, 0)) fnprof_host_leave();
     if (occ_slot >= 0) {
         uint64_t ns = kern_now_ns() - occ_t0;
@@ -192,6 +210,17 @@ static void hostfn_entry(Cpu *c) {
     uint64_t i = (c->pc - RT_HOSTFN_BASE) >> 4;
     if (__builtin_expect((c->pc & 15) || i >= (uint64_t)nslots, 0)) bad_entry(c);
     Slot *s = &slots[i];
+    // 《健身环大冒险》诊断（仅 XC3_FNPROF）：3D 教程场景里主线程每帧有两次调用被
+    // fnprof 记在 main+0x467a60（0x7000467a60，成员函数指针分发 thunk）上，每次约
+    // 17 ms，但其真正目标没有 FN_ENTER。该 thunk 由子函数 0x70014f5590 的 BLR 调用，
+    // 尾跳转不会改写 X30，所以如果目标是 host 函数，这里看到的 x30 就是 0x70014f55e4。
+    // 打印前 16 次即可判定“这 17 ms 是 host 调用还是 Guest 代码”。
+    if (__builtin_expect(g_fnprof != 0, 0) && c->x[30] == 0x70014f55e4ull) {
+        static volatile int32_t thunk_logs;
+        if (plat_xadd32(&thunk_logs, 1) < 16)
+            rt_log("[fnprof] host call %s from the 0x14f5590 callable dispatcher (lr=%#llx)", s->name,
+                   (unsigned long long)c->x[30]);
+    }
     uint64_t n = __atomic_fetch_add(&s->calls, 1, __ATOMIC_RELAXED);
     if (__builtin_expect(!n && (rt_trace & RT_TRACE_HOSTCALL), 0)) {
         char lr[96];
@@ -274,22 +303,38 @@ void hostfn_report(void) {
 // 落到下一窗口，不影响判读。
 void hostfn_occ_report(uint64_t frames) {
     if (!frames) return;
-    struct Top { const char *name; uint64_t ns; } top[4] = {{0}};
-    int ntop = 0;
+    struct Top { const char *name; uint64_t ns; } top[4] = {{0}}, nested[4] = {{0}};
+    int ntop = 0, nnest = 0;
     for (int i = 0; i < nslots; i++) {
         uint64_t ns = __atomic_exchange_n(&slots[i].occ_ns, 0, __ATOMIC_RELAXED);
-        if (!ns) continue;
-        int k = ntop < 4 ? ntop++ : 3;   // 满 4 个时替换最小的一项
-        while (k > 0 && top[k - 1].ns < ns) top[k] = top[k - 1], k--;
-        top[k] = (struct Top){slots[i].name, ns};
+        if (ns) {
+            int k = ntop < 4 ? ntop++ : 3;   // 满 4 个时替换最小的一项
+            while (k > 0 && top[k - 1].ns < ns) top[k] = top[k - 1], k--;
+            top[k] = (struct Top){slots[i].name, ns};
+        }
+        // 《健身环大冒险》诊断：主线程在 nnMain observer 内部的 host 调用（见 Slot.nested_ns）。
+        uint64_t nn = __atomic_exchange_n(&slots[i].nested_ns, 0, __ATOMIC_RELAXED);
+        if (nn) {
+            int k = nnest < 4 ? nnest++ : 3;
+            while (k > 0 && nested[k - 1].ns < nn) nested[k] = nested[k - 1], k--;
+            nested[k] = (struct Top){slots[i].name, nn};
+        }
     }
-    if (!ntop) return;
     char b[512];
-    int o = 0;
-    for (int i = 0; i < ntop && o < (int)sizeof b - 160; i++)
-        o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %.2f ms", i ? "; " : "", top[i].name,
-                      top[i].ns / 1e6 / (double)frames);
-    rt_log("perf: host call time per frame (all guest threads, outermost, thread time): %s", b);
+    if (ntop) {
+        int o = 0;
+        for (int i = 0; i < ntop && o < (int)sizeof b - 160; i++)
+            o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %.2f ms", i ? "; " : "", top[i].name,
+                          top[i].ns / 1e6 / (double)frames);
+        rt_log("perf: host call time per frame (all guest threads, outermost, thread time): %s", b);
+    }
+    if (nnest) {
+        int o = 0;
+        for (int i = 0; i < nnest && o < (int)sizeof b - 160; i++)
+            o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %.2f ms", i ? "; " : "", nested[i].name,
+                          nested[i].ns / 1e6 / (double)frames);
+        rt_log("perf: host call time per frame (main thread, inside the nnMain observer, thread time): %s", b);
+    }
 }
 
 uint64_t rt_call(Cpu *c, uint64_t fn, int n, ...) {
