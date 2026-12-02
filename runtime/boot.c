@@ -536,6 +536,10 @@ void rt_boot(void) {
     // 状态字段，不改变游戏行为。Explain 页的硬条件是 ui1+448 < 2 且 ui29+448 == 3，
     // 日志可直接区分“页面条件未满足”与“状态机没有运行（Job/核心调度停帧）”。
     hid_observe_install_guide();
+    // 《健身环大冒险》适配：心率管理器观察器（ipc_irs.c）。同样必须在 hostfn_seal()
+    // 之后、guest 线程启动之前安装；它只在红外会话期间打印游戏侧的
+    // state/BPM/progress/quality，用于确认原生 IR 相机插件包已被 jaimev2 解码。
+    irs_observe_heart_rate();
     uint64_t held = plat_now_ms();
     if (warm) plat_thread_join(warm);
     else vk_pipeline_prewarm();

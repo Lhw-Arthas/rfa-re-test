@@ -79,3 +79,26 @@ void ringcon_hid_motion_restart(int side);
 
 // 任一侧原装 Joy-Con 在线时返回 1。供日志/诊断用。
 int ringcon_hid_any_connected(void);
+
+// ---- 《健身环大冒险》适配：右侧 Joy-Con 红外相机（心率 / 手部分析） ----------------
+//
+// 游戏通过 irs 服务启动 “TeraPlugin” 处理器后，本驱动把右侧 Joy-Con 的 MCU 切到
+// 红外手部分析模式（MCU IR mode 0x08/0x09/0x0A，见 pineapple-src 与 CTCaer 的
+// mcu_ir_registers_map.md），并持续读取 0x31 报告里的 300 字节插件数据包。
+// 每个包由台架侧（ipc_irs.c）写入 irsensor 共享内存的 TeraPlugin Lifo，游戏自己的
+// jaimev2 解码器与心率算法随后照常运行——这里不伪造心率，也不跳过相机。
+//
+// 该接口不阻塞：begin() 只登记请求，真正的 MCU 握手发生在右手柄设备线程里。
+// begin() 返回 1 表示右侧 Joy-Con 在线并已接受请求；0 表示没有相机可用。
+typedef struct {
+    int streaming;        // 1 = 已进入红外数据流，300 字节包正在转发
+    int failed;           // 1 = 本次会话初始化失败/设备断开（游戏应回退）
+    unsigned host_mode;   // 游戏请求的 TeraPlugin 模式（HandAnalysis: 5/6/7/0xA）
+    unsigned cam_mode;    // 实际下发给 MCU 的红外模式（8/9/10）
+    unsigned blobs;       // 已转发的 300 字节插件包数量
+    unsigned frag_errors; // 片号异常/短报告次数（诊断用）
+} RingconIrStatus;
+
+int ringcon_hid_ir_begin(unsigned tera_mode);
+void ringcon_hid_ir_end(void);
+int ringcon_hid_ir_status(RingconIrStatus *out);

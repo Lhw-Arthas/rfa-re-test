@@ -90,6 +90,18 @@ void hid_observe_install_guide(void);
 // 立刻写进共享内存，而不是等 125 Hz 采样线程的下一个 8 ms 周期。
 void hid_push_input_sample_now(void);
 
+// ---- 《健身环大冒险》适配：irs（红外 / 心率）与原生 IR 相机 --------------------------
+// 游戏通过 RunTeraPluginProcessor（irs cmd 310）启动心率/手部分析时，ipc_irs.c 在
+// 共享内存里维护 SDK 客户端读取的 TeraPlugin Lifo。右侧 Joy-Con 驱动每收到一个
+// 300 字节插件包就调用 irs_hle_tera_push() 追加一个状态；初始化失败或设备断开时
+// 调用 irs_hle_tera_fail() 把相机标成 Unconnected，让游戏走“红外不可用”的降级分支。
+void irs_hle_tera_push(const uint8_t *data, unsigned len);
+void irs_hle_tera_fail(void);
+// 运行时观察游戏侧心率管理器的状态（main+0x1016d0 的调用链经由虚表 main+0x11e310），
+// 只打印 state/BPM/进度/质量，不修改游戏行为。用于确认相机插件包是否被 jaimev2
+// 解码器接受。在 hostfn_seal() 之后、guest 线程启动之前调用一次（boot.c）。
+void irs_observe_heart_rate(void);
+
 // 《健身环大冒险》适配：Npad 分配模式 / 样式查询（ipc_hid.c，供 ov_input.c 使用）。
 //   hid_npad_split_active()：1 = 游戏已按 Ring-Con 方式拆分：
 //       Player1(0) = JoyRight(0x10) 单手柄（右手/Ring-Con），

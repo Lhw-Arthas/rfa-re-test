@@ -162,6 +162,28 @@
 #define JOYCON_HID_BUF_MAX 512u
 #define JOYCON_HID_MIN_LEN 64u
 
+// ---- 《健身环大冒险》适配：红外相机 / TeraPlugin（心率） --------------------------------
+//
+// 右侧 Joy-Con 的 IR 相机在蓝牙 HID 上使用输入报告 0x31（362 字节）：
+//   [0]=0x31；[1..48] 与 0x30 相同的按键/摇杆/六轴布局（yuzu 的 ReadNfcIRMode
+//   明确按 active mode 解析）；[49]=MCU 数据类型（0x01 状态 / 0x03 数据片）；
+//   数据片号在 [52]；300 字节插件数据从 [59] 开始。
+//
+// TeraPlugin 处理器在台架侧（ipc_irs.c）表现为共享内存里的 300 字节状态 Lifo。
+// 相机在 MCU IR mode 0x08/0x09/0x0A（Silhouette / TeraImage / 两者）下直接输出
+// jaimev2 ROK 包，本驱动只负责把每个 300 字节片原样转发，不做任何解码或伪造。
+#define RINGCON_IR_FRAG_BYTES 300u
+#define RINGCON_IR_MAX_FRAGS  8u                       // 最多 8 片（插件包通常只用 1 片）
+#define RINGCON_IR_FRAG_LIMIT (RINGCON_IR_FRAG_BYTES * RINGCON_IR_MAX_FRAGS)
+#define RINGCON_IR_MCU_MAJOR 0x0500u                   // 与 yuzu/jctool 相同的 MCU 版本要求
+#define RINGCON_IR_MCU_MINOR 0x1800u
+#define RINGCON_IR_ACK_TIMEOUT_NS 400000000ull         // 单条 MCU 命令回复窗口
+#define RINGCON_IR_MODE_TIMEOUT_NS 1200000000ull       // 等待 MCU 进入 IR 模式
+// 相机插件可能只在检测到手时才输出数据片（用户需要时间把拇指放上去），
+// 因此 3 秒没数据不能立刻判失败：5 秒打一次警告、20 秒仍无数据才回退。
+#define RINGCON_IR_FRAG_WARN_NS 5000000000ull
+#define RINGCON_IR_FRAG_STALL_NS 20000000000ull
+
 // 2π：motion_feed 要 rad/s，而 Joy-Con 解算出来的是 revolutions/s。
 #define RINGCON_TWO_PI 6.283185307179586476925286766559
 
@@ -267,7 +289,35 @@ typedef struct {
     // 外部总线假死看门狗：handle_report（右手柄线程）在锁内置 1，device_thread
     // 在安全点读取并执行 ring_setup。两者始终是同一个线程，不需要原子操作。
     int ring_watchdog_reinit;
+
+    // ---- 《健身环大冒险》适配：红外相机会话（只有右手柄设备线程访问这些字段） ----
+    int ir_comm;                    // 1 = 已切到 0x31/IR 模式，0x31 数据片需要 ACK
+    int ir_session;                 // 1 = 红外会话已建立（MCU 在 IR 模式，正在收 0x31）
+    int ir_stream_ready;            // 1 = 寄存器配置完成，0x31 数据片可以转发给游戏
+    unsigned ir_host_mode;          // 游戏请求的 TeraPlugin 模式（5/6/7/0xA）
+    unsigned ir_cam_mode;           // 实际下发的 MCU IR 模式（8/9/10）
+    unsigned ir_frag_total;         // 每个数据 blob 的最后一片索引（Tera 默认 0）
+    unsigned ir_last_frag;          // 上一次 ACK 的片号（诊断）
+    uint32_t ir_blobs;              // 已转发的插件包数量
+    uint32_t ir_frag_errors;        // 片号不连续/短报告次数
+    uint32_t ir_packet_modes[4];    // 插件包模式位统计（bit0*2+bit1，0..3）
+    uint64_t ir_session_ns;         // 会话开始时间
+    uint64_t ir_last_frag_ns;       // 最近一次收到 0x31 数据片的时间
+    uint64_t ir_next_log_ns;        // 会话内低频统计日志的下一时间点
+    uint64_t ir_next_warn_ns;       // “暂无数据片”警告的下一时间点
+    int ir_other_type_logs;         // 非 0x03 数据片类型的前几次诊断日志计数
+    int ir_hdr_logs;                // 数据片头部统计（亮度/白像素/环境光）日志计数
 } JoyDev;
+
+// 红外会话的跨线程请求/状态（ipc_irs 服务线程登记请求，右手柄线程执行）。
+// 只用原子读写，不需要 g_lock：这些值都是单个 32 位字，且没有复合不变量。
+static volatile int32_t g_ir_want;          // 1 = 请求进入红外数据流
+static volatile int32_t g_ir_right_connected; // 右侧 Joy-Con 是否在线（publish_* 维护）
+static volatile int32_t g_ir_state;         // 0=idle 1=setup 2=stream 3=failed
+static volatile int32_t g_ir_host_mode;     // 游戏请求的 TeraPlugin 模式
+static volatile int32_t g_ir_cam_mode;      // 实际 MCU IR 模式
+static volatile uint32_t g_ir_blobs;        // 已转发插件包数量
+static volatile uint32_t g_ir_frag_errors;  // 数据片错误数
 
 // 一侧的最新输入快照，受 g_lock 保护。
 typedef struct {
@@ -518,6 +568,10 @@ static void ringcon_hotkeys_poll(JoyDev *d) {
 // 否则这些窗口里的输入会被整段丢弃（实机表现为吞键、力度冻结）。
 static void handle_report(JoyDev *d, const uint8_t *buf, int n);
 
+// 红外报告的统一入口（定义在 handle_report 之后）。初始化子命令的等待窗口里也会
+// 收到 0x31 数据片，必须在这里 ACK/转发，否则 MCU 会因为没人确认而停止发送。
+static void ir_note_report(JoyDev *d, const uint8_t *r, int n);
+
 // 小端 s16 读取（报告缓冲区未对齐，不能用 *(int16_t*)）。
 static int16_t rd16(const uint8_t *p) {
     return (int16_t)(uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -734,7 +788,8 @@ static void rumble_pump(JoyDev *d) {
 // 部分 Windows HID 栈会在报告前面多补一个 0x00（非编号报告的习惯）。Joy-Con 的
 // 0x30/0x21 都是编号报告，正常不应出现；这里做一次归一化，兼容两种驱动行为。
 static const uint8_t *trim_report(const uint8_t *r, int *len) {
-    if (*len >= 2 && r[0] == 0x00 && (r[1] == 0x30 || r[1] == 0x21 || r[1] == 0x3F)) {
+    // 0x31 是红外相机（TeraPlugin）数据报告：蓝牙栈同样可能在前面补一个 0x00。
+    if (*len >= 2 && r[0] == 0x00 && (r[1] == 0x30 || r[1] == 0x31 || r[1] == 0x21 || r[1] == 0x3F)) {
         (*len)--;
         return r + 1;
     }
@@ -807,6 +862,8 @@ static int send_sub_n(JoyDev *d, uint8_t sub, const uint8_t *data, unsigned n,
         // 前 4 次 echo，便于区分“设备回了别的命令”与“设备完全没回”。
         if (len >= 0x28 && r[0] == 0x30) {
             handle_report(d, r, len);
+        } else if (len >= 0x28 && r[0] == 0x31) {
+            ir_note_report(d, r, len);
         } else if (len >= 0x10 && r[0] == 0x21 && d->other_reply_logs < 4) {
             d->other_reply_logs++;
             rt_log("[RingCon] %s: 0x21 reply echo=0x%02x while waiting for 0x%02x (%d bytes)",
@@ -841,6 +898,7 @@ static void pump_reports(JoyDev *d, uint64_t ns) {
         int len = got;
         const uint8_t *r = trim_report(d->in_buf, &len);
         if (len >= 0x28 && r[0] == 0x30) handle_report(d, r, len);
+        else if (len >= 0x28 && r[0] == 0x31) ir_note_report(d, r, len);
     }
 }
 
@@ -1284,6 +1342,11 @@ static int open_joycon(JoyDev *d) {
         uint32_t in_len = caps_ok ? (uint32_t)caps.InputReportByteLength : 0;
         uint32_t out_len = caps_ok ? (uint32_t)caps.OutputReportByteLength : 0;
         if (in_len < JOYCON_HID_MIN_LEN) in_len = JOYCON_HID_MIN_LEN;
+        // 《健身环大冒险》适配：红外数据报告 0x31 是 362 字节（49 字节标准头 +
+        // 13 字节 MCU 头 + 300 字节数据）。部分蓝牙 HID 栈把 InputReportByteLength
+        // 报成 49（只按 0x30 计算）；ReadFile 的缓冲区大于报告是允许的，所以右侧
+        // 至少预留 0x170 字节，否则 0x31 报告会被截断，红外片全部读不到。
+        if (d->side == RINGCON_SIDE_RIGHT && in_len < 0x170u) in_len = 0x170u;
         if (out_len < 0x31u) out_len = 0x31u;
         if (in_len > sizeof d->in_buf) in_len = (uint32_t)sizeof d->in_buf;
         if (out_len > sizeof d->out_buf) out_len = (uint32_t)sizeof d->out_buf;
@@ -1496,7 +1559,12 @@ static void feed_motion(JoyDev *d, const uint8_t *r, uint64_t now_ns) {
 // 解析一帧 0x30 报告并发布快照。n 是有效字节数（不含 Report ID 之后可能的多余填充）。
 static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
     const uint8_t *r = trim_report(buf, &n);
-    if (n < 0x28 || r[0] != 0x30) return;
+    // 0x31（红外模式报告）的前 49 字节与 0x30 的按键/摇杆/六轴布局兼容
+    // （yuzu 的 JoyconPoller::ReadNfcIRMode 直接复用 ReadActiveMode），因此红外
+    // 会话期间游戏界面仍能收到按键和体感；只是不能再从 39..40 读 Ring-Con 压力
+    // （那是外部总线覆盖到 0x30 第三帧 accel-Y 的字段，0x31 模式下没有）。
+    if (n < 0x28 || (r[0] != 0x30 && r[0] != 0x31)) return;
+    int is_standard = r[0] == 0x30;
 
     uint64_t buttons = 0;
     int32_t sx = 0, sy = 0;
@@ -1537,7 +1605,8 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
     int16_t force = 0;
     int ring_now = 0;
     // 压力值占 39..40 两个字节，短报告（<41 字节）时宁可不发布，也不越界读取。
-    if (d->side == RINGCON_SIDE_RIGHT && d->ring_enabled && n >= (int)RINGCON_FORCE_OFFSET + 2) {
+    if (is_standard && d->side == RINGCON_SIDE_RIGHT && d->ring_enabled &&
+        n >= (int)RINGCON_FORCE_OFFSET + 2) {
         force = rd16(r + RINGCON_FORCE_OFFSET);
         ring_now = 1;
     }
@@ -1736,6 +1805,559 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
     }
 }
 
+// ---- 《健身环大冒险》适配：红外相机（TeraPlugin / 心率） ------------------------------
+//
+// 协议来源（均为只读参考，代码为独立重写）：
+//   - pineapple-src input_common/helpers/joycon_protocol/irs.cpp：MCU 命令顺序
+//     （DisableRingCon -> SetReportMode(0x31) -> EnableMCU -> Standby -> IR ->
+//      ConfigureIR -> WriteRegistersStep1/2）与 0x31 分片格式；
+//   - jc_toolkit（MIT）：寄存器值、0x11/0x03 ACK 报文、300 字节分片；
+//   - CTCaer Nintendo_Switch_Reverse_Engineering（MIT）：hand analysis 需要的
+//     寄存器 0x0009=7 与阈值 0x0020=0x10。
+//
+// 数据流：
+//   MCU IR mode 0x08（Silhouette）/0x09（TeraImage）/0x0A（两者）下，相机直接把
+//   jaimev2 ROK 插件包放进 0x31 报告的 300 字节数据片。台架（ipc_irs.c）把每一片
+//   原样写进 irsensor 共享内存的 TeraPlugin Lifo；游戏自己的 jaimev2 解码器与
+//   心率算法完全照常运行。驱动不做任何解码/合成，因此这里不存在“假心率”。
+
+// 读取一个可选的十六进制/十进制环境变量（cfg_get 同时支持 xc3.ini 与进程环境）。
+static unsigned ir_env_u32(const char *name, unsigned def, unsigned lo, unsigned hi) {
+    const char *s = cfg_get(name);
+    if (!s || !*s) return def;
+    char *end = NULL;
+    long v = strtol(s, &end, 0);
+    if (end == s || *end || v < (long)lo || v > (long)hi) {
+        rt_log("[HLE_WARN] ringcon-hid: %s=%s is not an integer in %u..%u; using %#x", name, s, lo, hi, def);
+        return def;
+    }
+    return (unsigned)v;
+}
+
+// HandAnalysis 主机模式 -> MCU IR 模式。公开资料只给出了相机端模式名
+// （Silhouette=0x08 / TeraImage=0x09 / SilhouetteTeraImage=0x0A），服务端没有文档；
+// 这里按“分析类型”一一对应。可用 XC3_IR_MCU_MODE 强制覆盖，方便实机排查：
+//   TeraPlugin mode 5 (Silhouette)          -> 0x08
+//   TeraPlugin mode 6 (Image)               -> 0x09
+//   TeraPlugin mode 7 (SilhouetteAndImage)  -> 0x0A
+//   TeraPlugin mode 0xA (SilhouetteOnly)    -> 0x08
+static unsigned ir_cam_mode_for_host(unsigned host) {
+    unsigned ov = ir_env_u32("XC3_IR_MCU_MODE", 0, 0, 0xFF);
+    if (ov >= 2 && ov <= 0x0A) return ov;
+    switch (host) {
+    case 6: return 0x09;
+    case 7: return 0x0A;
+    case 5:
+    case 0x0A:
+    default: return 0x08;
+    }
+}
+
+// 发送一个 0x01（Rumble + SubCommand）报告，不等待回复。用于 MCU 配置/寄存器写入。
+static int ir_write_output01(JoyDev *d, uint8_t sub, const uint8_t *data, unsigned n) {
+    if (n > 0x26) return 0;
+    uint8_t *o = d->out_buf;
+    memset(o, 0, sizeof d->out_buf);
+    o[0] = 0x01;
+    o[1] = (uint8_t)(d->counter++ & 0x0F);
+    static const uint8_t neutral_vib[8] = {0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40};
+    memcpy(o + 2, neutral_vib, sizeof neutral_vib);
+    o[10] = sub;
+    if (n) memcpy(o + 11, data, n);
+    return dev_write(d, o, d->out_len) >= 0;
+}
+
+// 发送一个 0x11（MCU 数据）报告。payload 最多 36 字节，CRC 覆盖 [11..46]，
+// [47]=CRC、[48]=0xFF（与 jctool/yuzu 的 0x11 报文一致）。
+static int ir_write_output11(JoyDev *d, uint8_t sub, const uint8_t *payload, unsigned n) {
+    if (n > 36) return 0;
+    uint8_t o[JOYCON_HID_BUF_MAX];
+    memset(o, 0, sizeof o);
+    o[0] = 0x11;
+    o[1] = (uint8_t)(d->counter++ & 0x0F);
+    o[10] = sub;
+    if (n) memcpy(o + 11, payload, n);
+    o[47] = mcu_crc8(o + 11, 36);
+    o[48] = 0xFF;
+    return dev_write(d, o, d->out_len) >= 0;
+}
+
+// 读取 0x21 回复，直到回复数据区的第一个字节命中 accept[] 集合。
+// 返回 1=命中，0=超时，-1=设备错误。期间收到的 0x30/0x31 报告照常解析
+// （0x31 数据片必须 ACK，否则 MCU 会在寄存器配置阶段停流）。
+static int ir_wait_reply_set(JoyDev *d, uint8_t echo_sub, const uint8_t *accept, unsigned naccept,
+                             uint64_t timeout_ns) {
+    uint64_t deadline = kern_now_ns() + timeout_ns;
+    for (;;) {
+        uint64_t now = kern_now_ns();
+        if (now >= deadline) return 0;
+        uint64_t left_ms = (deadline - now) / 1000000ull;
+        DWORD wait_ms = left_ms < 1 ? 1 : left_ms > 20 ? 20 : (DWORD)left_ms;
+        int got = dev_read(d, d->in_buf, d->in_len, wait_ms);
+        if (got < 0) return -1;
+        if (got <= 0) continue;
+        int len = got;
+        const uint8_t *r = trim_report(d->in_buf, &len);
+        if (len >= 0x10 && r[0] == 0x21 && r[0x0E] == echo_sub) {
+            for (unsigned i = 0; i < naccept; i++) {
+                if (r[0x0F] == accept[i]) return 1;
+            }
+        } else if (len >= 0x28 && r[0] == 0x31) {
+            ir_note_report(d, r, len);
+        } else if (len >= 0x28 && r[0] == 0x30) {
+            handle_report(d, r, len);
+        }
+    }
+}
+
+// MCU 状态请求（0x11 报告 + 子命令 0x01）。jctool 的这一步不写 CRC/0xFF 尾部
+// （整个载荷保持 memset 的 0），与分片 ACK（0x03）的 0x11 报告不同；照抄其真实报文。
+static int ir_send_mcu_status(JoyDev *d) {
+    uint8_t o[JOYCON_HID_BUF_MAX];
+    memset(o, 0, sizeof o);
+    o[0] = 0x11;
+    o[1] = (uint8_t)(d->counter++ & 0x0F);
+    o[10] = 0x01;   // 请求 MCU 状态
+    return dev_write(d, o, d->out_len) >= 0;
+}
+
+// 等待 0x31 状态报告里的 MCU 模式等于 mode。
+// 0x31 状态报告布局（jctool）：[49]=0x01 状态类型，[56]=当前 MCU 模式。
+static int ir_wait_mcu_mode(JoyDev *d, uint8_t mode, uint64_t timeout_ns) {
+    uint64_t deadline = kern_now_ns() + timeout_ns;
+    uint64_t next_req = 0;
+    for (;;) {
+        uint64_t now = kern_now_ns();
+        if (now >= deadline) return 0;
+        if (now >= next_req) {
+            if (!ir_send_mcu_status(d)) return -1;
+            next_req = now + 200000000ull;   // 200 ms 重发一次状态请求
+        }
+        uint64_t left_ms = (deadline - now) / 1000000ull;
+        DWORD wait_ms = left_ms < 1 ? 1 : left_ms > 20 ? 20 : (DWORD)left_ms;
+        int got = dev_read(d, d->in_buf, d->in_len, wait_ms);
+        if (got < 0) return -1;
+        if (got <= 0) continue;
+        int len = got;
+        const uint8_t *r = trim_report(d->in_buf, &len);
+        if (len >= 0x3A && r[0] == 0x31) {
+            if (r[49] == 0x01 && r[56] == mode) {
+                // jctool 的注释：状态报告 [52..53] 与 [54..55] 是 MCU/IR 固件版本字。
+                // 记录一次，便于判断 Joy-Con 固件是否支持 hand analysis 模式。
+                rt_log("[RingCon] right: MCU entered mode %u (fw bytes %02x %02x %02x %02x)",
+                       mode, r[52], r[53], r[54], r[55]);
+                return 1;
+            }
+            ir_note_report(d, r, len);
+        } else if (len >= 0x28 && r[0] == 0x30) {
+            handle_report(d, r, len);
+        }
+    }
+}
+
+// 给一片 0x31 数据发 ACK（0x11/0x03，片号在报告的 [14]，CRC 覆盖 [11..46]）。
+static void ir_ack_frag(JoyDev *d, uint8_t frag) {
+    uint8_t p[36];
+    memset(p, 0, sizeof p);
+    p[3] = frag;
+    ir_write_output11(d, 0x03, p, sizeof p);
+}
+
+// 写入一组 IR 寄存器（MCU 命令 0x23/0x04）。regs 是 {addr_lo, addr_hi, value}
+// 的三元组序列（地址字节序与 jctool 的 u16 值一致，例如 map 0x002e -> 00 2e）。
+// 命令之后按 jctool 的做法补一个 0x11/0x03 0x02 “请求 IR 状态”，再等 0x21
+// 回复的数据首字节为 0x13（寄存器已生效）或 0x23（中间状态）。
+static int ir_write_regs_step(JoyDev *d, const uint8_t *regs, unsigned nreg) {
+    if (nreg < 1 || nreg > 9) return 0;
+    static const uint8_t accept[2] = {0x13, 0x23};
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint8_t cfg[0x26];
+        memset(cfg, 0, sizeof cfg);
+        cfg[0] = 0x23;   // MCUCommand::ConfigureIR
+        cfg[1] = 0x04;   // MCUSubCommand::WriteDeviceRegisters
+        cfg[2] = (uint8_t)nreg;
+        unsigned off = 3;
+        for (unsigned i = 0; i < nreg; i++) {
+            cfg[off++] = regs[i * 3 + 0];
+            cfg[off++] = regs[i * 3 + 1];
+            cfg[off++] = regs[i * 3 + 2];
+        }
+        cfg[37] = mcu_crc8(cfg + 1, 36);
+        if (!ir_write_output01(d, 0x21, cfg, sizeof cfg)) return 0;
+
+        uint8_t query[36];
+        memset(query, 0, sizeof query);
+        query[0] = 0x02;   // “IR mode status” 查询（jctool 在等待 ack 前必须发送）
+        ir_write_output11(d, 0x03, query, sizeof query);
+
+        int r = ir_wait_reply_set(d, 0x21, accept, sizeof accept, RINGCON_IR_ACK_TIMEOUT_NS);
+        if (r > 0) return 1;
+        if (r < 0) return 0;
+        rt_log("[RingCon] right: IR register step timed out (attempt %d/%d, %u regs); retrying",
+               attempt + 1, 3, nreg);
+    }
+    return 0;
+}
+
+// 初始化失败/设备断开时的统一出口：标记失败、通知 irs 服务（让游戏回退），
+// 并尽力把 MCU/报告模式恢复成 Ring-Con 轮询所需的状态。
+static void ir_restore_after_ir(JoyDev *d, int hard) {
+    d->ir_session = 0;
+    d->ir_stream_ready = 0;                        // 先停止向游戏转发
+    if (!hard && d->h) {
+        uint8_t off = 0;
+        send_sub(d, 0x22, &off, 1, NULL, 0);      // 关闭 MCU（同时停止 IR/NFC）
+        uint8_t m30 = 0x30;
+        send_sub(d, 0x03, &m30, 1, NULL, 0);      // 回到标准 0x30 报告
+        pump_reports(d, 50000000ull);
+    }
+    d->ir_comm = 0;                                // 之后不再需要 ACK 0x31
+    d->mcu_ready = 0;                              // 下一次由 ring_setup 重新 0x22/0x21/0x59...
+    d->ring_enabled = 0;
+    d->next_ring_try_ns = kern_now_ns();           // 外循环立即重试 Ring-Con
+    // 失败状态（3）保留给服务端读取；正常停止回到 idle（0）。
+    if (__atomic_load_n(&g_ir_state, __ATOMIC_RELAXED) != 3)
+        __atomic_store_n(&g_ir_state, 0, __ATOMIC_RELEASE);
+}
+
+static void ir_fail_session(JoyDev *d, const char *why) {
+    rt_log("[HLE_WARN] ringcon-hid: IR session failed (%s); host mode=%u cam mode=%u; "
+           "camera marked unavailable so the game can fall back", why, d->ir_host_mode, d->ir_cam_mode);
+    __atomic_store_n(&g_ir_want, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ir_state, 3, __ATOMIC_RELEASE);   // 3 = failed
+    irs_hle_tera_fail();
+    ir_restore_after_ir(d, 0);
+}
+
+// 读错误导致的失败：HID 句柄已经不可用，不再尝试发恢复命令（hard=1）。
+static void ir_hard_fail(JoyDev *d, const char *why) {
+    rt_log("[HLE_WARN] ringcon-hid: IR session aborted (%s, GetLastError=%lu); "
+           "camera marked unavailable", why, d->last_error);
+    __atomic_store_n(&g_ir_want, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ir_state, 3, __ATOMIC_RELEASE);
+    irs_hle_tera_fail();
+    ir_restore_after_ir(d, 1);
+}
+
+// 打开红外会话：完整的 MCU 握手 + 寄存器配置。成功返回 1 并开始 0x31 数据流。
+// 失败返回 0（内部已调用 ir_fail_session 做清理）。
+static int ir_start_session(JoyDev *d) {
+    d->ir_host_mode = (unsigned)__atomic_load_n(&g_ir_host_mode, __ATOMIC_ACQUIRE);
+    d->ir_cam_mode = ir_cam_mode_for_host(d->ir_host_mode);
+    d->ir_frag_total = ir_env_u32("XC3_IR_FRAGS", 0, 0, RINGCON_IR_MAX_FRAGS - 1);
+    d->ir_blobs = 0;
+    d->ir_frag_errors = 0;
+    d->ir_last_frag = 0xFF;
+    d->ir_other_type_logs = 0;
+    d->ir_hdr_logs = 0;
+    memset(d->ir_packet_modes, 0, sizeof d->ir_packet_modes);
+    d->ir_stream_ready = 0;
+    d->ir_session_ns = kern_now_ns();
+    d->ir_last_frag_ns = d->ir_session_ns;
+    d->ir_next_log_ns = d->ir_session_ns + 1000000000ull;
+    d->ir_next_warn_ns = 0;
+    __atomic_store_n(&g_ir_state, 1, __ATOMIC_RELEASE);   // 1 = setup
+
+    unsigned res = ir_env_u32("XC3_IR_RES", 0x69, 0, 0xFF);           // 0x69 = 40x30（默认）
+    unsigned exp = ir_env_u32("XC3_IR_EXPOSURE", 0x2490, 0, 0xFFFF);  // 0x2490 = 300 us
+    unsigned leds = ir_env_u32("XC3_IR_LEDS", 0x00, 0, 0xFF);         // 0 = far+near 两组都开
+    unsigned led_int = ir_env_u32("XC3_IR_LED_INTENSITY", 0x0F10, 0, 0xFFFF);
+    unsigned gain = ir_env_u32("XC3_IR_GAIN", 0x01, 0, 0xFF);
+    unsigned exf = ir_env_u32("XC3_IR_EXT_LIGHT_FILTER", 0x03, 0, 0xFF);
+    unsigned denoise = ir_env_u32("XC3_IR_DENOISE", 0x012344, 0, 0xFFFFFF);
+
+    rt_log("[HLE_INFO] ringcon-hid: IR session starting (TeraPlugin mode=%u -> MCU IR mode=0x%02x; "
+           "res=0x%02x exposure=0x%04x leds=0x%02x led_int=0x%04x gain=0x%02x frags=%u)",
+           d->ir_host_mode, d->ir_cam_mode, res, exp, leds, led_int, gain, d->ir_frag_total);
+
+    uint8_t rep[0x30];
+
+    // 1) 输入报告切到 0x31（NFC/IR 模式）。必须在 MCU 使能之前完成。
+    uint8_t mode31 = 0x31;
+    if (!send_sub(d, 0x03, &mode31, 1, rep, sizeof rep)) {
+        ir_fail_session(d, "SET_REPORT_MODE(0x31)");
+        return 0;
+    }
+    d->ir_comm = 1;   // 从这里开始，所有 0x31 数据片都必须 ACK
+
+    // 2) 先关 MCU（停止 Ring-Con 外部总线轮询），再重新使能并回到 Standby。
+    //    与 yuzu 的 SetIrMode -> EnableIrs 顺序一致：DisableRingCon (0x22=0) 后
+    //    EnableMCU (0x22=1)，再 ConfigureMCU(Standby)。
+    uint8_t off = 0;
+    send_sub(d, 0x22, &off, 1, rep, sizeof rep);
+    pump_reports(d, 40000000ull);
+    uint8_t on = 1;
+    if (!send_sub(d, 0x22, &on, 1, rep, sizeof rep)) {
+        ir_fail_session(d, "ENABLE_MCU");
+        return 0;
+    }
+    pump_reports(d, 70000000ull);
+    // jctool step2：使能后先等 MCU 状态报告进入 Standby（模式 1），再下发模式配置。
+    // 某些固件在 MCU 刚上电时会丢弃紧接着的 0x21 配置包。
+    if (ir_wait_mcu_mode(d, 0x01, 800000000ull) <= 0)
+        rt_log("[HLE_WARN] ringcon-hid: MCU did not report Standby within 800 ms; continuing with the IR "
+               "mode request anyway");
+
+    uint8_t cfg[0x26];
+    memset(cfg, 0, sizeof cfg);
+    cfg[0] = 0x21;   // ConfigureMCU
+    cfg[1] = 0x01;   // SetDeviceMode
+    cfg[2] = 0x01;   // Standby
+    cfg[37] = mcu_crc8(cfg + 1, 36);
+    if (!send_sub(d, 0x21, cfg, sizeof cfg, rep, sizeof rep)) {
+        ir_fail_session(d, "SET_MCU_STANDBY");
+        return 0;
+    }
+    pump_reports(d, 70000000ull);
+
+    // 3) MCU 模式 -> IR (5)。等待 0x21 回复的数据首字节 0x01，再用 0x31 状态
+    //    报告确认 mcu_mode == 5（jctool step3/step4）。
+    memset(cfg, 0, sizeof cfg);
+    cfg[0] = 0x21;   // ConfigureMCU
+    cfg[1] = 0x00;   // SetMCUMode
+    cfg[2] = 0x05;   // MCUMode::IR
+    cfg[37] = mcu_crc8(cfg + 1, 36);
+    if (!ir_write_output01(d, 0x21, cfg, sizeof cfg)) {
+        ir_fail_session(d, "SET_MCU_IR (write)");
+        return 0;
+    }
+    static const uint8_t mode_set_ack = 0x01;
+    if (ir_wait_reply_set(d, 0x21, &mode_set_ack, 1, RINGCON_IR_ACK_TIMEOUT_NS) <= 0) {
+        ir_fail_session(d, "SET_MCU_IR (no ack)");
+        return 0;
+    }
+    if (ir_wait_mcu_mode(d, 0x05, RINGCON_IR_MODE_TIMEOUT_NS) <= 0) {
+        ir_fail_session(d, "MCU did not enter IR mode 5");
+        return 0;
+    }
+
+    // 4) ConfigureIR：模式 0x08/0x09/0x0A + 每 blob 的分片数 + MCU 版本要求。
+    //    成功回复的数据首字节是 0x0b（jctool/yuzu 的 mode-set ack）。
+    static const uint8_t mode_ok = 0x0b;
+    int configured = 0;
+    // 不同固件对 hand-analysis 模式的 no_of_frags 解释可能不同（0 = 每个 blob 1 片，
+    // 也可能要求沿用图像传输的 3/0x0F）。第一个配置失败时依次尝试这些值；无论
+    // 最终值是多少，每个 300 字节片仍然按“一条 plugin_data”转发。
+    // 若目标 MCU 模式被固件拒绝，再退而尝试 0x0A（SilhouetteTeraImage，同样包含
+    // silhouette 包）与 0x08（Silhouette）。
+    uint8_t cam_try[3];
+    int ncam = 0;
+    cam_try[ncam++] = (uint8_t)d->ir_cam_mode;
+    if (d->ir_cam_mode != 0x0A) cam_try[ncam++] = 0x0A;
+    if (d->ir_cam_mode != 0x08) cam_try[ncam++] = 0x08;
+    for (int ci = 0; ci < ncam && !configured; ci++) {
+        uint8_t cam = cam_try[ci];
+        uint8_t frag_try[3] = {(uint8_t)d->ir_frag_total, 0x03, 0x0F};
+        for (int attempt = 0; attempt < 3 && !configured; attempt++) {
+            memset(cfg, 0, sizeof cfg);
+            cfg[0] = 0x23;   // ConfigureIR
+            cfg[1] = 0x01;   // SetDeviceMode
+            cfg[2] = cam;
+            cfg[3] = frag_try[attempt];
+            cfg[4] = (uint8_t)(RINGCON_IR_MCU_MAJOR & 0xFF);
+            cfg[5] = (uint8_t)(RINGCON_IR_MCU_MAJOR >> 8);
+            cfg[6] = (uint8_t)(RINGCON_IR_MCU_MINOR & 0xFF);
+            cfg[7] = (uint8_t)(RINGCON_IR_MCU_MINOR >> 8);
+            cfg[37] = mcu_crc8(cfg + 1, 36);
+            if (!ir_write_output01(d, 0x21, cfg, sizeof cfg)) break;
+            int r = ir_wait_reply_set(d, 0x21, &mode_ok, 1, RINGCON_IR_ACK_TIMEOUT_NS);
+            if (r > 0) {
+                configured = 1;
+                if (cam != d->ir_cam_mode)
+                    rt_log("[HLE_INFO] ringcon-hid: IR camera accepted MCU mode 0x%02x as a fallback "
+                           "(requested 0x%02x)", cam, d->ir_cam_mode);
+                if (frag_try[attempt] != d->ir_frag_total) {
+                    rt_log("[HLE_INFO] ringcon-hid: IR camera accepted fragment count 0x%02x "
+                           "(requested 0x%02x)", frag_try[attempt], d->ir_frag_total);
+                    d->ir_frag_total = frag_try[attempt];
+                }
+                d->ir_cam_mode = cam;
+            } else if (r < 0) {
+                break;
+            } else {
+                rt_log("[RingCon] right: ConfigureIR mode=0x%02x frags=0x%02x timed out (attempt %d/3); retrying",
+                        cam, frag_try[attempt], attempt + 1);
+            }
+        }
+    }
+    if (!configured) {
+        ir_fail_session(d, "ConfigureIR (mode not acknowledged)");
+        return 0;
+    }
+
+    // 5) 寄存器 step1（分辨率/曝光/LED/增益/外部光滤波/白像素阈值）。
+    uint8_t regs1[9 * 3] = {
+        0x00, 0x2E, (uint8_t)res,
+        0x01, 0x30, (uint8_t)(exp & 0xFF),
+        0x01, 0x31, (uint8_t)(exp >> 8),
+        0x01, 0x32, 0x00,                       // 手动曝光
+        0x00, 0x10, (uint8_t)leds,
+        0x01, 0x2E, (uint8_t)((gain & 0x0F) << 4),
+        0x01, 0x2F, (uint8_t)((gain & 0xF0) >> 4),
+        0x00, 0x0E, (uint8_t)exf,
+        0x01, 0x43, 0xC8,                       // white pixel 阈值
+    };
+    if (!ir_write_regs_step(d, regs1, 9)) {
+        ir_fail_session(d, "IR register step 1");
+        return 0;
+    }
+
+    // 6) 寄存器 step2（LED 强度 / 翻转 / 降噪 / 缓冲更新间隔 / finalize）。
+    //    40x30 用 0x2D 的更新间隔；其它分辨率用默认 0x32（jctool 的注释）。
+    uint8_t regs2[8 * 3] = {
+        0x00, 0x11, (uint8_t)(led_int >> 8),
+        0x00, 0x12, (uint8_t)(led_int & 0xFF),
+        0x00, 0x2D, 0x00,                       // 不翻转
+        0x01, 0x67, (uint8_t)((denoise >> 16) & 0xFF),
+        0x01, 0x68, (uint8_t)((denoise >> 8) & 0xFF),
+        0x01, 0x69, (uint8_t)(denoise & 0xFF),
+        0x00, 0x04, (uint8_t)(res == 0x69 ? 0x2D : 0x32),
+        0x00, 0x07, 0x01,                       // finalize
+    };
+    if (!ir_write_regs_step(d, regs2, 8)) {
+        ir_fail_session(d, "IR register step 2");
+        return 0;
+    }
+
+    // 7) hand analysis 专用寄存器（CTCaer 的寄存器表）：0x0009=7 启用手部分析，
+    //    阈值 0x0020=0x10；最后再 finalize 一次。失败只告警，不终止会话。
+    uint8_t regs_ha[3 * 3] = {
+        0x00, 0x09, 0x07,
+        0x00, 0x20, 0x10,
+        0x00, 0x07, 0x01,
+    };
+    if (!ir_write_regs_step(d, regs_ha, 3))
+        rt_log("[HLE_WARN] ringcon-hid: hand-analysis registers (0x0009=7, 0x0020=10) were not acknowledged; "
+               "continuing with the camera defaults");
+
+    // 8) 一切就绪：开始把 300 字节数据片转发给 irs 共享内存。
+    d->ir_session = 1;
+    d->ir_stream_ready = 1;
+    d->ir_last_frag_ns = kern_now_ns();
+    __atomic_store_n(&g_ir_cam_mode, (int32_t)d->ir_cam_mode, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ir_state, 2, __ATOMIC_RELEASE);   // 2 = streaming
+    // 主动请求第 0 片，避免某些固件要等第一个 ACK 才开始输出。
+    ir_ack_frag(d, 0);
+    rt_log("[HLE_INFO] ringcon-hid: IR camera streaming (MCU IR mode 0x%02x, %u-byte plugin packets); "
+           "place the right thumb on the Joy-Con IR window", d->ir_cam_mode);
+    return 1;
+}
+
+// 流式循环：只在右手柄设备线程里跑。返回时 d->ir_session 已被清理。
+static void ir_stream_loop(JoyDev *d) {
+    while (d->ir_session) {
+        if (!__atomic_load_n(&g_ir_want, __ATOMIC_ACQUIRE)) {
+            rt_log("[HLE_INFO] ringcon-hid: IR stop requested; leaving IR mode (blobs=%u, frag_errors=%u)",
+                   d->ir_blobs, d->ir_frag_errors);
+            ir_restore_after_ir(d, 0);
+            return;
+        }
+        if (ringcon_reconnect_pending(d)) {
+            ir_restore_after_ir(d, 0);
+            return;
+        }
+        // 50 ms 超时：有数据时 ReadFile 立即返回，不影响 ACK 延迟；没有数据时
+        // 减少 CancelIoEx 的频率（20 ms 会在相机静默时每秒取消 50 次读）。
+        int got = dev_read(d, d->in_buf, d->in_len, 50);
+        if (got < 0) {
+            ir_hard_fail(d, "read error");
+            return;
+        }
+        if (got > 0) {
+            int len = got;
+            const uint8_t *r = trim_report(d->in_buf, &len);
+            if (len >= 0x28 && r[0] == 0x30) handle_report(d, r, len);
+            else if (len >= 0x28 && r[0] == 0x31) ir_note_report(d, r, len);
+        }
+        rumble_pump(d);
+        uint64_t now = kern_now_ns();
+        if (d->ir_stream_ready) {
+            uint64_t silent_ns = now - d->ir_last_frag_ns;
+            if (silent_ns > RINGCON_IR_FRAG_STALL_NS) {
+                ir_fail_session(d, "no IR fragments for 20 s");
+                return;
+            }
+            if (silent_ns > RINGCON_IR_FRAG_WARN_NS && now >= d->ir_next_warn_ns) {
+                d->ir_next_warn_ns = now + RINGCON_IR_FRAG_WARN_NS;
+                rt_log("[HLE_WARN] ringcon-hid: IR camera is streaming but no 300-byte plugin packets have "
+                       "arrived for %llu s; check XC3_IR_MCU_MODE/XC3_IR_FRAGS or the camera firmware",
+                       (unsigned long long)(silent_ns / 1000000000ull));
+            }
+        }
+        if (now >= d->ir_next_log_ns) {
+            d->ir_next_log_ns = now + 1000000000ull;
+            __atomic_store_n(&g_ir_blobs, d->ir_blobs, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_ir_frag_errors, d->ir_frag_errors, __ATOMIC_RELAXED);
+            rt_log("[HLE_INFO] ringcon-hid: IR stream: blobs=%u packet_modes m0=%u m1=%u m2=%u m3=%u "
+                   "frag_errors=%u last_frag=0x%02x", d->ir_blobs, d->ir_packet_modes[0],
+                   d->ir_packet_modes[1], d->ir_packet_modes[2], d->ir_packet_modes[3],
+                   d->ir_frag_errors, d->ir_last_frag);
+        }
+    }
+}
+
+// 处理 0x31（红外模式）报告：前半段照常发布按键/体感；数据片则 ACK 并把 300 字节
+// 插件包转交给 irs 服务。初始化阶段（ir_stream_ready=0）只 ACK，不转发。
+static void ir_note_report(JoyDev *d, const uint8_t *r, int n) {
+    if (n < 0x28 || r[0] != 0x31) return;
+    handle_report(d, r, n);   // 0x31 的前 49 字节与 0x30 兼容（按键/摇杆/六轴）
+
+    if (n < 0x3A) return;
+    if (r[49] != 0x03) {
+        // 0x01 = MCU 状态报告（初始化时由 ir_wait_mcu_mode 消费）。如果相机在
+        // 手部分析模式下改用其它类型承载插件包，这里会把类型打印出来，便于下一轮
+        // 调整解析（每个会话最多 6 行，不会刷屏）。
+        if (r[49] != 0x01 && d->ir_other_type_logs < 6) {
+            d->ir_other_type_logs++;
+            rt_log("[RingCon] right: IR 0x31 report type=0x%02x len=%d (not a 0x03 data fragment)",
+                   r[49], n);
+        }
+        return;
+    }
+
+    // 数据片头：0x31 + 49 字节标准区 + [49] 类型 + [50..51] 保留 + [52] 片号
+    // + [53] 平均亮度 + [54] 外部光滤波统计 + [55..56] 白像素 + [57..58] 环境光
+    // + [59..358] 300 字节数据。报告总长 362。
+    if (n < 59 + RINGCON_IR_FRAG_BYTES) {
+        d->ir_frag_errors++;
+        return;
+    }
+    uint8_t frag = r[52];
+    if (d->ir_comm) {
+        // 只要 MCU 处于 IR 模式就必须逐片 ACK（初始化阶段也一样），否则相机会
+        // 认为主机没有取走数据而停止发送；初始化阶段只是不把数据转发给游戏。
+        ir_ack_frag(d, frag);
+        d->ir_last_frag = frag;
+        d->ir_last_frag_ns = kern_now_ns();
+        if (frag > d->ir_frag_total) {
+            // 片号超出配置通常意味着固件把 no_of_frags 当成了别的含义。这里不丢数据：
+            // 每个 300 字节片本身就是一条 TeraPluginProcessorState 的 plugin_data，
+            // 仍然原样转发（游戏端按包模式位过滤）。只做计数便于诊断。
+            d->ir_frag_errors++;
+        }
+    }
+    if (!d->ir_stream_ready) return;
+
+    // 每个 300 字节片 = 一个 TeraPluginProcessorState.plugin_data。
+    // 包模式位（jaimev2：bit0*2 + bit1，LSB first）只用于日志，筛选由游戏完成。
+    unsigned pm = (((r[59] & 1u) << 1) | ((r[59] >> 1) & 1u)) & 3u;
+    d->ir_packet_modes[pm]++;
+    d->ir_blobs++;
+    d->ir_last_frag = frag;
+    if (d->ir_hdr_logs < 8) {
+        // 前 8 片打印 0x31 头里的相机统计：平均亮度（0..255）、白像素数、外部光
+        // （环境红外）计数。即使手部分析模式下没有原始图像，也能据此判断曝光是否
+        // 过曝/过暗——这是调 XC3_IR_EXPOSURE / XC3_IR_LED_INTENSITY 的依据。
+        d->ir_hdr_logs++;
+        unsigned avg = r[53];
+        unsigned white = (unsigned)r[55] | ((unsigned)r[56] << 8);
+        unsigned ambient = (unsigned)r[57] | ((unsigned)r[58] << 8);
+        rt_log("[RingCon] right: IR fragment frag=%u avg=%u white=%u ambient=%u packet_mode=%u",
+               frag, avg, white, ambient, pm);
+    }
+    irs_hle_tera_push(r + 59, RINGCON_IR_FRAG_BYTES);
+}
+
 // ---- 连接状态发布 ----------------------------------------------------------------------
 // connected=0 时把该侧所有输入清零，防止拔掉手柄后按键卡在“按下”状态。
 static void publish_disconnected(int side) {
@@ -1744,6 +2366,7 @@ static void publish_disconnected(int side) {
     int left = g_side[RINGCON_SIDE_LEFT].connected;
     int right = g_side[RINGCON_SIDE_RIGHT].connected;
     plat_mutex_unlock(&g_lock);
+    if (side == RINGCON_SIDE_RIGHT) __atomic_store_n(&g_ir_right_connected, 0, __ATOMIC_RELEASE);
     rt_log("[HLE_WARN] ringcon-hid: native Joy-Con %s disconnected (L=%d R=%d)", side_name(side), left, right);
     // 重新插拔后允许再次打印“左右都连上”的汇总行。
     if (!left || !right) {
@@ -1762,6 +2385,7 @@ static void publish_connected(int side, int ring_ready) {
     int right = g_side[RINGCON_SIDE_RIGHT].connected;
     int ring = g_side[RINGCON_SIDE_RIGHT].ring_ready;
     plat_mutex_unlock(&g_lock);
+    if (side == RINGCON_SIDE_RIGHT) __atomic_store_n(&g_ir_right_connected, 1, __ATOMIC_RELEASE);
     rt_log("[HLE_INFO] ringcon-hid: connected native Joy-Con %s (PID %#x)", side_name(side),
            (unsigned)side_pid(side));
     if (left && right && ring && !plat_xchg32(&g_logged_pair_ring, 1)) {
@@ -1853,6 +2477,25 @@ static void device_thread(void *arg) {
             d->next_log_ns = kern_now_ns() + 5000000000ull;
             d->next_ring_try_ns = kern_now_ns() + 1000000000ull;   // 《健身环大冒险》：1 s 后重试（原 5 s，首次启动太慢）
             publish_connected(side, side == RINGCON_SIDE_RIGHT ? d->ring_enabled : 0);
+        }
+
+        // 《健身环大冒险》适配：红外相机会话（只有右手柄）。ipc_irs 服务在 cmd 310
+        // 登记 g_ir_want；真正的 MCU 握手在这里的设备线程里执行。红外会话会独占
+        // 这个 HID 句柄（MCU 从外部总线切到 IR 模式），因此期间不跑 Ring-Con 轮询；
+        // 会话结束后 ir_restore_after_ir 会把报告模式/MCU 恢复并让下面的重试块
+        // 重新执行 0x22 -> 0x21 -> 0x59 -> 0x5C -> 0x5A。
+        if (side == RINGCON_SIDE_RIGHT && d->h) {
+            int want = __atomic_load_n(&g_ir_want, __ATOMIC_ACQUIRE);
+            if (want && !d->ir_session) {
+                ir_start_session(d);   // 失败时内部已调用 ir_fail_session 清理并通知 irs
+            } else if (!want && d->ir_session) {
+                ir_restore_after_ir(d, 0);
+            }
+            if (d->ir_session) {
+                ir_stream_loop(d);     // 返回时 d->ir_session 已被清理
+                rumble_pump(d);
+                continue;              // 回到线程顶部：处理断开/重连/热键
+            }
         }
 
         // 《健身环大冒险》适配：外部总线假死看门狗（handle_report 在 g_lock 内置位）。
@@ -2037,6 +2680,39 @@ int ringcon_hid_any_connected(void) {
     return any;
 }
 
+// ---- 红外相机对外接口（Windows） --------------------------------------------------------
+int ringcon_hid_ir_begin(unsigned tera_mode) {
+    ringcon_hid_start();
+    if (!__atomic_load_n(&g_ir_right_connected, __ATOMIC_ACQUIRE)) {
+        rt_log("[HLE_WARN] ringcon-hid: IR request ignored: right Joy-Con is not connected");
+        return 0;
+    }
+    __atomic_store_n(&g_ir_host_mode, (int32_t)tera_mode, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ir_blobs, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ir_frag_errors, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ir_state, 1, __ATOMIC_RELEASE);   // 1 = setup
+    __atomic_store_n(&g_ir_want, 1, __ATOMIC_RELEASE);
+    rt_log("[HLE_INFO] ringcon-hid: IR session requested by irs (TeraPlugin mode=%u)", tera_mode);
+    return 1;
+}
+
+void ringcon_hid_ir_end(void) {
+    __atomic_store_n(&g_ir_want, 0, __ATOMIC_RELEASE);
+}
+
+int ringcon_hid_ir_status(RingconIrStatus *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof *out);
+    int st = __atomic_load_n(&g_ir_state, __ATOMIC_ACQUIRE);
+    out->streaming = st == 2;
+    out->failed = st == 3;
+    out->host_mode = (unsigned)__atomic_load_n(&g_ir_host_mode, __ATOMIC_RELAXED);
+    out->cam_mode = (unsigned)__atomic_load_n(&g_ir_cam_mode, __ATOMIC_RELAXED);
+    out->blobs = __atomic_load_n(&g_ir_blobs, __ATOMIC_RELAXED);
+    out->frag_errors = __atomic_load_n(&g_ir_frag_errors, __ATOMIC_RELAXED);
+    return __atomic_load_n(&g_ir_right_connected, __ATOMIC_ACQUIRE);
+}
+
 #else   // !_WIN32
 
 // 非 Windows 平台（Linux/SDL 构建）：没有 SetupAPI/HID 头文件，编译成安全的空实现。
@@ -2075,6 +2751,17 @@ int ringcon_hid_motion_read(int side, MotionState *out, int max, uint64_t now_ns
 void ringcon_hid_motion_restart(int side) { (void)side; }
 
 int ringcon_hid_any_connected(void) { return 0; }
+
+// 非 Windows：没有原生红外相机通道；irs 服务继续走“相机不可用”的降级分支。
+int ringcon_hid_ir_begin(unsigned tera_mode) {
+    (void)tera_mode;
+    return 0;
+}
+void ringcon_hid_ir_end(void) {}
+int ringcon_hid_ir_status(RingconIrStatus *out) {
+    if (out) memset(out, 0, sizeof *out);
+    return 0;
+}
 
 // 非 Windows：没有原生 HID 通道，震动继续由 SDL 手柄路径处理。
 void ringcon_hid_rumble(int side, float amp_lo, float freq_lo, float amp_hi, float freq_hi, uint32_t ms) {
