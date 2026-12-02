@@ -1398,6 +1398,52 @@ static void ov_profanity_mask(Cpu *c) {
 #define ALBUM_R_UNAVAILABLE 0x3cfu   // module 207 (capsrv), description 1
 static void ov_screenshot(Cpu *c) { ret_x(c, ALBUM_R_UNAVAILABLE); }
 
+// ==== 《健身环大冒险》适配：个人菜单弹窗（替代 nn::web::OfflineWebSession） ====
+static volatile int32_t rfa_profile_popup_open = 0;
+static uint8_t web_dummy_event[0x40] __attribute__((aligned(8)));
+static volatile int32_t web_event_bound = 0;
+
+// 供 UI (menu.cpp) 查询弹窗状态及关闭弹窗
+int rfa_profile_popup_is_open(void) {
+    return rfa_profile_popup_open != 0;
+}
+
+void rfa_profile_popup_close(void) {
+    plat_xchg32(&rfa_profile_popup_open, 0);
+}
+
+// Result OfflineWebSession::Start(nn::os::SystemEventType **outEvent, const ShowOfflineHtmlPageArg &arg)
+static void ov_web_session_start(Cpu *c) {
+    uint64_t *out_event = arg_p(c, 1);
+    uint64_t ev_addr = (uint64_t)(uintptr_t)web_dummy_event;
+
+    // 绑定一个初始即 signaled (1) 的系统事件，这样游戏调用 WaitSystemEvent 时不会卡死；
+    // 真正的阻塞等待放在下方的 WaitForExit() 里，使用 kern_core_away() 让出虚拟核心并等待玩家点击“保存”。
+    if (!plat_xchg32(&web_event_bound, 1)) {
+        kern_bind_system_event(c, ev_addr, 1);
+    }
+    if (out_event) {
+        *out_event = ev_addr;
+    }
+
+    plat_xchg32(&rfa_profile_popup_open, 1);
+    rt_log("[HLE_INFO] nn::web::OfflineWebSession::Start -> opening ImGui Profile Settings popup");
+    ret_x(c, 0);
+}
+
+// Result OfflineWebSession::WaitForExit()
+static void ov_web_session_wait_exit(Cpu *c) {
+    rt_log("[HLE_INFO] nn::web::OfflineWebSession::WaitForExit -> waiting for user to close popup");
+    int away = kern_core_away();
+    while (rfa_profile_popup_open) {
+        plat_sleep_ms(16);
+    }
+    kern_core_back(&away);
+    rt_log("[HLE_INFO] nn::web::OfflineWebSession::WaitForExit -> closed, returning to game");
+    ret_x(c, 0);
+}
+
+
 // ==== registration
 HOST_OVERRIDE("_ZN2nn2oe10InitializeEv", ov_oe_initialize);
 HOST_OVERRIDE("_ZN2nn2oe18GetDesiredLanguageEv", ov_desired_language);
@@ -1546,3 +1592,12 @@ HOST_OVERRIDE("_ZN2nn4time6detail35GetDeviceLocationNameAndUpdatedTimeEPNS0_12Lo
 HOST_OVERRIDE("_ZN2nn2pl22GetSharedFontLoadStateENS0_14SharedFontTypeE", ov_font_state);
 HOST_OVERRIDE("_ZN2nn2pl20GetSharedFontAddressENS0_14SharedFontTypeE", ov_font_address);
 HOST_OVERRIDE("_ZN2nn2pl17GetSharedFontSizeENS0_14SharedFontTypeE", ov_font_size);
+
+HOST_OVERRIDE("_ZN2nn3web17OfflineWebSessionC1Ev", ov_nop);
+HOST_OVERRIDE("_ZN2nn3web17OfflineWebSessionC2Ev", ov_nop);
+HOST_OVERRIDE("_ZN2nn3web17OfflineWebSessionD1Ev", ov_nop);
+HOST_OVERRIDE("_ZN2nn3web17OfflineWebSessionD2Ev", ov_nop);
+HOST_OVERRIDE("_ZN2nn3web17OfflineWebSession5StartEPPNS_2os15SystemEventTypeERKNS0_22ShowOfflineHtmlPageArgE",
+              ov_web_session_start);
+HOST_OVERRIDE("_ZN2nn3web17OfflineWebSession14WaitForExitEv", ov_web_session_wait_exit);
+

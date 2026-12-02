@@ -44,6 +44,8 @@ double frame_step_limit_hz(void);
 extern const int rt_game_version;
 extern const char rt_game_name[];   // the game version shown, "2.0.0" (tools/build_game.py)
 extern const char rt_port_version[];
+int rfa_profile_popup_is_open(void);
+void rfa_profile_popup_close(void);
 }
 
 // Roboto Medium (Apache-2.0, ui/fonts/LICENSE-Roboto.txt) with Latin and Cyrillic glyphs.
@@ -84,7 +86,9 @@ static int change_open(int want) {
 static void set_open(int open) { change_open(open); }
 
 static int g_failed_flag();
-extern "C" int menu_is_open(void) { return g_open.load(std::memory_order_relaxed); }
+extern "C" int menu_is_open(void) {
+    return g_open.load(std::memory_order_relaxed) || rfa_profile_popup_is_open();
+}
 extern "C" void menu_toggle(void) {
     if (!g_failed_flag()) change_open(-1);   // change_open 内会请求宿主 Present（停帧时主动刷新菜单）
 }
@@ -915,6 +919,118 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
     ImGui::End();
 }
 
+// ==== 《健身环大冒险》个人菜单与运动强度设置弹窗 ====
+static uint64_t get_rfa_player_cfg(void) {
+    if (!plat_mem_readable(0x700227d008ull, 8)) return 0;
+    uint64_t root = *(uint64_t *)0x700227d008ull;
+    if (!root || !plat_mem_readable(root, 8)) return 0;
+    uint64_t mgr = *(uint64_t *)root;
+    if (!mgr || !plat_mem_readable(mgr + 0x28, 8)) return 0;
+    uint64_t cfg = *(uint64_t *)(mgr + 0x28);
+    if (!cfg || !plat_mem_readable(cfg, 0x1e0)) return 0;
+    return cfg;
+}
+
+static void layout_rfa_profile_popup(uint32_t w, uint32_t h, float scale) {
+    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2((float)w, (float)h), IM_COL32(0, 0, 0, 140));
+    float ww = fminf(w * 0.72f, 760.0f * scale), wh = fminf(h * 0.84f, 680.0f * scale);
+    ImGui::SetNextWindowPos(ImVec2(w * 0.5f, h * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(ww, wh), ImGuiCond_Always);
+
+    ImGui::Begin("##rfa_profile", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+
+    ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1.0f), "Profile & Exercise Settings (Ring Fit Adventure)");
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    uint64_t cfg = get_rfa_player_cfg();
+    const ImGuiStyle &st = ImGui::GetStyle();
+    float bottom_h = ImGui::GetFrameHeight() + st.ItemSpacing.y * 2.5f;
+
+    ImGui::BeginChild("##rfa_profile_body", ImVec2(0, -bottom_h), false);
+    if (!cfg) {
+        ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f), "Save data not loaded yet. Enter Adventure Mode first.");
+    } else {
+        uint8_t custom_load = *(uint8_t *)(cfg + 0x18);
+        int load = *(int32_t *)(cfg + (custom_load ? 0x14 : 0x0c));
+        if (load < 1) load = 1;
+        if (load > 30) load = 30;
+
+        int age = *(int32_t *)(cfg + 0x1c);
+        if (age < 1) age = 20;
+        if (age > 120) age = 120;
+
+        uint32_t assist_mask = *(uint32_t *)(cfg + 0x20);
+        bool assist_abs = (assist_mask & 1u) != 0;
+        bool assist_leg = (assist_mask & 2u) != 0;
+        bool assist_arm = (assist_mask & 4u) != 0;
+
+        float weight_kg = *(float *)(cfg + 0x6c);
+        if (!(weight_kg >= 20.0f && weight_kg <= 250.0f)) weight_kg = 60.0f;
+        int weight_unit = *(int32_t *)(cfg + 0x74);
+        bool silent_mode = (*(int32_t *)(cfg + 0x78)) != 0;
+        int voice_vol = *(int32_t *)(cfg + 0x7c);
+        int se_vol = *(int32_t *)(cfg + 0x80);
+        bool alarm_on = (*(int32_t *)(cfg + 0x1dc)) != 0;
+
+        ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1.0f), "Exercise Load");
+        if (ImGui::SliderInt("Exercise Load (1 - 30)", &load, 1, 30)) {
+            *(uint8_t *)(cfg + 0x18) = 1;
+            *(int32_t *)(cfg + 0x14) = load;
+            *(int32_t *)(cfg + 0x0c) = load;
+        }
+        ImGui::Spacing();
+
+        ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1.0f), "Body Profile");
+        if (ImGui::SliderInt("Age (Years)", &age, 1, 120)) {
+            *(int32_t *)(cfg + 0x1c) = age;
+        }
+        if (ImGui::RadioButton("Kilograms (kg)", weight_unit == 0)) *(int32_t *)(cfg + 0x74) = 0;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Pounds (lb)", weight_unit == 1)) *(int32_t *)(cfg + 0x74) = 1;
+        if (ImGui::SliderFloat("Weight (kg)", &weight_kg, 20.0f, 200.0f, "%.1f kg")) {
+            *(uint8_t *)(cfg + 0x68) = 1;
+            *(float *)(cfg + 0x6c) = weight_kg;
+            *(float *)(cfg + 0x70) = weight_kg * 2.20462f;
+        }
+        ImGui::Spacing();
+
+        ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1.0f), "Assist & Silent Mode");
+        if (ImGui::Checkbox("Silent Mode (Jogging in place instead of squats)", &silent_mode)) {
+            *(int32_t *)(cfg + 0x78) = silent_mode ? 1 : 0;
+        }
+        bool mask_changed = false;
+        mask_changed |= ImGui::Checkbox("Abdominal Assist", &assist_abs);
+        mask_changed |= ImGui::Checkbox("Leg Assist", &assist_leg);
+        mask_changed |= ImGui::Checkbox("Shoulder / Arm Assist", &assist_arm);
+        if (mask_changed) {
+            *(uint32_t *)(cfg + 0x20) = (assist_mask & ~7u)
+                                      | (assist_abs ? 1u : 0u)
+                                      | (assist_leg ? 2u : 0u)
+                                      | (assist_arm ? 4u : 0u);
+        }
+        ImGui::Spacing();
+
+        ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1.0f), "Audio & Notifications");
+        if (ImGui::SliderInt("Ring Voice Volume", &voice_vol, 0, 10)) *(int32_t *)(cfg + 0x7c) = voice_vol;
+        if (ImGui::SliderInt("Sound Effects Volume", &se_vol, 0, 7)) *(int32_t *)(cfg + 0x80) = se_vol;
+        if (ImGui::Checkbox("Alarm / End-of-Session Reminder", &alarm_on)) *(int32_t *)(cfg + 0x1dc) = alarm_on ? 1 : 0;
+    }
+    ImGui::EndChild();
+
+    ImGui::Separator();
+    ImGui::Spacing();
+    if (ImGui::Button("Save & Return to Game", ImVec2(-1, 0)) ||
+        ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+        ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
+        rfa_profile_popup_close();
+    }
+
+    ImGui::End();
+}
+
+
 static int g_save_pending;   // a changed setting still waits for its write to xc3.ini (opt_save_tick)
 
 // ---- the performance overlay (XC3_PERF_OVERLAY), in the top right corner. "fps": the frame rate over the presents of
@@ -1171,7 +1287,16 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     if (g_test.next_set < g_test.n_sets && frame >= g_test.sets[g_test.next_set].frame) test_apply_sets(frame);
     if (g_perf_save.exchange(0)) cfg_save();
     perf_tick(plat_now_ns(), t);
-    bool open = g_open.load(std::memory_order_relaxed);
+    bool f1_open = g_open.load(std::memory_order_relaxed);
+    bool rfa_open = rfa_profile_popup_is_open() != 0;
+    static bool prev_rfa_open = false;
+    if (rfa_open != prev_rfa_open) {
+        prev_rfa_open = rfa_open;
+        g_reset.store(1);
+        input_menu(rfa_open ? 1 : 0);
+        gfx_present_menu_refresh();
+    }
+    bool open = f1_open || rfa_open;
     if (!open) {
         if (g_save_pending) g_save_pending = opt_save_tick(1);   // closed: the last change goes to xc3.ini now
         if (g_test.at && !g_test.opened && frame >= g_test.at) {
@@ -1228,7 +1353,8 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     }
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
-    if (open) layout_menu(t->width, t->height, scale);
+    if (f1_open) layout_menu(t->width, t->height, scale);
+    else if (rfa_open) layout_rfa_profile_popup(t->width, t->height, scale);
     perf_draw(t, scale);
     ImGui::Render();
     if (open) g_save_pending = opt_save_tick(0);
