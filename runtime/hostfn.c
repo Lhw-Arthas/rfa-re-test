@@ -163,10 +163,11 @@ __attribute__((noinline)) static void hostfn_tracked(Cpu *c, Slot *s) {
     }
     // 《健身环大冒险》适配：XC3_FNPROF —— 只给最外层 host 调用计时；进入前先结算
     // Guest 自耗时，返回后把 host 调用期间的时间单独记入 host 桶（见 runtime/fnprof.c）。
-    if (outer && __builtin_expect(g_fnprof != 0, 0)) fnprof_pause(1, 0);
+    // 传入函数名，便于诊断“主线程上某个 host 调用一直不返回”的异常现场。
+    if (outer && __builtin_expect(g_fnprof != 0, 0)) fnprof_host_enter(s->name);
     __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
     s->fn(c);
-    if (outer && __builtin_expect(g_fnprof != 0, 0)) fnprof_resume(1);
+    if (outer && __builtin_expect(g_fnprof != 0, 0)) fnprof_host_leave();
     if (occ_slot >= 0) {
         uint64_t ns = kern_now_ns() - occ_t0;
         perf_occ_add(occ_slot, s->occ_cat, ns);

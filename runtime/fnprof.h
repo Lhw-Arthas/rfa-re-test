@@ -11,8 +11,11 @@
 
 void fnprof_init(void);                                            // 读 XC3_FNPROF，校准计数器，打开 g_fnprof
 void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);          // FN_ENTER 钩子（cpu.h）
-// 进入/离开 SVC（kind=0）或最外层 host 调用（kind=1）：先结算进入前的 Guest 自耗时，
-// 再把外部调用期间的时间分别记到 SVC（按 imm）或 host 桶里；返回后恢复被中断的函数。
+// 进入/离开 SVC：先结算进入前的 Guest 自耗时，SVC 等待/处理时间按立即数记入 SVC 桶。
+// SVC 的嵌套计数与 host 调用完全独立，避免一个长期未返回的 host 调用把 SVC 计时吞掉。
 void fnprof_pause(int kind, uint32_t imm);
 void fnprof_resume(int kind);
+// 最外层 host 调用：name 用于诊断“主线程上一直没返回的宿主调用”。
+void fnprof_host_enter(const char *name);
+void fnprof_host_leave(void);
 void fnprof_report(uint64_t frame, uint64_t span_ns);              // 汇总并清零本窗口

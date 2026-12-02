@@ -48,11 +48,14 @@ static uint64_t fnp_svc_ticks[FNP_SVC_N], fnp_svc_calls[FNP_SVC_N];
 static uint64_t fnp_host_ticks;
 static _Thread_local int fnp_is_main = -1;   // 本宿主线程是否 Guest 主线程（懒判断）
 static _Thread_local uint64_t fnp_last_t, fnp_last_fn;
-static _Thread_local int fnp_ext_depth;      // SVC/host 嵌套深度（外层负责计时）
-static _Thread_local int fnp_ext_kind;       // 0 = SVC, 1 = host
-static _Thread_local uint32_t fnp_ext_imm;   // SVC 立即数（& 0xFF）
-static _Thread_local uint64_t fnp_ext_t0;    // 进入外部调用的时刻
-static _Thread_local uint64_t fnp_saved_fn;  // 进入外部调用前正在执行的 Guest 函数
+// SVC 与 host 的嵌套计数分开：一个长期不返回的 host 调用不能把 SVC 计时也吞掉。
+static _Thread_local int fnp_svc_depth, fnp_host_depth;
+static _Thread_local uint32_t fnp_svc_imm;   // SVC 立即数（& 0xFF）
+static _Thread_local uint64_t fnp_svc_t0, fnp_svc_saved;
+static _Thread_local uint64_t fnp_svc_owner;  // SVC 返回后真正应归属的游戏函数/返回地址
+static _Thread_local uint64_t fnp_host_t0, fnp_host_saved;
+static const char *volatile fnp_open_host_name;   // 主线程上仍未返回的最外层 host 调用（诊断）
+static uint64_t fnp_open_host_t0;                 // 该调用进入时的 TSC
 
 // 优先用 TSC：rdtsc 比 QPC 便宜得多。非 x86 平台退化为纳秒时钟。
 #if defined(__x86_64__) || defined(__i386__)
@@ -113,6 +116,36 @@ static void fnp_flush(uint64_t now) {
     fnp_last_fn = 0;
 }
 
+// 在已记录的函数起点表里找“不高于 addr 且最近”的函数。SVC 包装函数（sdk+0xfc560 等）
+// 的下一个 FN_ENTER 往往在返回地址之后的某个函数里；有了它就能沿“函数 → 最近一次
+// 进入时的 LR”这条链回溯到调用者。
+static uint64_t fnp_fn_below(uint64_t addr) {
+    uint64_t best = 0;
+    for (int i = 0; i < FNP_SETS; i++)
+        for (int w = 0; w < FNP_WAYS; w++) {
+            uint64_t a = __atomic_load_n(&fnp_tab[i][w].addr, __ATOMIC_RELAXED);
+            if (!a || a > addr || addr - a > 0x400000ull) continue;
+            if (a > best) best = a;
+        }
+    return best;
+}
+
+// 从当前函数沿“最近一次进入时记录的 LR”向上回溯，返回第一个落在 main/subsdk0
+// （Guest 地址 < sdk 基址 0x7002c00000）的返回地址。SVC 之后、下一个函数入口之前的
+// 时间就是这段游戏代码在处理等待结果，应归给它，而不是归给 SVC 包装函数。
+// 例：sdk+0xfc560（WaitForAddress 包装）→ WaitLightEventImpl+0x100 → main+<Job 等待函数>。
+static uint64_t fnp_game_owner(uint64_t fn) {
+    for (int depth = 0; depth < 8 && fn; depth++) {
+        if (fn >= 0x7000000000ull && fn < 0x7002c00000ull) return fn;
+        FnpSlot *s = fnp_slot(fn, 0);
+        uint64_t ret = s ? s->caller : 0;
+        if (!ret) return 0;
+        if (ret >= 0x7000000000ull && ret < 0x7002c00000ull) return ret;
+        fn = fnp_fn_below(ret);
+    }
+    return 0;
+}
+
 void fnprof_init(void) {
     const char *e = cfg_get("XC3_FNPROF");
     if (!e || !*e || !strcmp(e, "0")) return;
@@ -130,36 +163,62 @@ void fnprof_init(void) {
 }
 
 void fnprof_pause(int kind, uint32_t imm) {
+    (void)kind;   // 只为 SVC 调用；host 调用走 fnprof_host_enter
     if (!fnp_main()) return;
-    if (fnp_ext_depth++ != 0) return;   // 嵌套在两个外部调用之间：外层已经计时
+    if (fnp_svc_depth++ != 0) return;   // SVC 内部再进 SVC：外层已经计时
     uint64_t now = fnp_now();
-    fnp_saved_fn = fnp_last_fn;         // 进入外部调用前正在执行的 Guest 函数
+    fnp_svc_saved = fnp_last_fn;        // 进入 SVC 前正在执行的 Guest 函数
+    // 若当前函数是 SVC 包装（在 sdk 模块里），回溯到调用它的 main/subsdk0 游戏函数；
+    // SVC 返回后的处理时间归给这个游戏函数，而不是 "svc #0x34; ret" 包装。
+    fnp_svc_owner = fnp_game_owner(fnp_last_fn);
     fnp_flush(now);                     // 先结算进入前的 Guest 自耗时
-    fnp_ext_kind = kind;
-    fnp_ext_imm = imm & (FNP_SVC_N - 1);
-    fnp_ext_t0 = now;
+    fnp_svc_imm = imm & (FNP_SVC_N - 1);
+    fnp_svc_t0 = now;
 }
 
 void fnprof_resume(int kind) {
     (void)kind;
     if (!fnp_main()) return;
-    if (fnp_ext_depth <= 0) return;
-    if (--fnp_ext_depth != 0) return;
+    if (fnp_svc_depth <= 0) return;
+    if (--fnp_svc_depth != 0) return;
     uint64_t now = fnp_now();
-    uint64_t dt = now - fnp_ext_t0;
-    if (fnp_ext_kind == 0) {
-        fnp_svc_ticks[fnp_ext_imm] += dt;
-        fnp_svc_calls[fnp_ext_imm]++;
-    } else {
-        fnp_host_ticks += dt;
-    }
-    // SVC / host 调用返回后仍在该 Guest 函数里继续执行：恢复计时，但把起点移到返回时刻，
-    // 外部调用（尤其是阻塞等待）的时间不会被算进 Guest 自耗时。
-    if (fnp_saved_fn) {
-        fnp_last_fn = fnp_saved_fn;
+    fnp_svc_ticks[fnp_svc_imm] += now - fnp_svc_t0;
+    fnp_svc_calls[fnp_svc_imm]++;
+    // SVC 返回后仍在该 Guest 函数里继续执行：恢复计时，但把起点移到返回时刻，
+    // SVC 的等待/处理时间不会被算进 Guest 自耗时。若找到了 main/subsdk0 的调用者，
+    // 就把后续处理时间归给它（游戏侧的 Job 等待/收尾代码）。
+    uint64_t resume_fn = fnp_svc_owner ? fnp_svc_owner : fnp_svc_saved;
+    if (resume_fn) {
+        fnp_last_fn = resume_fn;
         fnp_last_t = now;
     }
-    fnp_saved_fn = 0;
+    fnp_svc_saved = 0;
+    fnp_svc_owner = 0;
+}
+
+void fnprof_host_enter(const char *name) {
+    if (!fnp_main()) return;
+    if (fnp_host_depth++ != 0) return;   // 嵌套 host 调用：外层已经计时
+    uint64_t now = fnp_now();
+    fnp_host_saved = fnp_last_fn;
+    fnp_flush(now);
+    fnp_host_t0 = now;
+    fnp_open_host_t0 = kern_now_ns();   // 报告在另一个线程上读，用跨线程一致的 QPC
+    __atomic_store_n(&fnp_open_host_name, name, __ATOMIC_RELAXED);
+}
+
+void fnprof_host_leave(void) {
+    if (!fnp_main()) return;
+    if (fnp_host_depth <= 0) return;
+    if (--fnp_host_depth != 0) return;
+    uint64_t now = fnp_now();
+    fnp_host_ticks += now - fnp_host_t0;
+    if (fnp_host_saved) {
+        fnp_last_fn = fnp_host_saved;
+        fnp_last_t = now;
+    }
+    fnp_host_saved = 0;
+    __atomic_store_n(&fnp_open_host_name, NULL, __ATOMIC_RELAXED);
 }
 
 void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) {
@@ -236,6 +295,12 @@ void fnprof_report(uint64_t frame, uint64_t span_ns) {
     for (int k = 0; k < SVC_TOP && stop[k].ticks; k++)
         rt_log("  svc %#04x: %.1f ms, %llu calls", stop[k].imm, (double)stop[k].ticks * 1e3 / (double)fnp_hz,
                (unsigned long long)stop[k].calls);
+    // 诊断：主线程如果在报告时刻仍在一个 host 调用里，把函数名和已经持续的时间打出来。
+    // 这能直接抓住“某个宿主调用整帧/整段都不返回”导致 SVC 计时看起来为 0 的情况。
+    const char *host_open = __atomic_load_n(&fnp_open_host_name, __ATOMIC_RELAXED);
+    if (host_open)
+        rt_log("  host call still open on main: %.1f ms in %s",
+               (double)(kern_now_ns() - fnp_open_host_t0) / 1e6, host_open);
     for (int k = 0; k < TOPN && top[k].addr; k++) {
         char d[128], c[160];
         ldr_describe(top[k].addr, d, sizeof d);
