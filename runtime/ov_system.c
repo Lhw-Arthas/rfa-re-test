@@ -1411,6 +1411,8 @@ int rfa_profile_popup_is_open(void) {
 
 void rfa_profile_popup_close(void) {
     plat_xchg32(&rfa_profile_popup_open, 0);
+    gfx_present_menu_refresh();
+    rt_log("[HLE_INFO] rfa_profile_popup_close() called -> closing popup and requesting present");
 }
 
 static uint64_t g_rfa_player_cfg_ptr = 0;
@@ -1430,8 +1432,8 @@ static void cache_rfa_player_cfg(Cpu *c) {
     }
     // 调用游戏原生函数 f_70002b8ae0() 获取全局设置管理器指针
     uint64_t mgr = rt_call(c, fn_get_mgr, 0);
-    if (mgr && plat_mem_readable(mgr + 0x28, 8)) {
-        uint64_t cfg = *(uint64_t *)(mgr + 0x28);
+    if (mgr && plat_mem_readable(mgr + 0x8, 8)) {
+        uint64_t cfg = *(uint64_t *)(mgr + 0x8);
         if (cfg && plat_mem_readable(cfg, 0x1e0)) {
             g_rfa_player_cfg_ptr = cfg;
             rt_log("[HLE_INFO] rfa: located player_cfg at %#llx (mgr=%#llx)",

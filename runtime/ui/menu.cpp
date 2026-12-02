@@ -1017,6 +1017,9 @@ static void layout_rfa_profile_popup(uint32_t w, uint32_t h, float scale) {
 
     ImGui::Separator();
     ImGui::Spacing();
+    if (ImGui::IsWindowAppearing()) {
+        ImGui::SetKeyboardFocusHere();
+    }
     if (ImGui::Button("Save & Return to Game", ImVec2(-1, 0)) ||
         ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
         ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
