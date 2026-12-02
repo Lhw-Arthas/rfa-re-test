@@ -3566,7 +3566,7 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
     // 还没提交过任何画面（仍在早期加载）时不诊断；进程启动 3 秒内也不诊断。本次问题是 frame 13 之后。
     if (!frames || now - start < 3000) return;
     uint64_t since = __atomic_load_n(&g_idle_since_ms, __ATOMIC_RELAXED);
-    if (!since || now - since < 3000) return;
+    if (!since || now - since < 20) return;     // <--- 改为 20 ms（低于 50 FPS 即触发抓帧）
     // 《健身环大冒险》适配：宿主看门狗（每秒一次）在这里检查“多等待者任务事件死锁”。
     // 只在 force（c == NULL，idle_watch 宿主线程）路径做，每个 SVC 采样不做扫描；
     // 第 946 帧的 ActorCalcList 死锁就是靠这个函数在 4 秒稳定后补发完成信号的。
@@ -3578,10 +3578,10 @@ void kern_main_idle_note(Cpu *c, uint32_t imm, uint64_t pc) {
     // 主线程自己反复轮询时至少 8 次才报；主线程一直阻塞时由音频线程等 SVC 在 3 秒后触发。
     if (is_main && calls < 8) return;
     uint64_t last = __atomic_load_n(&g_idle_last_dump_ms, __ATOMIC_RELAXED);
-    if (last && now - last < 5000) return;
+    if (last && now - last < 500) return;       // <--- 改为 500 ms，每半秒抓一次现场
     if (!__atomic_compare_exchange_n(&g_idle_last_dump_ms, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
     int dump_no = __atomic_add_fetch(&g_idle_dumps, 1, __ATOMIC_RELAXED);
-    if (dump_no > 6) return;
+    if (dump_no > 30) return;
 
     // 采样主线程状态（不拿 G 锁；见上面的说明）。
     RtThread *m = __atomic_load_n(&g_main, __ATOMIC_RELAXED);
