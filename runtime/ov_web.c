@@ -92,7 +92,11 @@ void rfa_web_queue(const char *msg, int len) {
     memcpy(buf, msg, (size_t)len);
     buf[len] = 0;
     plat_mutex_lock(&g_lock);
-    if (g_active && !g_exit_queued) q_push_locked(buf);
+    if (g_active && !g_exit_queued) {
+        q_push_locked(buf);
+        static volatile int32_t qlogs;   // 记录 UI 确实排队了哪些设置命令
+        if (plat_xadd32(&qlogs, 1) < 128) rt_log("[RFA_MENU] ui queue: %s", buf);
+    }
     plat_mutex_unlock(&g_lock);
 }
 
@@ -100,15 +104,17 @@ void rfa_web_queue(const char *msg, int len) {
 // 顺序必须与原版网页一致：先 "ExitReason<n>" 设置游戏的 v22，再 "exit" 触发退出握手。
 void rfa_web_finish(int reason) {
     char buf[32];
-    // 调试用：原版网页的 ExitReason 取值 1..11 分别对应不同的后续场景。
-    // 默认 1（关闭菜单/继续冒险）；如果某些版本里 1 不是“返回游戏”，
-    // 可以用 XC3_RFA_EXIT_REASON=<n> 在运行时试验，无需重新编译。
+    // 原版 ExitReason 语义（由 cPause 场景状态机确认）：
+    //   1 -> State::cFinish（结束/返回标题，会走 closing-save 流程）
+    //   其它值（0/2..11）-> State::cToClose（关闭菜单，返回原场景）
+    // 因此普通“关闭菜单”默认用 0，绝不能再用 1。可用
+    // XC3_RFA_EXIT_REASON=<n> 在运行时试验其它值，无需重新编译。
     const char *env = getenv("XC3_RFA_EXIT_REASON");
     if (env && *env) {
         int v = atoi(env);
         if (v >= 0 && v <= 11) reason = v;
     }
-    if (reason < 0) reason = 1;
+    if (reason < 0) reason = 0;
     plat_mutex_lock(&g_lock);
     if (!g_active || g_exit_queued) {
         plat_mutex_unlock(&g_lock);
@@ -460,8 +466,9 @@ static void ov_web_try_receive(Cpu *c) {
         // 游戏读到 ExitReason 后会把 v22 置为该值，下一次循环就进入退出块。
         // 这里在“交付给游戏”之后置位退出事件，避免在 v22 还没设置时提前唤醒。
         exit_reason = n >= 10 && !memcmp(buf, "ExitReason", 10);
+        // 设置命令都很短，全部记录；只有好友/训练记录等 JSON 响应才限流。
         static volatile int32_t recvs;
-        if (plat_xadd32(&recvs, 1) < 24)
+        if (n < 48 || plat_xadd32(&recvs, 1) < 24)
             rt_log("[RFA_MENU] page -> game: %s", g_q[at]);
     }
     plat_mutex_unlock(&g_lock);

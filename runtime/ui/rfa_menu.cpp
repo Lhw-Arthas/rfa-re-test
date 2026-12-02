@@ -8,8 +8,9 @@
 // 数据方向：
 //   ov_web.c Start -> rfa_menu_begin()：URL 里解析出的当前存档配置；
 //   控件变化 -> rfa_web_queue("BgmVolume75")：与原版网页完全相同的纯文本命令；
-//   “保存并关闭” -> 直接结束；“不保存关闭” -> 先把改过的项恢复为初始值再结束；
-//   结束 -> rfa_web_finish(1) 排入 "ExitReason1" + "exit"；游戏读到 ExitReason 后
+//   “保存并关闭” -> 发送完整最终值快照；“不保存关闭” -> 发送打开菜单时的完整快照；
+//   结束 -> rfa_web_finish(0) 排入 "ExitReason0" + "exit"（0=普通关闭，返回原场景；
+//   原版的 1 是 State::cFinish 返回标题，不能用于关闭菜单）。游戏读到 ExitReason 后
 //   ov_web.c 立即 signaling 退出事件并撤掉菜单，游戏随后走 WaitForExit/Finalize。
 //
 // 注意：这里只使用 ASCII 标签。运行时的 ImGui 字体只合并了 CJK 字体的少量
@@ -56,27 +57,33 @@ static void send_int(const char *key, int value) {
 
 static int weight_of(const RfaMenuValues &v) { return v.weight_unit ? v.weight_b : v.weight_a; }
 
-// 把用户改过的项恢复成打开菜单时的值。只发送真正变化的项，避免无谓地
-// 触碰其它设置。游戏收到这些命令后会立刻写回内存，达到“不保存”的效果。
-static void restore_changed(void) {
-    if (g_cur.bgm != g_init.bgm) send_int("BgmVolume", g_init.bgm);
-    if (g_cur.voice != g_init.voice) send_int("VoiceVolume", g_init.voice);
-    if (g_cur.se != g_init.se) send_int("SeVolume", g_init.se);
-    if (g_cur.ring_vib != g_init.ring_vib) send_int("RingVibrationLevel", g_init.ring_vib);
-    if (g_cur.leg_vib != g_init.leg_vib) send_int("LegVibrationLevel", g_init.leg_vib);
-    if (g_cur.leg_mode != g_init.leg_mode) send_int("LegModeChange", g_init.leg_mode);
-    if (g_cur.exercise_load != g_init.exercise_load) send_int("SetExerciseLoad", g_init.exercise_load);
-    if (g_cur.age != g_init.age) send_int("Age", g_init.age);
-    if (weight_of(g_cur) != weight_of(g_init)) send_int("Weight", weight_of(g_init));
-    if (g_cur.voice_on != g_init.voice_on) send_int("VoiceMode", g_init.voice_on);
-    if (g_cur.voice_language != g_init.voice_language) send_int("VoiceLanguage", g_init.voice_language);
-    if (g_cur.fit_battle != g_init.fit_battle) send_int("FitBattle", g_init.fit_battle);
-
-    unsigned changed = (unsigned)(g_cur.support_mask ^ g_init.support_mask);
-    if (changed & 1) send_int("Shoulder", (g_init.support_mask & 1) ? 1 : 0);
-    if (changed & 2) send_int("Stomach", (g_init.support_mask & 2) ? 1 : 0);
-    if (changed & 4) send_int("Waist", (g_init.support_mask & 4) ? 1 : 0);
-    if (changed & 8) send_int("Knee", (g_init.support_mask & 8) ? 1 : 0);
+// 退出前发送一整套最终值。原版网页是逐项实时发送的；这里仍然保留实时发送，
+// 但退出时再发送一次完整快照，原因有两个：
+//   1. 菜单只在 Present 帧推进，用户可能在最后一帧才改完控件，实时消息还
+//      没被游戏读走；
+//   2. 之前实测发现只改运动强度时，游戏日志里根本没收到 SetExerciseLoad，
+//      说明实时发送路径可能被漏掉。完整快照能保证游戏一定拿到最终值。
+// “保存”发送 g_cur，“不保存”发送 g_init（打开菜单时的值），语义分别是
+// 保留修改和恢复原值。
+static void apply_all(const RfaMenuValues &v) {
+    send_int("BgmVolume", v.bgm);
+    send_int("VoiceVolume", v.voice);
+    send_int("SeVolume", v.se);
+    send_int("RingVibrationLevel", v.ring_vib);
+    send_int("LegVibrationLevel", v.leg_vib);
+    send_int("LegModeChange", v.leg_mode);
+    send_int("SetExerciseLoad", v.exercise_load);   // 0 基，游戏/存档内部值
+    send_int("Age", v.age);
+    send_int("Weight", weight_of(v));
+    // 语音语言/模式会触发音频重载或试听，未改动时不要无谓地重发。
+    if (g_cur.voice_on != g_init.voice_on) send_int("VoiceMode", v.voice_on);
+    if (g_cur.voice_language != g_init.voice_language)
+        send_int("VoiceLanguage", v.voice_language);
+    if (g_cur.fit_battle != g_init.fit_battle) send_int("FitBattle", v.fit_battle);
+    send_int("Shoulder", (v.support_mask & 1) ? 1 : 0);
+    send_int("Stomach", (v.support_mask & 2) ? 1 : 0);
+    send_int("Waist", (v.support_mask & 4) ? 1 : 0);
+    send_int("Knee", (v.support_mask & 8) ? 1 : 0);
 }
 
 // 滑条：变化时立即发送。ov_web.c 的队列会对同键命令就地覆盖，所以拖动时
@@ -218,14 +225,17 @@ extern "C" void rfa_menu_layout(uint32_t w, uint32_t h, float scale) {
     } else {
         float bw = 190.0f * scale;
         if (ImGui::Button("Save & Close", ImVec2(bw, 0))) {
+            apply_all(g_cur);   // 完整最终快照，保证每一项都送达游戏
             g_done = true;
-            rfa_web_finish(1);   // 原版 case 1 = 关闭菜单/继续冒险
+            // ExitReason 1 在原版里是“结束/返回标题”（State::cFinish）；普通
+            // 关闭必须用其它值，cPause 状态才会进入 State::cToClose 返回原场景。
+            rfa_web_finish(0);
         }
         ImGui::SameLine();
         if (ImGui::Button("Discard & Close", ImVec2(bw, 0))) {
-            restore_changed();
+            apply_all(g_init);   // 完整恢复打开菜单时的快照
             g_done = true;
-            rfa_web_finish(1);
+            rfa_web_finish(0);
         }
         ImGui::SameLine();
         ImGui::TextDisabled("Use the gamepad to select a button");
