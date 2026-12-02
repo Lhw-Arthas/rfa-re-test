@@ -11,6 +11,7 @@
 
 #include "host.h"
 #include "platform/platform.h"   // plat_thread_id: 《健身环大冒险》perf 归因按 host 线程区分统计槽位
+#include "kernel.h"
 
 #define MAX_HOSTFN 4096   // dispatch.c holds HOST_CAP / 2 host functions
 #define MAX_ADDED 64
@@ -314,3 +315,51 @@ uint64_t rt_original(Cpu *c) {
     c->pc = pc;
     return c->x[0];
 }
+
+// 《健身环大冒险》性能优化：加速 nn::os::detail::InternalCriticalSectionImplByHorizon::Enter / Leave
+// 无竞争路径直接通过宿主机原子 CAS 完成，跳过 Guest LDAXR/STLXR 模拟循环开销；
+// 一旦遇到锁竞争或 WAITERS_BIT (0x80000000)，立刻退回原版 SDK (SVC 0x1a / 0x1b) 处理排队与唤醒。
+static void ov_cs_enter(Cpu *c) {
+    uint64_t addr = c->x[0];
+    RtThread *t = tcur;
+    if (t && addr && (addr & 3u) == 0 && plat_mem_readable(addr, 4)) {
+        uint32_t *p = (uint32_t *)(uintptr_t)addr;
+        uint32_t exp = 0;
+        uint32_t self = (uint32_t)t->handle;
+        // 快速路径 1：无竞争直接抢锁
+        if (__atomic_compare_exchange_n(p, &exp, self, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            c->pc = c->x[30];
+            return;
+        }
+        // 快速路径 2：同线程重入（递归锁支持：若低 31 位已是自己，SDK 内部由外层 MutexType 计数，此处直接退回原版处理）
+    }
+    // 发生竞争或异常地址：走原版 Guest 实现（调用 SVC 0x1a ArbitrateLock）
+    uint64_t orig = ldr_symbol("_ZN2nn2os6detail34InternalCriticalSectionImplByHorizon5EnterEv");
+    if (orig) {
+        c->pc = orig;
+        __attribute__((musttail)) return rt_dispatch(c);
+    }
+}
+
+static void ov_cs_leave(Cpu *c) {
+    uint64_t addr = c->x[0];
+    RtThread *t = tcur;
+    if (t && addr && (addr & 3u) == 0 && plat_mem_readable(addr, 4)) {
+        uint32_t *p = (uint32_t *)(uintptr_t)addr;
+        uint32_t exp = (uint32_t)t->handle;
+        // 快速路径：无等待者（最高位 0x80000000 未置位）且持有者是自己，直接原子清零释放
+        if (__atomic_compare_exchange_n(p, &exp, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            c->pc = c->x[30];
+            return;
+        }
+    }
+    // 有等待者（WAITERS_BIT 置位）：走原版 Guest 实现（调用 SVC 0x1b ArbitrateUnlock 唤醒队列）
+    uint64_t orig = ldr_symbol("_ZN2nn2os6detail34InternalCriticalSectionImplByHorizon5LeaveEv");
+    if (orig) {
+        c->pc = orig;
+        __attribute__((musttail)) return rt_dispatch(c);
+    }
+}
+
+HOST_OVERRIDE("_ZN2nn2os6detail34InternalCriticalSectionImplByHorizon5EnterEv", ov_cs_enter);
+HOST_OVERRIDE("_ZN2nn2os6detail34InternalCriticalSectionImplByHorizon5LeaveEv", ov_cs_leave);
