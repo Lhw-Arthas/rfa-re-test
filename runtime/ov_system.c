@@ -1431,15 +1431,43 @@ static void ov_web_session_start(Cpu *c) {
     ret_x(c, 0);
 }
 
-// Result OfflineWebSession::WaitForExit()
-static void ov_web_session_wait_exit(Cpu *c) {
-    rt_log("[HLE_INFO] nn::web::OfflineWebSession::WaitForExit -> waiting for user to close popup");
+// 公共等待逻辑：只要 ImGui 个人设置弹窗还开着，就让出虚拟核心安全等待玩家操作完毕
+static void wait_rfa_profile_popup_closed(Cpu *c, const char *caller_name) {
+    if (!rfa_profile_popup_open) return;
+    rt_log("[HLE_INFO] %s -> waiting for user to close ImGui popup", caller_name);
     int away = kern_core_away();
     while (rfa_profile_popup_open) {
         plat_sleep_ms(16);
     }
     kern_core_back(&away);
-    rt_log("[HLE_INFO] nn::web::OfflineWebSession::WaitForExit -> closed, returning to game");
+    rt_log("[HLE_INFO] %s -> popup closed, resuming game", caller_name);
+}
+
+// Result OfflineWebSession::Appear(bool *outAppeared)
+static void ov_web_session_appear(Cpu *c) {
+    uint8_t *out_appeared = arg_p(c, 1);
+    // 在这里等待玩家在 ImGui 弹窗里调整完运动强度并点击“Save & Return”
+    wait_rfa_profile_popup_closed(c, "nn::web::OfflineWebSession::Appear");
+    if (out_appeared) *out_appeared = 1; // 告知游戏页面已正常展示过
+    ret_x(c, 0);
+}
+
+// Result OfflineWebSession::WaitForExit()
+static void ov_web_session_wait_exit(Cpu *c) {
+    wait_rfa_profile_popup_closed(c, "nn::web::OfflineWebSession::WaitForExit");
+    ret_x(c, 0);
+}
+
+// bool OfflineWebSession::TryPopMessage(std::string *out) / TryPopMessage(size_t *outSize, void *outBuf, size_t bufSize)
+static void ov_web_session_try_pop_msg(Cpu *c) {
+    size_t *out_size = arg_p(c, 1);
+    if (out_size) *out_size = 0;
+    ret_x(c, 0); // false：无异步 JS 消息
+}
+
+// Result OfflineWebSession::RequestExit()
+static void ov_web_session_request_exit(Cpu *c) {
+    rfa_profile_popup_close();
     ret_x(c, 0);
 }
 
@@ -1600,4 +1628,7 @@ HOST_OVERRIDE("_ZN2nn3web17OfflineWebSessionD2Ev", ov_nop);
 HOST_OVERRIDE("_ZN2nn3web17OfflineWebSession5StartEPPNS_2os15SystemEventTypeERKNS0_22ShowOfflineHtmlPageArgE",
               ov_web_session_start);
 HOST_OVERRIDE("_ZN2nn3web17OfflineWebSession14WaitForExitEv", ov_web_session_wait_exit);
+HOST_OVERRIDE("_ZN2nn3web17OfflineWebSession6AppearEPb", ov_web_session_appear);
+HOST_OVERRIDE("_ZN2nn3web17OfflineWebSession11RequestExitEv", ov_web_session_request_exit);
+HOST_OVERRIDE("_ZN2nn3web17OfflineWebSession13TryPopMessageEPmPvm", ov_web_session_try_pop_msg);
 
