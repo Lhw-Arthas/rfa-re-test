@@ -2886,6 +2886,7 @@ static void job_nudge_poll(uint64_t job) {
 // 《健身环大冒险》适配：任务完成事件布局判定（定义在文件后部；kern_job_poll 需要
 // 先用它排除“waddr-0x48 是任务对象”的等待，避免把 waddr-0x168 的无关堆内存当成 slot）。
 static int task_event_layout(uint64_t addr, uint64_t *task_out);
+static int kern_task_event_all_asleep(uint64_t addr);
 
 // 《健身环大冒险》适配：丢失信号补发是每帧都可能发生的常态竞态（worker 与主线程的
 // 微秒级调度窗口），补发本身已经被提速到 0 µs；同步写日志（尤其是 Windows 控制台/
