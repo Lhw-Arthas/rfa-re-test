@@ -84,13 +84,21 @@
 //   扩张）。玩家只要用力挤压过一次（例如原始增量 5088），满格行程就被永久撑大；
 //   之后正常力度的推压（约 +450）归一化后只剩 450/5088 ≈ 0.09，远低于游戏判定
 //   阈值，表现就是“越玩越推不动”，只有重启（重新锁零点）才恢复。
-// 新方案：行程完全固定，推压（正方向）默认 450、拉伸（负方向）默认 650；任何一次
+// 新方案：行程完全固定，推压（正方向）默认 320、拉伸（负方向）默认 650；任何一次
 // 正常推压都能稳定到达 1.0，不再被历史峰值影响。两个值可以通过环境变量或 xc3.ini
 // 覆盖（cfg_get 会先查环境变量，再查 xc3.ini）：
-//   XC3_RINGCON_SQUEEZE_RANGE = 推压满格行程（相对静止零点的原始力值增量，默认 450）
+//   XC3_RINGCON_SQUEEZE_RANGE = 推压满格行程（相对静止零点的原始力值增量，默认 320）
 //   XC3_RINGCON_PULL_RANGE    = 拉伸满格行程（相对静止零点的原始力值增量，默认 650）
 // 另外提供 F6/F7/F9 三个实时校准热键（见下方热键说明与 ringcon_hotkeys_poll）。
-#define RINGCON_SQUEEZE_RANGE_DEFAULT 450
+//
+// 2026-12-02 实机调整（F5 冷重连后手扶 Ring-Con，idle≈2868）：
+//   默认推压行程从 450 收紧到 320。重连时玩家通常正扶着健身环，2 帧自动归零会把
+//   零点锁在 2868 左右（比平放的 2788 高约 80），此时再做“轻到中等力度”的推压，
+//   原始增量往往只有 +320 上下；旧默认 450 让归一化只到 0.7，游戏判定显得偏“硬”，
+//   要明显加力才能确认。320 让日常力度即可稳定到满格 1.0。
+//   该值仍可用 XC3_RINGCON_SQUEEZE_RANGE 环境变量/xc3.ini 覆盖；玩家也可以按 F7
+//   在实机一键标定自己的满格力度，F9 则恢复到这里的新默认 320/650。
+#define RINGCON_SQUEEZE_RANGE_DEFAULT 320
 #define RINGCON_PULL_RANGE_DEFAULT    650
 #define RINGCON_RANGE_MIN             50     // 允许的最小行程（防止误校准把量程设成 0）
 #define RINGCON_RANGE_MAX             8000   // 允许的最大行程（原始 s16 力值的合理上限）
@@ -264,7 +272,7 @@ typedef struct {
     int16_t ring_raw;               // 最近一次原始压力值
     int16_t ring_idle;              // 稳定静止窗口的均值（归一化零点）
     // 《健身环大冒险》适配：固定标准行程（归一化的分母），不再是历史峰值的 min/max。
-    //   squeeze_range：推压（force > idle）从 0 到满格所需的原始增量，默认 450；
+    //   squeeze_range：推压（force > idle）从 0 到满格所需的原始增量，默认 320；
     //   pull_range   ：拉伸（force < idle）从 0 到满格所需的原始增量，默认 650。
     // 0 表示尚未初始化（例如刚重连），读取时回退到环境变量/默认值。
     int32_t squeeze_range, pull_range;
@@ -345,7 +353,7 @@ static int ringcon_range_env(const char *name, int def) {
 }
 
 // 读取固定行程配置（只在启动时执行一次）。日志里会打印最终生效的两个行程，
-// 实机上可以直接核对是不是 450 / 650 或玩家自定义的值。
+// 实机上可以直接核对是不是 320 / 650 或玩家自定义的值。
 static void ringcon_defaults_load(void) {
     if (plat_xchg32(&g_defaults_loaded, 1)) return;
     g_default_squeeze = ringcon_range_env("XC3_RINGCON_SQUEEZE_RANGE", RINGCON_SQUEEZE_RANGE_DEFAULT);
@@ -389,8 +397,8 @@ static int ringcon_hotkey_down(HWND w, int vk) {
 //      的场景：玩家松手后按一下 F6 即可立即纠正。
 //   F7 一键推压满格标定：开启 2 秒峰值窗口，采集玩家接下来正常推压的相对增量，
 //      窗口结束后取最大值（至少 150）作为新的 squeeze_range。玩家只要正常推压一次
-//      就能让满格行程贴合自己的力度，不再依赖出厂假设的 450。
-//   F9 重置校准：零点重新进入 2 帧自动锁定流程，推压/拉伸行程恢复默认 450/650。
+//      就能让满格行程贴合自己的力度，不再依赖默认的 320。
+//   F9 重置校准：零点重新进入 2 帧自动锁定流程，推压/拉伸行程恢复默认 320/650。
 //
 // 四个动作都是上升沿触发（按住不放只执行一次），日志打印在执行结果之后，
 // 便于实机运行时通过最后一行日志确认热键确实被接收。
@@ -1408,7 +1416,7 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
                     int base = (sum + RINGCON_IDLE_LOCK_FRAMES / 2) / RINGCON_IDLE_LOCK_FRAMES;   // 两帧均值（四舍五入）
                     st->ring_valid = 1;
                     st->ring_idle = (int16_t)base;
-                    // 《健身环大冒险》适配：固定标准行程。零点锁定时只补默认值（450/650），
+                    // 《健身环大冒险》适配：固定标准行程。零点锁定时只补默认值（320/650），
                     // 绝不再按历史峰值扩大量程 —— 这是“推压一开始有效、之后越来越没反应”的根因。
                     if (st->squeeze_range <= 0) st->squeeze_range = g_default_squeeze;
                     if (st->pull_range <= 0) st->pull_range = g_default_pull;
@@ -1802,7 +1810,7 @@ int ringcon_hid_force(int16_t *raw, float *normalized) {
         if (raw) *raw = st->ring_raw;
         if (normalized) {
             // 《健身环大冒险》适配：固定标准行程归一化（不再使用历史峰值量程）。
-            //   v > 0（推压）：除以 squeeze_range（默认 450，或 F7 校准值）
+            //   v > 0（推压）：除以 squeeze_range（默认 320，或 F7 校准值）
             //   v < 0（拉伸）：除以 pull_range（默认 650）
             // 结果严格钳位到 [-1, 1]；行程为 0/未初始化时回退到编译期默认值，
             // 杜绝除零，也杜绝“用力挤过一次后正常推压只剩 0.1”的旧问题。

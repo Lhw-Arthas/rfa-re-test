@@ -751,6 +751,34 @@ static void ov_last_user(Cpu *c) {
 // EnsureNetworkServiceAccountAvailable, GetNetworkServiceAccountId, LoadNetworkServiceAccountIdTokenCache: offline.
 static void ov_no_nsa(Cpu *c) { ret_x(c, ACCOUNT_R_NSA_UNAVAILABLE); }
 
+// 《健身环大冒险》适配：Result IsNetworkServiceAccountAvailable(bool *out, const UserHandle &user)
+//
+// 实机崩溃（点击“开始新冒险”、创建存档时 100% 复现）：
+//   FATAL: access violation at host ... (xc3+0x59a0128), reading address 0x1
+//   in lifted function sdk+0x121340
+//     (_ZN2nn7account32IsNetworkServiceAccountAvailableEPbRKNS0_10UserHandleE+0)
+//     x0 = 000000011ffffc8c (bool *out), x1 = 000000013e7a38e0 (const UserHandle &)
+//
+// 根因与上面 list_users / Finalize 的说明相同：SDK 自带的 account 客户端实现依赖
+// nn::account::Initialize 创建的内部服务客户端对象（sdk 数据区 0x7003dfb128）。
+// 本运行时的 Initialize 是宿主 stub（ov_account_initialize），该对象从未被创建；
+// 于是 SDK 实现一进入就解引用空对象，读到了地址 0x1 而不是合法的 bool 输出。
+// 该符号此前没有登记 HOST_OVERRIDE，所以 100% 落入 SDK 客户端实现 → 必崩。
+//
+// 离线语义：本机没有网络服务账号（NSA）。out 非空时写 false（uint8_t 0），并返回
+// ResultSuccess(0)，调用方会正常走“无网络账号”的离线分支（例如跳过排行榜/联网
+// 检查），既不会卡在联网检测，也不会读取未写入的栈内存。
+// out 为 NULL 时只返回 0：绝不能像 SDK 那样无条件 ST32 到 x0。
+static void ov_nsa_is_available(Cpu *c) {
+    uint8_t *out = arg_p(c, 0);
+    if (out) *out = 0;
+    static volatile int32_t logs;   // 创建存档流程可能反复查询，限制日志条数避免刷屏
+    if (plat_xadd32(&logs, 1) < 8)
+        rt_log("[HLE_INFO] nn::account::IsNetworkServiceAccountAvailable -> false (offline host, "
+               "out=%s)", out ? "set to 0" : "NULL");
+    ret_x(c, 0);   // ResultSuccess：bool 已明确写成“无网络账号”
+}
+
 // Result GetNickname(Nickname *out, const Uid &): 33 bytes, NUL-terminated UTF-8
 static void ov_nickname(Cpu *c) {
     char *out = arg_p(c, 0);
@@ -1444,6 +1472,9 @@ HOST_OVERRIDE("_ZN2nn7account8FinalizeEv", ov_account_finalize);
 HOST_OVERRIDE("_ZN2nn7account44EnsureNetworkServiceAccountIdTokenCacheAsyncEPNS0_12AsyncContextERKNS0_10UserHandleE", ov_no_nsa);
 HOST_OVERRIDE("_ZN2nn7account17GetLastOpenedUserEPNS0_3UidE", ov_last_user);
 HOST_OVERRIDE("_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE", ov_no_nsa);
+// 《健身环大冒险》适配：创建存档时游戏会查询“是否有网络服务账号”。必须由宿主接管，
+// 否则 SDK 实现会解引用 Initialize stub 从未创建的服务客户端对象（实机 reading 0x1 崩溃）。
+HOST_OVERRIDE("_ZN2nn7account32IsNetworkServiceAccountAvailableEPbRKNS0_10UserHandleE", ov_nsa_is_available);
 HOST_OVERRIDE("_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE", ov_no_nsa);
 HOST_OVERRIDE("_ZN2nn7account37LoadNetworkServiceAccountIdTokenCacheEPmPcmRKNS0_10UserHandleE", ov_no_nsa);
 

@@ -628,13 +628,53 @@ static void fill_polling_data(uint64_t addr, uint64_t size) {
 // → 发布 header.latest_entry。旧实现把 entry.sampling_number 放在最前面，读到
 // “序号已更新、数据还没写完”的条目时两次 LDAR 看到的序号相同，seqlock 失效，
 // 撕裂数据会被当成合法样本（然后触发第 4 步的断点重试）。
+//
+// ---- 《健身环大冒险》适配：F5 冷重连后的持续推送审计（2026-12-02） --------------------
+//
+// 结论：JoyPolling 写入线程与 Joy-Con HID 会话彼此独立，F5 不会让它停下。
+//   1) F5 冷重连只关闭/重开 ringcon_hid.c 的蓝牙句柄；本线程不感知、不停止。
+//   2) 重连期间 ringcon_hid_force() 返回 0（没有有效零点），本线程继续每 8 ms 写入
+//      idle 2280，并让 11 槽环形缓冲的 sampling_number 单调递增；游戏不会因为
+//      “采样号停住”而认为轮询断流。
+//   3) 新 MCU 会话完成 2 帧自动归零后，ringcon_hid_force() 自动恢复返回真实力值，
+//      下一次写入即切回 native 数据，无需游戏重新调用 EnableJoyPollingReceiveMode。
+//   4) 命令回复事件（SetEventForSendCommandAsycResult 保存的 event_w）由 cmd 7
+//      SendCommandAsync 在生成回复时 signal，与轮询写入线程互不影响；游戏在 F5 后
+//      若重新初始化 hidbus，会自己重新 SetEvent。
+// 注意：hidbus 协议本身没有单独的“轮询数据就绪事件”（参考 yuzu Hidbus，只有
+// SetEventForSendCommandAsycResult 用于命令回复）；SDK 直接读 transfer memory 的
+// 环形缓冲。因此这里的“通知”就是持续发布 latest_entry / sampling_number。
+// 下面的“数据源跃迁日志 + 10 秒心跳”把这段行为写进日志，实机按 F5 后可直接核对：
+//   [RingCon] hidbus: force source lost ...   （蓝牙句柄关闭/重连中，idle 续命）
+//   [RingCon] hidbus: force source resumed ...（新 MCU 会话归零完成，恢复真实力值）
+//   [HidBus] polling writer alive ...         （采样号仍在递增）
+#define HIDBUS_POLL_HEARTBEAT_NS 10000000000ull   // 10 秒一行轮询线程心跳
+static int32_t g_poll_last_have[HIDBUS_MAX_DEVICES];        // 上一帧数据源：0=idle，1=物理 Ring-Con
+static uint64_t g_poll_heartbeat_ns[HIDBUS_MAX_DEVICES];    // 下一次心跳时间（0=立即打印第一条）
+static uint64_t g_poll_unwritable_ns[HIDBUS_MAX_DEVICES];   // “目标不可写”警告限流
+
 static void hidbus_poll_write(HidbusSlot *slot, unsigned index) {
+    if (index >= HIDBUS_MAX_DEVICES) return;
     uint64_t dst = slot->tmem_addr;
     if (slot->tmem) {
         uint64_t mapped = __atomic_load_n(&slot->tmem->mapped_addr, __ATOMIC_RELAXED);
         if (mapped) dst = mapped;
     }
-    if (!dst || slot->tmem_size < HIDBUS_ACCESSOR_SIZE || !plat_mem_readable(dst, HIDBUS_ACCESSOR_SIZE)) return;
+    uint64_t now = plat_now_ns();
+    if (!dst || slot->tmem_size < HIDBUS_ACCESSOR_SIZE || !plat_mem_readable(dst, HIDBUS_ACCESSOR_SIZE)) {
+        // 审计要点：这里以前是静默 return。如果重连流程让客户端重新映射了 transfer
+        // memory、而 slot 仍指向旧地址，写入线程会“活着但什么都没写”。现在每 2 秒
+        // 打一条警告并继续每 8 ms 重试，直到下一次 EnableJoyPollingReceiveMode 更新
+        // tmem 地址或映射恢复可写——不会悄悄停掉轮询。
+        if (!g_poll_unwritable_ns[index] || now - g_poll_unwritable_ns[index] >= 2000000000ull) {
+            g_poll_unwritable_ns[index] = now;
+            rt_log("[HLE_WARN] hidbus: polling enabled on slot %u but transfer memory %#llx+%#llx is "
+                   "not writable; writer keeps retrying every 8 ms (waiting for the client mapping)",
+                   index, (unsigned long long)dst, (unsigned long long)slot->tmem_size);
+        }
+        return;
+    }
+    g_poll_unwritable_ns[index] = 0;   // 恢复可写：下一次故障重新开始限流
     uint8_t *p = (uint8_t *)(uintptr_t)dst;
 
     uint64_t latest = peek64(p, 0x20);
@@ -647,6 +687,23 @@ static void hidbus_poll_write(HidbusSlot *slot, unsigned index) {
     float norm = 0.0f;
     int have = 0;
     int16_t force = ringcon_poll_value(&raw, &norm, &have);
+
+    // 《健身环大冒险》适配（F5 冷重连审计）：数据源跃迁日志。
+    //   have 1 -> 0：蓝牙句柄正在重连 / 零点作废；写入线程不停，继续用 idle 续命，
+    //                游戏看到的采样号仍然递增，不会判定轮询断流。
+    //   have 0 -> 1：新 MCU 会话完成 2 帧自动归零；下一帧自动切回真实力值。
+    // 这两行配合 10 秒心跳，实机按 F5 后可以直接从日志确认“写入线程没有停”。
+    if (have != g_poll_last_have[index]) {
+        if (have)
+            rt_log("[RingCon] hidbus: force source resumed on slot %u (native raw=%d normalized=%.2f -> "
+                   "polling value=%d, sampling=%llu); ring buffer keeps advancing",
+                   index, raw, (double)norm, force, (unsigned long long)sampling);
+        else
+            rt_log("[HLE_WARN] hidbus: force source lost on slot %u (Joy-Con reconnect / F5?); writer keeps "
+                   "advancing the ring buffer with idle %d (sampling=%llu)",
+                   index, RINGCON_IDLE_VALUE, (unsigned long long)sampling);
+        g_poll_last_have[index] = have;
+    }
 
     uint8_t *e = p + HIDBUS_ACCESSOR_HEADER + next * HIDBUS_ACCESSOR_ENTRY;
     // 序号锁两阶段发布：先写 0（非法采样号，0 永远不会是合法样本）让并发读者
@@ -662,6 +719,15 @@ static void hidbus_poll_write(HidbusSlot *slot, unsigned index) {
     poke64(p, 0x28, HIDBUS_ACCESSOR_ENTRIES);   // total_entries（容量，恒定）
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     poke64(p, 0x20, next);                      // 4) 最后发布 latest_entry
+
+    // 10 秒心跳：直接证明写入线程在 F5 前后都持续发布采样号，而不是停在 Enable
+    // 那一刻。第一帧写入时立即打印（heartbeat_ns 初始为 0），之后每 10 秒一行。
+    if (!g_poll_heartbeat_ns[index] || now - g_poll_heartbeat_ns[index] >= HIDBUS_POLL_HEARTBEAT_NS) {
+        g_poll_heartbeat_ns[index] = now;
+        rt_log("[HidBus] polling writer alive: slot=%u sampling=%llu latest=%llu mode=%u source=%s force=%d",
+               index, (unsigned long long)sampling, (unsigned long long)next, slot->polling_mode,
+               have ? "native" : "idle", force);
+    }
 
     // 日志：物理数据第一次进入轮询缓冲时打印一条汇总，之后前 8 个物理样本各打印一条，
     // 便于用户确认挤压/拉开确实被采集到了；没有物理设备时只提示一次 idle 兜底。
@@ -691,7 +757,12 @@ static void hidbus_polling_main(void *arg) {
         plat_mutex_lock(&g_lock);
         for (unsigned i = 0; i < HIDBUS_MAX_DEVICES; i++) {
             HidbusSlot *s = &g_slots[i];
-            if (!s->handle || !s->polling || !s->tmem_addr) continue;
+            // 《健身环大冒险》适配（F5 审计）：只要 polling 开启就继续写，不因为
+            // Joy-Con 蓝牙会话重连而跳过。目标地址优先用客户端真实映射的副本
+            // （tmem->mapped_addr）；原始 tmem_addr 只作兜底，因此两者任一非零都算
+            // 可写目标。hidbus_poll_write 每帧都会重新读取映射地址。
+            uint64_t mapped = s->tmem ? __atomic_load_n(&s->tmem->mapped_addr, __ATOMIC_RELAXED) : 0;
+            if (!s->handle || !s->polling || (!s->tmem_addr && !mapped)) continue;
             // 只有 internal_index 0 的真实 Ring-Con 总线才写轮询数据；其余总线是
             // HidbusStubbed（见 slot_is_ringcon 处的中文说明）。
             if (!slot_is_ringcon(i)) continue;
@@ -965,6 +1036,14 @@ void hidbus_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
             slot->tmem = tm;
             slot->tmem_addr = tm ? tm->addr : 0;
             slot->tmem_size = tm ? tm->size : tmem_size;
+            unsigned idx = handle_slot(h);
+            if (idx < HIDBUS_MAX_DEVICES) {
+                // 《健身环大冒险》适配：每一轮 EnableJoyPollingReceiveMode（游戏重新初始化
+                // hidbus、或 F5 后重新握手）都让下一帧写入立即打印一次心跳，日志里可以直接
+                // 看到新会话第一帧的 sampling/source，确认写入线程没有停在旧会话。
+                g_poll_heartbeat_ns[idx] = 0;
+                g_poll_unwritable_ns[idx] = 0;
+            }
             update_entry(slot, handle_slot(h));
             if (slot->tmem_addr) {
                 // 客户端可能在 Enable 之前就已经映射好了；优先写它真正读的那份副本。
