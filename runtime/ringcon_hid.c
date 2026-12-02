@@ -355,11 +355,13 @@ typedef struct {
     // 以及是否额外写 0x000C=2（“更新手部分析缓冲”）。这两个是实机最可疑的差异点。
     unsigned ir_reg09;
     int ir_ha_buf;
+    unsigned ir_ha_thresh;          // 寄存器 0x0020 手部分析阈值（默认 0x10）
     // 自适应变体搜索：当前配置能收到 0x31 数据片，但一个“全帧形状”包都没有时，
     // 说明相机没把手/手指识别出来；依次尝试不同的模式/分辨率/寄存器/曝光组合。
     // 一旦收到游戏解码器需要的手形包，就锁定当前配置，不再打扰测量。
     uint32_t ir_variant_tries;      // 已尝试的变体次数（循环使用变体表，直到出现手形包）
     int ir_config_locked;
+    int ir_soft_variants;           // 1 = 启用运行中 live 写寄存器的变体循环（XC3_IR_SOFTVARIANTS）
     uint32_t ir_shape_packets;      // 满足游戏解码条件（无 hand/shape、有 full frame shape）的包数
     uint32_t ir_blobs_since_switch; // 本次变体切换后转发的包数（至少收一批再判断）
     // 最近一个 mode-1 插件包的解码头（jaimev2：2 bit 模式 + 18 bit 强度 + 3 bit 标志）。
@@ -395,6 +397,8 @@ typedef struct {
     uint64_t ir_last_data_ns;       // 真正收到数据片的最后时间（变体切换不重置，用于 20 s 判死）
     uint64_t ir_last_req_ns;        // 最近一次发送“请求数据片”ACK 的时间
     uint64_t ir_last_reconfig_ns;   // 最近一次自适应重配的时间（流着但无可接受包时也重配）
+    uint64_t ir_next_buf_req_ns;    // 下一次补发“更新手部分析缓冲”命令的时间
+    uint32_t ir_buf_reqs;           // 已补发的缓冲刷新命令数（诊断）
     uint64_t ir_next_log_ns;        // 会话内低频统计日志的下一时间点
     uint64_t ir_next_warn_ns;       // “暂无数据片”警告的下一时间点
     int ir_ack_write_logs;          // 数据片 ACK 写失败的前几次诊断计数
@@ -2184,6 +2188,12 @@ static int ir_write_regs_step_soft(JoyDev *d, const uint8_t *regs, unsigned nreg
     }
     cfg[37] = mcu_crc8(cfg + 1, 36);
     if (!ir_write_output01(d, 0x21, cfg, sizeof cfg)) return 0;
+    // 与初始配置一致的“请求 IR 模式状态”（0x11/0x03 0x02）。jctool 在等待
+    // 寄存器 ack 之前必须发这一条，可能也是 MCU 提交/刷新寄存器配置的触发点。
+    uint8_t query[36];
+    memset(query, 0, sizeof query);
+    query[0] = 0x02;
+    ir_write_output11(d, 0x03, query, sizeof query);
     pump_reports(d, 30000000ull);
     return 1;
 }
@@ -2225,7 +2235,7 @@ static int ir_write_ir_registers_ex(JoyDev *d, int soft) {
     //   0x0009 = ir_reg09（5=普通图像, 6=图像+手部分析, 7=仅手部分析）
     //   0x0006 = 0（“更新缓冲”；实机包冻结时这一对 0x0006/0x000C 最可疑）
     //   0x000C = 2（可选，“更新手部分析缓冲”）
-    //   0x0020 = 0x10（手部分析阈值的推荐默认）
+    //   0x0020 = ir_ha_thresh（手部分析阈值，默认 0x10）
     //   0x0007 = 1（finalize，寄存器才生效）
     // 0x07（ImageTransfer）是纯图像诊断模式，不写这批寄存器。
     if (d->ir_cam_mode != 0x07) {
@@ -2247,7 +2257,7 @@ static int ir_write_ir_registers_ex(JoyDev *d, int soft) {
         }
         regs_ha[nreg * 3 + 0] = 0x00;
         regs_ha[nreg * 3 + 1] = 0x20;
-        regs_ha[nreg * 3 + 2] = 0x10;
+        regs_ha[nreg * 3 + 2] = (uint8_t)d->ir_ha_thresh;
         nreg++;
         regs_ha[nreg * 3 + 0] = 0x00;
         regs_ha[nreg * 3 + 1] = 0x07;
@@ -2255,8 +2265,8 @@ static int ir_write_ir_registers_ex(JoyDev *d, int soft) {
         nreg++;
         if (!ir_write_regs_step_auto(d, regs_ha, nreg, soft) && !soft)
             rt_log("[HLE_WARN] ringcon-hid: hand-analysis registers (0x0009=%u, 0x000C=%s, "
-                   "0x0020=10) were not acknowledged; continuing with the camera defaults",
-                   d->ir_reg09, d->ir_ha_buf ? "2" : "default");
+                   "0x0020=%02x) were not acknowledged; continuing with the camera defaults",
+                   d->ir_reg09, d->ir_ha_buf ? "2" : "default", d->ir_ha_thresh);
     }
     return 1;
 }
@@ -2440,6 +2450,11 @@ static int ir_start_session(JoyDev *d) {
     d->ir_last_empty_ack_ns = 0;
     d->ir_variant_tries = 0;
     d->ir_config_locked = 0;
+    // 上一版出流后的 live 写寄存器（未补发 0x11/0x03 0x02 查询）完全没有效果：
+    // 10 个变体循环两轮，包哈希/强度/非零字节完全不变。本版在每条软写后补上该
+    // 查询（与 jctool 初始配置一致），重新默认开启变体循环验证；关闭用
+    // XC3_IR_SOFTVARIANTS=0。
+    d->ir_soft_variants = (int)ir_env_u32("XC3_IR_SOFTVARIANTS", 1, 0, 1);
     d->ir_shape_packets = 0;
     d->ir_blobs_since_switch = 0;
     d->ir_last_mode = 0;
@@ -2456,6 +2471,8 @@ static int ir_start_session(JoyDev *d) {
     d->ir_last_frag_ns = d->ir_session_ns;
     d->ir_last_data_ns = d->ir_session_ns;
     d->ir_last_reconfig_ns = d->ir_session_ns;
+    d->ir_next_buf_req_ns = 0;
+    d->ir_buf_reqs = 0;
     d->ir_next_log_ns = d->ir_session_ns + 1000000000ull;
     d->ir_next_warn_ns = 0;
     __atomic_store_n(&g_ir_state, 1, __ATOMIC_RELEASE);   // 1 = setup
@@ -2467,10 +2484,15 @@ static int ir_start_session(JoyDev *d) {
     d->ir_gain = d->ir_gain_default = ir_env_u32("XC3_IR_GAIN", 0x01, 0, 0xFF);
     d->ir_exf = d->ir_exf_default = ir_env_u32("XC3_IR_EXT_LIGHT_FILTER", 0x03, 0, 0xFF);
     d->ir_denoise = ir_env_u32("XC3_IR_DENOISE", 0x012344, 0, 0xFFFFFF);
-    // 初始配置：CTCaer 的手部分析推荐值（0x0009=7 + 阈值 0x10），不额外刷新分析缓冲。
-    // 自适应变体会从 k_ir_variants[] 里按顺序尝试其它组合。
-    d->ir_reg09 = 7;
-    d->ir_ha_buf = 0;
+    // 手部分析寄存器初始配置（可在 xc3.ini / 环境变量里覆盖，不必重新编译）：
+    //   XC3_IR_REG09     : 0x0009（5=普通图像, 6=图像+手部分析, 7=仅手部分析；默认 7）
+    //   XC3_IR_HA_BUF    : 1 = 额外写 0x0006=0 + 0x000C=2（更新手部分析缓冲；默认 1）
+    //   XC3_IR_HA_THRESH : 0x0020 手部分析阈值（默认 0x10）
+    // 初始配置会逐条等待 0x13 ack，因此能确认寄存器确实被相机接受；实机日志证明
+    // 出流之后的 live 写寄存器不会生效，所以后续测试请通过这里/环境变量下发。
+    d->ir_reg09 = ir_env_u32("XC3_IR_REG09", 7, 0, 7);
+    d->ir_ha_buf = (int)ir_env_u32("XC3_IR_HA_BUF", 1, 0, 1);
+    d->ir_ha_thresh = ir_env_u32("XC3_IR_HA_THRESH", 0x10, 0, 0xFF);
 
     // 分片数候选：XC3_IR_FRAGS（默认 3）优先，然后 0（TeraPlugin 的 plugin_data
     // 固定 300 字节，1 片/包最自然），最后 0x0F。40x30 灰度图 = 1200 字节 = 4 片，
@@ -2495,8 +2517,9 @@ static int ir_start_session(JoyDev *d) {
 
     rt_log("[HLE_INFO] ringcon-hid: IR session starting (TeraPlugin mode=%u -> MCU IR mode=0x%02x; "
            "required MCU %u.%u; res=0x%02x exposure=0x%04x leds=0x%02x led_int=0x%04x gain=0x%02x "
-           "frags=%u", d->ir_host_mode, d->ir_cam_mode, d->ir_mcu_major, d->ir_mcu_minor,
-           d->ir_res, d->ir_exp, d->ir_leds, d->ir_led_int, d->ir_gain, d->ir_frag_total);
+           "frags=%u; reg09=%u ha_buf=%d thresh=0x%02x)", d->ir_host_mode, d->ir_cam_mode,
+           d->ir_mcu_major, d->ir_mcu_minor, d->ir_res, d->ir_exp, d->ir_leds, d->ir_led_int,
+           d->ir_gain, d->ir_frag_total, d->ir_reg09, d->ir_ha_buf, d->ir_ha_thresh);
     {
         // 打印 ConfigureIR 实际写到线上的 required MCU 版本字节（大端 u16）。
         // 游戏要求 8.27 时必须是 00 08 00 1b；如果这里变成 08 00 1b 00，
@@ -2701,6 +2724,23 @@ static void ir_stream_loop(JoyDev *d) {
                        frag, d->last_error);
             }
         }
+        // 手部分析缓冲刷新：0x0006=0 / 0x000C=2 / 0x0007=1 可能不是持久配置，而是
+        // “更新并提交一帧分析缓冲”的触发命令。只写一次的话，插件可能分析启动时
+        // （手指还没放上去）的那一帧后永远冻结——正好符合实机 3 字节常量包的现像。
+        // 流式期间每 250 ms 用软写补发一次（带 0x11/0x03 0x02 查询），尝试驱动新帧。
+        if (d->ir_stream_ready && d->ir_ha_buf && d->ir_cam_mode != 0x07 &&
+            now >= d->ir_next_buf_req_ns) {
+            d->ir_next_buf_req_ns = now + 250000000ull;
+            d->ir_buf_reqs++;
+            // 不补 finalize（0x0007=1）：担心每 250 ms 提交一次会把脉冲分析
+            // 累积重置；只发“更新缓冲/更新手部分析缓冲”两个命令。
+            static const uint8_t buf_regs[2 * 3] = {
+                0x00, 0x06, 0x00,
+                0x00, 0x0C, 0x02,
+            };
+            ir_write_regs_step_soft(d, buf_regs, 2);
+            now = kern_now_ns();   // 软写内部会读报告并更新 ir_last_frag_ns
+        }
         if (d->ir_stream_ready) {
             uint64_t silent_ns = now - d->ir_last_frag_ns;
             // 自适应判据（实机 2026-12 日志）：相机以 ~67 Hz 输出 mode-1 包，
@@ -2709,7 +2749,7 @@ static void ir_stream_loop(JoyDev *d) {
             //  2) 有数据但 3 s 内没有任何“全帧形状”包：插件没识别到手指，换下一个。
             // 一旦出现全帧形状包（游戏解码器唯一接受的形式），锁定配置不再切换。
             int need_switch = 0;
-            if (!d->ir_config_locked) {
+            if (!d->ir_config_locked && d->ir_soft_variants) {
                 if (silent_ns > RINGCON_IR_FRAG_RETRY_NS) {
                     need_switch = 1;
                 } else if (d->ir_blobs_since_switch >= 24 && d->ir_shape_packets == 0 &&
@@ -2776,12 +2816,12 @@ static void ir_stream_loop(JoyDev *d) {
             __atomic_store_n(&g_ir_frag_errors, d->ir_frag_errors, __ATOMIC_RELAXED);
             rt_log("[HLE_INFO] ringcon-hid: IR stream: blobs=%u shapes=%u packet_modes m0=%u m1=%u "
                    "m2=%u m3=%u last(mode=%u hand=%u shape=%u ffs=%u inten=%u hash=%08x nz=%u max=%u) "
-                   "frag_errors=%u last_frag=0x%02x stat_reports=%u empty_reports=%u", d->ir_blobs,
-                   d->ir_shape_packets, d->ir_packet_modes[0], d->ir_packet_modes[1],
+                   "bufreq=%u frag_errors=%u last_frag=0x%02x stat_reports=%u empty_reports=%u",
+                   d->ir_blobs, d->ir_shape_packets, d->ir_packet_modes[0], d->ir_packet_modes[1],
                    d->ir_packet_modes[2], d->ir_packet_modes[3], d->ir_last_mode, d->ir_last_has_hand,
                    d->ir_last_has_shape, d->ir_last_has_ffs, d->ir_last_intensity, d->ir_last_hash,
-                   d->ir_last_payload_nonzero, d->ir_last_payload_max, d->ir_frag_errors,
-                   d->ir_last_frag, d->ir_stat_reports, d->ir_empty_reports);
+                   d->ir_last_payload_nonzero, d->ir_last_payload_max, d->ir_buf_reqs,
+                   d->ir_frag_errors, d->ir_last_frag, d->ir_stat_reports, d->ir_empty_reports);
         }
     }
 }
