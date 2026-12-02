@@ -2909,6 +2909,19 @@ void kern_job_poll(void) {
         return;
     }
     uint32_t word = __atomic_load_n((const uint32_t *)(uintptr_t)waddr, __ATOMIC_RELAXED);
+    if (word == 2) {
+        // 《健身环大冒险》适配：事件字已经变成 2（SIGNALLED），但主线程仍留在 W_ADDRESS 队列里
+        // （free_cores 并行模式下 LightEvent 的 signal 落在了主线程登记等待之前，或唤醒丢失）。
+        // 立刻拿 G 锁补发一次 wake，消除 30~250 ms 的假死等待。
+        lock();
+        if (m->wkind == W_ADDRESS && m->waddr == waddr &&
+            __atomic_load_n((const uint32_t *)(uintptr_t)waddr, __ATOMIC_RELAXED) == 2) {
+            wake(m, 0);
+        }
+        unlock();
+        g_inflight_job = 0;
+        return;
+    }
     if (word != 1) {   // 主线程已不在这个事件上等待：清掉“进行中”计时
         g_inflight_job = 0;
         return;
