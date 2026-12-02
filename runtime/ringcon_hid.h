@@ -99,6 +99,11 @@ typedef struct {
     unsigned frag_errors; // 片号异常/短报告次数（诊断用）
 } RingconIrStatus;
 
-int ringcon_hid_ir_begin(unsigned tera_mode);
+// tera_mode：TeraPlugin 模式（HandAnalysis 5/6/7/0xA）。
+// mcu_major/mcu_minor：游戏在 RunTeraPluginProcessor 配置里要求的 IR MCU 固件版本。
+//   SDK 的 RunHandAnalysis 固定填 8.27（0x0008/0x001B），真实 irs 服务会把它原样
+//   放进 ConfigureIR 的“required MCU version”字段；这里也照做，避免向相机声明一个
+//   比它实际功能更低的版本（某些固件会据此选择兼容/旧版数据通路）。
+int ringcon_hid_ir_begin(unsigned tera_mode, unsigned mcu_major, unsigned mcu_minor);
 void ringcon_hid_ir_end(void);
 int ringcon_hid_ir_status(RingconIrStatus *out);

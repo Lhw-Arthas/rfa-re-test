@@ -552,14 +552,17 @@ void irs_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
         poke64(d, 0x08, 5);   // IrSensorMode::TeraPluginProcessor
         tera_begin_locked(d, mode);
         plat_mutex_unlock(&g_lock);
-        int accepted = ringcon_hid_ir_begin(mode);
+        int accepted = ringcon_hid_ir_begin(mode, major, minor);
         if (!accepted) {
             // 右侧 Joy-Con 不在线：保持与 yuzu 相同的“相机不可用”降级路径。
             plat_mutex_lock(&g_lock);
             __atomic_store_n(&g_tera_active, 0, __ATOMIC_RELEASE);
             if (g_tera_dev == d) {
                 poke32(d, 0x00, 2);   // Unconnected
-                poke32(d, 0x04, 0);   // Stopped
+                // internal 状态必须是 Ready(7) 而不是 Stopped(0)：SDK 的
+                // StopImageProcessor 轮询 GetImageProcessorStatus 时，(status-5)>2
+                // 只有 5..7 才算“已停止”；写 0 会让跳过按钮空转约 5 秒。
+                poke32(d, 0x04, 7);   // Ready（空闲）
                 g_tera_dev = NULL;
             }
             plat_mutex_unlock(&g_lock);
