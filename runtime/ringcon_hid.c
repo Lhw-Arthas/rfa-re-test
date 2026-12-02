@@ -178,7 +178,7 @@
 #define RINGCON_IR_MCU_MAJOR 0x0500u                   // 与 yuzu/jctool 相同的 MCU 版本要求
 #define RINGCON_IR_MCU_MINOR 0x1800u
 #define RINGCON_IR_ACK_TIMEOUT_NS 400000000ull         // 单条 MCU 命令回复窗口
-#define RINGCON_IR_MODE_TIMEOUT_NS 1200000000ull       // 等待 MCU 进入 IR 模式
+#define RINGCON_IR_MODE_TIMEOUT_NS 2000000000ull       // 等待 MCU 进入 IR 模式（相机上电可能较慢）
 // 相机插件可能只在检测到手时才输出数据片（用户需要时间把拇指放上去），
 // 因此 3 秒没数据不能立刻判失败：5 秒打一次警告、20 秒仍无数据才回退。
 #define RINGCON_IR_FRAG_WARN_NS 5000000000ull
@@ -306,6 +306,7 @@ typedef struct {
     uint64_t ir_next_log_ns;        // 会话内低频统计日志的下一时间点
     uint64_t ir_next_warn_ns;       // “暂无数据片”警告的下一时间点
     int ir_other_type_logs;         // 非 0x03 数据片类型的前几次诊断日志计数
+    int ir_reply_logs;              // 初始化阶段 0x21 回复字节的前几次诊断日志计数
     int ir_hdr_logs;                // 数据片头部统计（亮度/白像素/环境光）日志计数
 } JoyDev;
 
@@ -1898,9 +1899,19 @@ static int ir_wait_reply_set(JoyDev *d, uint8_t echo_sub, const uint8_t *accept,
         if (got <= 0) continue;
         int len = got;
         const uint8_t *r = trim_report(d->in_buf, &len);
-        if (len >= 0x10 && r[0] == 0x21 && r[0x0E] == echo_sub) {
-            for (unsigned i = 0; i < naccept; i++) {
-                if (r[0x0F] == accept[i]) return 1;
+        if (len >= 0x10 && r[0] == 0x21) {
+            // 诊断：IR 初始化命令的回复在部分固件上与普通子命令回复的 echo/数据
+            // 布局不同。这里把前几次 0x21 回复原样打印出来（echo + 数据区前 8 字节），
+            // 失败时可以直接看出固件到底回了什么，而不是只看到超时。
+            if (len >= 0x17 && d->ir_reply_logs < 8) {
+                d->ir_reply_logs++;
+                rt_log("[RingCon] right: IR 0x21 reply echo=%02x data=%02x %02x %02x %02x %02x %02x %02x %02x",
+                       r[0x0E], r[0x0F], r[0x10], r[0x11], r[0x12], r[0x13], r[0x14], r[0x15], r[0x16]);
+            }
+            if (r[0x0E] == echo_sub) {
+                for (unsigned i = 0; i < naccept; i++) {
+                    if (r[0x0F] == accept[i]) return 1;
+                }
             }
         } else if (len >= 0x28 && r[0] == 0x31) {
             ir_note_report(d, r, len);
@@ -1926,9 +1937,16 @@ static int ir_send_mcu_status(JoyDev *d) {
 static int ir_wait_mcu_mode(JoyDev *d, uint8_t mode, uint64_t timeout_ns) {
     uint64_t deadline = kern_now_ns() + timeout_ns;
     uint64_t next_req = 0;
+    int last_mode = -1;
     for (;;) {
         uint64_t now = kern_now_ns();
-        if (now >= deadline) return 0;
+        if (now >= deadline) {
+            // 超时也打印最后看到的模式，区分“命令被忽略（仍为 1）”和“进了别的状态”。
+            if (last_mode >= 0)
+                rt_log("[RingCon] right: MCU mode query timed out: last state report mode=%d (wanted %u)",
+                       last_mode, mode);
+            return 0;
+        }
         if (now >= next_req) {
             if (!ir_send_mcu_status(d)) return -1;
             next_req = now + 200000000ull;   // 200 ms 重发一次状态请求
@@ -1941,14 +1959,23 @@ static int ir_wait_mcu_mode(JoyDev *d, uint8_t mode, uint64_t timeout_ns) {
         int len = got;
         const uint8_t *r = trim_report(d->in_buf, &len);
         if (len >= 0x3A && r[0] == 0x31) {
-            if (r[49] == 0x01 && r[56] == mode) {
-                // jctool 的注释：状态报告 [52..53] 与 [54..55] 是 MCU/IR 固件版本字。
-                // 记录一次，便于判断 Joy-Con 固件是否支持 hand analysis 模式。
-                rt_log("[RingCon] right: MCU entered mode %u (fw bytes %02x %02x %02x %02x)",
-                       mode, r[52], r[53], r[54], r[55]);
-                return 1;
+            if (r[49] == 0x01) {
+                last_mode = r[56];
+                if (last_mode == mode) {
+                    // jctool 的注释：状态报告 [52..53] 与 [54..55] 是 MCU/IR 固件版本字。
+                    // 记录一次，便于判断 Joy-Con 固件是否支持 hand analysis 模式。
+                    rt_log("[RingCon] right: MCU entered mode %u (fw bytes %02x %02x %02x %02x)",
+                           mode, r[52], r[53], r[54], r[55]);
+                    return 1;
+                }
             }
             ir_note_report(d, r, len);
+        } else if (len >= 0x13 && r[0] == 0x21) {
+            if (d->ir_reply_logs < 8) {
+                d->ir_reply_logs++;
+                rt_log("[RingCon] right: IR 0x21 reply (waiting for MCU mode %u) echo=%02x data=%02x %02x %02x %02x",
+                       mode, r[0x0E], r[0x0F], r[0x10], r[0x11], r[0x12]);
+            }
         } else if (len >= 0x28 && r[0] == 0x30) {
             handle_report(d, r, len);
         }
@@ -2049,6 +2076,7 @@ static int ir_start_session(JoyDev *d) {
     d->ir_frag_errors = 0;
     d->ir_last_frag = 0xFF;
     d->ir_other_type_logs = 0;
+    d->ir_reply_logs = 0;
     d->ir_hdr_logs = 0;
     memset(d->ir_packet_modes, 0, sizeof d->ir_packet_modes);
     d->ir_stream_ready = 0;
@@ -2071,6 +2099,7 @@ static int ir_start_session(JoyDev *d) {
            d->ir_host_mode, d->ir_cam_mode, res, exp, leds, led_int, gain, d->ir_frag_total);
 
     uint8_t rep[0x30];
+    uint8_t cfg[0x26];   // MCUConfig 命令缓冲区（下面多处复用）
 
     // 1) 输入报告切到 0x31（NFC/IR 模式）。必须在 MCU 使能之前完成。
     uint8_t mode31 = 0x31;
@@ -2084,49 +2113,56 @@ static int ir_start_session(JoyDev *d) {
     //    与 yuzu 的 SetIrMode -> EnableIrs 顺序一致：DisableRingCon (0x22=0) 后
     //    EnableMCU (0x22=1)，再 ConfigureMCU(Standby)。
     uint8_t off = 0;
-    send_sub(d, 0x22, &off, 1, rep, sizeof rep);
+    int off_ok = send_sub(d, 0x22, &off, 1, rep, sizeof rep);
+    rt_log("[RingCon] right: IR setup: MCU disable (0x22=0) -> %s", off_ok ? "acked" : "no ack (continuing)");
     pump_reports(d, 40000000ull);
     uint8_t on = 1;
     if (!send_sub(d, 0x22, &on, 1, rep, sizeof rep)) {
         ir_fail_session(d, "ENABLE_MCU");
         return 0;
     }
+    rt_log("[RingCon] right: IR setup: MCU enable (0x22=1) -> acked");
     pump_reports(d, 70000000ull);
     // jctool step2：使能后先等 MCU 状态报告进入 Standby（模式 1），再下发模式配置。
     // 某些固件在 MCU 刚上电时会丢弃紧接着的 0x21 配置包。
     if (ir_wait_mcu_mode(d, 0x01, 800000000ull) <= 0)
         rt_log("[HLE_WARN] ringcon-hid: MCU did not report Standby within 800 ms; continuing with the IR "
                "mode request anyway");
+    // 给 MCU/IR 相机 100 ms 稳定时间（期间照常收键/六轴报告）。
+    pump_reports(d, 100000000ull);
+    // 注意：不再额外发送一遍 Standby 配置。jctool 在 0x22 复位后直接等待状态
+    // 报告进入 Standby，然后下发 SetMCUMode(IR)；多发的 0x21 配置包在实机上
+    // 可能让 MCU 忙于回包，导致紧随其后的 IR 模式命令被丢弃。
 
-    uint8_t cfg[0x26];
-    memset(cfg, 0, sizeof cfg);
-    cfg[0] = 0x21;   // ConfigureMCU
-    cfg[1] = 0x01;   // SetDeviceMode
-    cfg[2] = 0x01;   // Standby
-    cfg[37] = mcu_crc8(cfg + 1, 36);
-    if (!send_sub(d, 0x21, cfg, sizeof cfg, rep, sizeof rep)) {
-        ir_fail_session(d, "SET_MCU_STANDBY");
-        return 0;
+    // 3) MCU 模式 -> IR (5)。实机日志证明部分固件对 SetMCUMode 的 0x21 ack
+    //    布局/时序与 jctool 的观察不同（只收到 0x31 type=0xff 的空闲报告，
+    //    0x21 ack 数据不是 0x01）。因此不再依赖 ack 字节，而是直接以 0x31 状态
+    //    报告的 mcu_mode == 5 为权威判据；命令可能被忙于上一条配置的 MCU 丢弃，
+    //    失败就重发（最多 3 次），每次内部每 200 ms 重新发一次状态查询。
+    int mode_ir = 0;
+    for (int attempt = 0; attempt < 3 && !mode_ir; attempt++) {
+        // 前两次用标准 SetMCUMode(0x00)；最后一次退而尝试 SetDeviceMode(0x01,
+        // 与 ring_setup 设置 Standby 用的是同一个子命令)，覆盖子命令差异的固件。
+        uint8_t mcu_sub = (attempt == 2) ? 0x01 : 0x00;
+        memset(cfg, 0, sizeof cfg);
+        cfg[0] = 0x21;    // ConfigureMCU
+        cfg[1] = mcu_sub;
+        cfg[2] = 0x05;    // MCUMode::IR
+        cfg[37] = mcu_crc8(cfg + 1, 36);
+        if (!ir_write_output01(d, 0x21, cfg, sizeof cfg)) {
+            rt_log("[RingCon] right: IR setup: failed to write MCU mode command (attempt %d/3)", attempt + 1);
+            break;
+        }
+        if (ir_wait_mcu_mode(d, 0x05, RINGCON_IR_MODE_TIMEOUT_NS) > 0) {
+            mode_ir = 1;
+            rt_log("[RingCon] right: IR setup: MCU mode 5 accepted via SetMCU%s (attempt %d/3)",
+                   mcu_sub == 0x00 ? "Mode(0x00)" : "DeviceMode(0x01)", attempt + 1);
+        } else {
+            rt_log("[RingCon] right: MCU did not report IR mode 5 within %llu ms (attempt %d/3, subcmd 0x%02x)",
+                   (unsigned long long)(RINGCON_IR_MODE_TIMEOUT_NS / 1000000ull), attempt + 1, mcu_sub);
+        }
     }
-    pump_reports(d, 70000000ull);
-
-    // 3) MCU 模式 -> IR (5)。等待 0x21 回复的数据首字节 0x01，再用 0x31 状态
-    //    报告确认 mcu_mode == 5（jctool step3/step4）。
-    memset(cfg, 0, sizeof cfg);
-    cfg[0] = 0x21;   // ConfigureMCU
-    cfg[1] = 0x00;   // SetMCUMode
-    cfg[2] = 0x05;   // MCUMode::IR
-    cfg[37] = mcu_crc8(cfg + 1, 36);
-    if (!ir_write_output01(d, 0x21, cfg, sizeof cfg)) {
-        ir_fail_session(d, "SET_MCU_IR (write)");
-        return 0;
-    }
-    static const uint8_t mode_set_ack = 0x01;
-    if (ir_wait_reply_set(d, 0x21, &mode_set_ack, 1, RINGCON_IR_ACK_TIMEOUT_NS) <= 0) {
-        ir_fail_session(d, "SET_MCU_IR (no ack)");
-        return 0;
-    }
-    if (ir_wait_mcu_mode(d, 0x05, RINGCON_IR_MODE_TIMEOUT_NS) <= 0) {
+    if (!mode_ir) {
         ir_fail_session(d, "MCU did not enter IR mode 5");
         return 0;
     }

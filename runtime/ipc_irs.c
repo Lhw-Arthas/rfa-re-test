@@ -199,7 +199,11 @@ void irs_hle_tera_fail(void) {
         __atomic_store_n(&g_tera_active, 0, __ATOMIC_RELEASE);
         if (g_tera_dev) {
             poke32(g_tera_dev, 0x00, 2);   // IrCameraStatus::Unconnected
-            poke32(g_tera_dev, 0x04, 0);   // IrCameraInternalStatus::Stopped
+            // 注意不能写 Stopped(0)：SDK 的 StopImageProcessor 会轮询
+            // GetImageProcessorStatus，其判据是 (internal_status - 5) > 2；
+            // internal=0 会被当成“尚未停止”并空转约 5 秒（实机日志已复现）。
+            // 5..7 都视为已停止，其中只有 Ready(7) 是相机的正常空闲状态。
+            poke32(g_tera_dev, 0x04, 7);   // IrCameraInternalStatus::Ready（空闲）
         }
         g_tera_dev = NULL;
         rt_log("[HLE_WARN] irs: IR camera session failed; TeraPlugin device marked Unconnected");
@@ -247,7 +251,9 @@ static int tera_stop(int unconnect) {
         __atomic_store_n(&g_tera_active, 0, __ATOMIC_RELEASE);
         if (g_tera_dev) {
             if (unconnect) poke32(g_tera_dev, 0x00, 2);   // Unconnected
-            poke32(g_tera_dev, 0x04, 0);                  // Stopped
+            // 与 irs_hle_tera_fail 相同：必须写 Ready(7) 而不是 Stopped(0)，
+            // SDK 的 StopImageProcessor 才会立即返回，不会空转约 5 秒。
+            poke32(g_tera_dev, 0x04, 7);                  // Ready（相机空闲）
         }
         g_tera_dev = NULL;
     }
