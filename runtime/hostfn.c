@@ -332,7 +332,7 @@ static void ov_cs_enter(Cpu *c) {
             return;
         }
     }
-    uint64_t orig = ldr_symbol("_ZN2nn2os6detail34InternalCriticalSectionImplByHorizon5EnterEv");
+    uint64_t orig = ldr_symbol("_ZN2nn2os6detail36InternalCriticalSectionImplByHorizon5EnterEv");
     if (orig) {
         c->pc = orig;
         __attribute__((musttail)) return rt_dispatch(c);
@@ -350,12 +350,12 @@ static void ov_cs_leave(Cpu *c) {
             return;
         }
     }
-    uint64_t orig = ldr_symbol("_ZN2nn2os6detail34InternalCriticalSectionImplByHorizon5LeaveEv");
+    uint64_t orig = ldr_symbol("_ZN2nn2os6detail36InternalCriticalSectionImplByHorizon5LeaveEv");
     if (orig) {
         c->pc = orig;
         __attribute__((musttail)) return rt_dispatch(c);
     }
 }
 
-HOST_OVERRIDE("_ZN2nn2os6detail34InternalCriticalSectionImplByHorizon5EnterEv", ov_cs_enter);
-HOST_OVERRIDE("_ZN2nn2os6detail34InternalCriticalSectionImplByHorizon5LeaveEv", ov_cs_leave);
+HOST_OVERRIDE("_ZN2nn2os6detail36InternalCriticalSectionImplByHorizon5EnterEv", ov_cs_enter);
+HOST_OVERRIDE("_ZN2nn2os6detail36InternalCriticalSectionImplByHorizon5LeaveEv", ov_cs_leave);
