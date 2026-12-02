@@ -38,6 +38,7 @@ typedef struct {
     uint64_t ticks;    // 归到该函数的 TSC 计数（只由主线程累加）
     uint64_t entries;  // 进入该函数的次数
     uint64_t caller;   // 最近一次进入时的 LR（Guest 返回地址，用于打印调用者）
+    uint64_t owner;    // 缓存：SVC 返回后应归属的 main/subsdk0 游戏调用者（每窗口重算一次）
 } FnpSlot;
 
 static FnpSlot fnp_tab[FNP_SETS][FNP_WAYS];
@@ -88,6 +89,7 @@ static FnpSlot *fnp_slot(uint64_t addr, int create) {
     s->ticks = 0;
     s->entries = 0;
     s->caller = 0;
+    s->owner = 0;
     __atomic_store_n(&s->addr, addr, __ATOMIC_RELAXED);
     return s;
 }
@@ -183,7 +185,17 @@ void fnprof_pause(int kind, uint32_t imm) {
     fnp_svc_saved = fnp_last_fn;        // 进入 SVC 前正在执行的 Guest 函数
     // 若当前函数是 SVC 包装（在 sdk 模块里），回溯到调用它的 main/subsdk0 游戏函数；
     // SVC 返回后的处理时间归给这个游戏函数，而不是 "svc #0x34; ret" 包装。
-    fnp_svc_owner = fnp_game_owner(fnp_last_fn);
+    // 回溯会扫描整张函数表，因此只在每个函数第一次进入 SVC 时做一次，结果缓存在
+    // slot->owner。否则 worker 每帧上千次 SVC 会被这些扫描拖死（2026-12-02 实机连续
+    // 三次卡在加载阶段的根因）。
+    fnp_svc_owner = 0;
+    FnpSlot *cur = fnp_last_fn ? fnp_slot(fnp_last_fn, 0) : NULL;
+    if (cur) {
+        if (!cur->owner) cur->owner = fnp_game_owner(fnp_last_fn);
+        fnp_svc_owner = cur->owner;
+    } else if (fnp_last_fn >= 0x7000000000ull && fnp_last_fn < 0x7002c00000ull) {
+        fnp_svc_owner = fnp_last_fn;   // 直接由游戏代码发起的 SVC（没有包装函数）
+    }
     fnp_flush(now);                     // 先结算进入前的 Guest 自耗时
     fnp_svc_imm = imm & (FNP_SVC_N - 1);
     fnp_svc_t0 = now;
