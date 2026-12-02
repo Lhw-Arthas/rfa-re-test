@@ -5005,5 +5005,5 @@ HOST_OVERRIDE(KERN_SYM_INITIALIZE_FIBER, kern_fiber_initialize);
 HOST_OVERRIDE(KERN_SYM_FINALIZE_FIBER, kern_fiber_finalize);
 HOST_OVERRIDE(KERN_SYM_SWITCH_TO_FIBER, kern_fiber_switch);
 HOST_OVERRIDE(KERN_SYM_GET_CURRENT_FIBER, kern_fiber_current);
-HOST_OVERRIDE(_ZN2nn2os6detail34InternalCriticalSectionImplByHorizon5EnterEv, ov_cs_enter)
-HOST_OVERRIDE(_ZN2nn2os6detail34InternalCriticalSectionImplByHorizon5LeaveEv, ov_cs_leave)
+HOST_OVERRIDE("_ZN2nn2os6detail34InternalCriticalSectionImplByHorizon5EnterEv", ov_cs_enter);
+HOST_OVERRIDE("_ZN2nn2os6detail34InternalCriticalSectionImplByHorizon5LeaveEv", ov_cs_leave);
