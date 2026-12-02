@@ -146,6 +146,26 @@ static RtThread *g_all, *g_wait, *g_main;
 static uint64_t g_next_id = 0x51, g_wseq, g_created;
 static uint64_t g_main_stack;
 
+// ---- 《健身环大冒险》适配：XC3_FNPROF 下的主线程 SVC 分阶段诊断 ----
+// 现象：主菜单 8~10 fps 时，主线程 0x1001 的 CPU 有 ~80 ms/帧，fnprof 显示其中 98%
+// 在 SVC 里（0x34 WaitForAddress / 0x35 SignalToAddress）。这两个处理函数本身只有
+// 少量 Guest 字段读取和链表操作，正常情况下每次应是微秒级；要判断这 80 ms 到底花在
+// “抢全局锁 G / 救援判定里的 VirtualQuery / block 睡眠 / 唤醒后的收尾”哪一段，
+// 需要在主线程上分阶段计时。这里只在 XC3_FNPROF 打开时记录（正常游玩零开销），
+// 每 120 帧由 kern_sched_report 汇总成“每帧毫秒”并打印一次，然后清零。
+static uint64_t g_wa_lock_ns, g_wa_check_ns, g_wa_block_ns, g_wa_post_ns, g_wa_calls;
+static uint64_t g_sig_lock_ns, g_sig_scan_ns, g_sig_wake_ns, g_sig_post_ns, g_sig_calls;
+static uint64_t g_memq_ns, g_memq_n;         // 主线程在 dbg_readable 里做可读性查询的墙钟时间/次数
+static uint64_t g_memq_all;                  // 所有线程的 dbg_readable 调用次数（判断 worker 侧轮询开销）
+static uint32_t g_teb_n, g_walk_n;           // 主线程执行的 task_executor_busy / Guest 帧链遍历次数
+
+// 当前宿主线程是否是“被 fnprof 采样的主线程”。主线程完全阻塞时其它线程调用为假，
+// 因此计数器只会被主线程自己累加，读端（呈现线程）无需加锁，个别采样偏差可忽略。
+static inline int svc_diag(void) {
+    return __builtin_expect(g_fnprof != 0, 0) && tcur &&
+           tcur == __atomic_load_n(&g_main, __ATOMIC_RELAXED);
+}
+
 // ---- 《健身环大冒险》适配：Guest 自旋锁持有者登记表 ----
 // gen/main 的 Job 工作线程在 f_7000f40420 里用 Guest LDXR/STXR 自旋锁保护任务队列
 // （任务对象 +0x1c、Job/Worker 对象 +0x120 等）。这些自旋不经过任何 SVC，停帧日志里只会看到
@@ -2011,16 +2031,47 @@ static void dump_host_stack(uint32_t tid) { (void)tid; }
 // ---- 《健身环大冒险》适配：Guest 内存/对象的安全读取与字符串提取 ----
 // 停帧/挂起诊断会在 Guest 正在运行时读取它的堆对象，任何一次读取都必须先确认宿主可读，
 // 否则会触发访问异常。下面的函数只用于日志，失败时返回 0，不修改 Guest 内存。
+// XC3_FNPROF 打开时，主线程上的可读性查询（VirtualQuery）单独计时：SVC 0x34 的救援判定
+// 每个等待会做十几次这样的查询，若地址空间锁争用严重，它们就是“每次等待 5~8 ms CPU”
+// 的主要嫌疑；计数结果由 kern_sched_report 打印。
+static int dbg_readable(uint64_t a, uint64_t n) {
+    if (__builtin_expect(g_fnprof != 0, 0)) __atomic_fetch_add(&g_memq_all, 1, __ATOMIC_RELAXED);
+    if (!svc_diag()) return plat_mem_readable(a, n);
+    uint64_t t0 = kern_now_ns();
+    int ok = plat_mem_readable(a, n);
+    g_memq_ns += kern_now_ns() - t0;
+    g_memq_n++;
+    return ok;
+}
+
 static int dbg_u32(uint64_t a, uint32_t *out) {
-    if (!plat_mem_readable(a, 4)) return 0;
+    if (!dbg_readable(a, 4)) return 0;
     *out = __atomic_load_n((const uint32_t *)(uintptr_t)a, __ATOMIC_RELAXED);
     return 1;
 }
 
 static int dbg_u64(uint64_t a, uint64_t *out) {
-    if (!plat_mem_readable(a, 8)) return 0;
+    if (!dbg_readable(a, 8)) return 0;
     *out = __atomic_load_n((const uint64_t *)(uintptr_t)a, __ATOMIC_RELAXED);
     return 1;
+}
+
+// 《健身环大冒险》适配：整段验证后的直接读取（不再逐字段调用 VirtualQuery）。
+// 救援判定要读同一个任务/slot 对象的十几个字段，逐字段做可读性检查时每次等待会触发
+// 十几次 VirtualQuery；慢状态里地址空间锁争用会让单次查询涨到几十~几百微秒，直接
+// 变成主线程每帧几十毫秒的 CPU。这些对象在等待期间不会被释放，先用 dbg_readable
+// 验证整段 [base, base+size)，随后用 memcpy（x86-64 上编译成普通加载，允许非对齐）
+// 读字段即可。Guest 可能在两次读取之间改写字段——判定对竞态的容忍方式与原来一致。
+static inline uint32_t rd32_u(uint64_t a) {
+    uint32_t v;
+    memcpy(&v, (const void *)(uintptr_t)a, 4);
+    return v;
+}
+
+static inline uint64_t rd64_u(uint64_t a) {
+    uint64_t v;
+    memcpy(&v, (const void *)(uintptr_t)a, 8);
+    return v;
 }
 
 // 从 Guest 地址读一个以 NUL 结尾的可打印 ASCII 字符串。返回长度；0 表示不是字符串。
@@ -2468,14 +2519,15 @@ void kern_hang_dump(void) {
 static int task_executor_busy(uint64_t task, uint64_t addr, RtThread *self);   // 定义见下
 
 static int task_finished_no_executor(uint64_t task) {
-    if (!task || (task & 7) || !plat_mem_readable(task, 0x140)) return 0;
-    uint64_t vt = 0, hvt = 0;
-    if (!dbg_u64(task, &vt) || vt - 0x7000000000ull >= 0x40000000ull) return 0;
-    if (!dbg_u64(task + 0x28, &hvt) || hvt - 0x7000000000ull >= 0x40000000ull) return 0;
-    uint32_t state = 0, lock = 1, c0 = 0, c4 = 0;
-    if (!dbg_u32(task + 0x18, &state) || (state != 1 && state != 2)) return 0;
-    if (!dbg_u32(task + 0x1c, &lock) || lock != 0) return 0;
-    if (!dbg_u32(task + 0xc0, &c0) || !dbg_u32(task + 0xc4, &c4) || c4 < c0) return 0;
+    // 《健身环大冒险》适配：一次验证整个任务头 [task, task+0x140)，随后直接读字段。
+    if (!task || (task & 7) || !dbg_readable(task, 0x140)) return 0;
+    uint64_t vt = rd64_u(task), hvt = rd64_u(task + 0x28);
+    if (vt - 0x7000000000ull >= 0x40000000ull) return 0;
+    if (hvt - 0x7000000000ull >= 0x40000000ull) return 0;
+    uint32_t state = rd32_u(task + 0x18);
+    if (state != 1 && state != 2) return 0;
+    if (rd32_u(task + 0x1c) != 0) return 0;
+    if (rd32_u(task + 0xc4) < rd32_u(task + 0xc0)) return 0;
     if (task_executor_busy(task, task + 0x48, NULL)) return 0;
     return 1;
 }
@@ -2518,26 +2570,28 @@ static void job_release_task_of_slot(uint64_t job) {
 // 由调用方在 G 之下用 task_finished_no_executor 做最终确认后再补发。
 static int job_event_ready(uint64_t addr, uint64_t *job_out) {
     if (addr <= 0x168) return 0;
-    uint64_t job = addr - 0x168, vt = 0;
-    uint32_t f8 = 0, q118 = 0;
-    if (!dbg_u64(job, &vt) || vt - 0x7000000000ull >= 0x40000000ull) return 0;
-    if (!dbg_u32(job + 0xf8, &f8)) return 0;
-    if (!dbg_u32(job + 0x118, &q118) || q118 != 0) return 0;   // 队列必须为空
+    uint64_t job = addr - 0x168;
+    // 《健身环大冒险》适配：slot 的 vtable/f8/q118/task(+0x128) 都在 [job, job+0x16c) 内，
+    // 先整段验证一次，随后直接读字段（原来每个字段一次 VirtualQuery）。
+    if (!dbg_readable(job, 0x16c)) return 0;
+    uint64_t vt = rd64_u(job);
+    if (vt - 0x7000000000ull >= 0x40000000ull) return 0;
+    uint32_t f8 = rd32_u(job + 0xf8);
+    if (rd32_u(job + 0x118) != 0) return 0;   // 队列必须为空
     if (f8 != 0) {
         if (f8 != 9) return 0;
-        uint64_t task = 0;
-        if (!dbg_u64(job + 0x128, &task)) return 0;
+        uint64_t task = rd64_u(job + 0x128);
         if (task) {
-            if ((task & 7) || !plat_mem_readable(task, 0x140)) return 0;
-            uint64_t tvt = 0, hvt = 0;
+            if ((task & 7) || !dbg_readable(task, 0x140)) return 0;
             // 任务对象与事件包装对象的第一个 qword 都是模块内 vtable：排除 slot+0x128
             // 恰好是普通堆指针的误判（与 task_event_layout 相同的证据）。
-            if (!dbg_u64(task, &tvt) || tvt - 0x7000000000ull >= 0x40000000ull) return 0;
-            if (!dbg_u64(task + 0x28, &hvt) || hvt - 0x7000000000ull >= 0x40000000ull) return 0;
-            uint32_t state = 0, lock = 1, c0 = 0, c4 = 0;
-            if (!dbg_u32(task + 0x18, &state) || (state != 1 && state != 2)) return 0;
-            if (!dbg_u32(task + 0x1c, &lock) || lock != 0) return 0;
-            if (!dbg_u32(task + 0xc0, &c0) || !dbg_u32(task + 0xc4, &c4) || c4 < c0) return 0;
+            uint64_t tvt = rd64_u(task), hvt = rd64_u(task + 0x28);
+            if (tvt - 0x7000000000ull >= 0x40000000ull) return 0;
+            if (hvt - 0x7000000000ull >= 0x40000000ull) return 0;
+            uint32_t state = rd32_u(task + 0x18);
+            if (state != 1 && state != 2) return 0;
+            if (rd32_u(task + 0x1c) != 0) return 0;
+            if (rd32_u(task + 0xc4) < rd32_u(task + 0xc0)) return 0;
         }
         if (job_out) *job_out = job;
         return 2;
@@ -2587,7 +2641,7 @@ static int job_signal_event(uint64_t addr) {
     if (ok) {
         // f_415e0 的正常路径在 signal 后会把 slot+0xf8 置 1；主线程的 f_41040 之后会扫描
         // 这个字段来决定哪个 worker 完成了。这里同步写上，避免“事件醒了但找不到完成槽位”。
-        if (job && plat_mem_readable(job + 0xf8, 4))
+        if (job && dbg_readable(job + 0xf8, 4))
             __atomic_store_n((uint32_t *)(uintptr_t)(job + 0xf8), 1, __ATOMIC_RELAXED);
         // f8=9：任务完成事件也补发一次，释放停在 f_7000f403a0 的 worker。
         // 顺序必须在槽事件 CAS 之后：先让主线程的完成条件成立，再放 worker 去收尾。
@@ -2763,23 +2817,23 @@ static void lock_acquire_for(RtThread *t, uint64_t addr, uint32_t tag);   // 定
 
 // 只读校验：“slot 已投递、worker 尚未开始处理”。返回 1 时填出任务与任务环计数。
 static int job_post_stalled(uint64_t job, uint64_t *task_out, uint32_t *c0_out, uint32_t *c4_out) {
-    uint32_t f8 = 0, q118 = 0;
-    if (!dbg_u32(job + 0xf8, &f8) || f8 != 1) return 0;      // 只认“已投递、未开始”
-    if (!dbg_u32(job + 0x118, &q118) || q118 == 0) return 0; // slot 队列里必须有 job
-    uint64_t task = 0;
-    if (!dbg_u64(job + 0x128, &task) || task == 0) return 0; // 当前关联的任务
-    if ((task & 7) || !plat_mem_readable(task, 0x140)) return 0;
-    uint64_t tvt = 0, hvt = 0;
+    if (!job || !dbg_readable(job, 0x16c)) return 0;   // 一次验证 slot 对象（f8/q118/task 都在内）
+    uint32_t f8 = rd32_u(job + 0xf8);
+    if (f8 != 1) return 0;                            // 只认“已投递、未开始”
+    if (rd32_u(job + 0x118) == 0) return 0;           // slot 队列里必须有 job
+    uint64_t task = rd64_u(job + 0x128);
+    if (!task || (task & 7) || !dbg_readable(task, 0x140)) return 0;   // 当前关联的任务
     // 任务对象和事件包装对象的第一个 qword 都应是模块内 vtable：排除 slot+0x128
     // 恰好是普通堆指针的误判（与 job_event_ready 使用同一证据）。
-    if (!dbg_u64(task, &tvt) || tvt - 0x7000000000ull >= 0x40000000ull) return 0;
-    if (!dbg_u64(task + 0x28, &hvt) || hvt - 0x7000000000ull >= 0x40000000ull) return 0;
-    uint32_t state = 0, lock = 1, c0 = 0, c4 = 0;
+    uint64_t tvt = rd64_u(task), hvt = rd64_u(task + 0x28);
+    if (tvt - 0x7000000000ull >= 0x40000000ull) return 0;
+    if (hvt - 0x7000000000ull >= 0x40000000ull) return 0;
     // 0 = 刚构造/尚未开跑（f8=1 的 worker 还没进入 f_7000f41630 时就可能是 0），
     // 1/2 = f_7000f403a0 的执行/汇总态。>2 不是有效任务状态，直接拒绝。
-    if (!dbg_u32(task + 0x18, &state) || state > 2) return 0;
-    if (!dbg_u32(task + 0x1c, &lock) || lock != 0) return 0;                    // 任务自旋锁必须空闲
-    if (!dbg_u32(task + 0xc0, &c0) || !dbg_u32(task + 0xc4, &c4)) return 0;
+    uint32_t state = rd32_u(task + 0x18);
+    if (state > 2) return 0;
+    if (rd32_u(task + 0x1c) != 0) return 0;           // 任务自旋锁必须空闲
+    uint32_t c0 = rd32_u(task + 0xc0), c4 = rd32_u(task + 0xc4);
     if (c4 >= c0) return 0;   // 没有“已入队但未被取走”的条目：不是本次形态
     if (task_out) *task_out = task;
     if (c0_out) *c0_out = c0;
@@ -2886,7 +2940,7 @@ void kern_job_poll(void) {
     if (!m) return;
     uint32_t wk = __atomic_load_n(&m->wkind, __ATOMIC_RELAXED);
     uint64_t waddr = __atomic_load_n(&m->waddr, __ATOMIC_RELAXED);
-    if (wk != W_ADDRESS || !waddr || !plat_mem_readable(waddr, 4)) {
+    if (wk != W_ADDRESS || !waddr || !dbg_readable(waddr, 4)) {
         g_inflight_job = 0;
         return;
     }
@@ -3172,10 +3226,15 @@ static int kern_deadlock_break(uint64_t idle_ms) {
 // worker slot 的完成事件（waddr-0x168）不满足 task+0 的 vtable 检查，由 SVC 0x34
 // 里下面的 job_event_ready 快路径单独处理，两者互不误判。
 static int task_event_layout(uint64_t addr, uint64_t *task_out) {
-    if (addr < 0x48 || !plat_mem_readable(addr, 4)) return 0;
-    uint64_t task = addr - 0x48, vt = 0, hvt = 0;
-    if (!dbg_u64(task, &vt) || vt - 0x7000000000ull >= 0x40000000ull) return 0;
-    if (!dbg_u64(task + 0x28, &hvt) || hvt - 0x7000000000ull >= 0x40000000ull) return 0;
+    if (addr < 0x48) return 0;
+    uint64_t task = addr - 0x48;
+    // 《健身环大冒险》适配：一次验证整个任务头 [task, task+0x140)（后续判定要读的所有
+    // 字段都在其中），而不是每个字段一次 VirtualQuery。两个 vtable 都在模块内才算任务
+    // 完成事件布局；worker slot 的 waddr-0x48（slot+0x120 锁字）不满足该检查。
+    if (!dbg_readable(task, 0x140)) return 0;
+    uint64_t vt = rd64_u(task), hvt = rd64_u(task + 0x28);
+    if (vt - 0x7000000000ull >= 0x40000000ull) return 0;
+    if (hvt - 0x7000000000ull >= 0x40000000ull) return 0;
     if (task_out) *task_out = task;
     return 1;
 }
@@ -3271,12 +3330,22 @@ static int guest_addr_in_sdk(uint64_t a) {
 //   - 帧链坏掉/超过 12 层 → 拒绝（保守）。
 // WaitLightEventImpl 这类函数内部会改写 x30，所以必须看帧链里保存的返回地址。
 static int guest_sdk_callers_in_task_finalize(Cpu *c) {
+    if (svc_diag()) g_walk_n++;   // 《健身环大冒险》诊断：主线程沿 Guest 帧链回溯的次数
     uint64_t fp = __atomic_load_n(&c->x[29], __ATOMIC_RELAXED);
+    // 《健身环大冒险》适配：帧链在一次回溯里通常只跨几百字节，全部落在同一段可读栈页内。
+    // 先用一次 dbg_readable 验证一个 256 字节窗口，窗口内的后续帧直接读；窗口不够
+    // （fp 继续向高地址走）时再验证下一段。窗口验证失败（例如 fp 已接近栈顶/区域末尾）
+    // 就退回原来“每帧验证 16 字节”的方式，行为与旧代码完全一致，只是不再每次回溯都做
+    // 12 次 VirtualQuery。
+    uint64_t hi = 0;
     for (int n = 0; n < 12; n++) {
-        if (!fp || (fp & 7) || !plat_mem_readable(fp, 16)) return 0;
-        uint64_t next = 0, lr = 0;
-        memcpy(&next, (const void *)(uintptr_t)fp, 8);
-        memcpy(&lr, (const void *)(uintptr_t)(fp + 8), 8);
+        if (!fp || (fp & 7)) return 0;
+        if (fp + 16 > hi || hi < fp) {
+            if (dbg_readable(fp, 0x100)) hi = fp + 0x100;
+            else if (dbg_readable(fp, 16)) hi = fp + 16;
+            else return 0;
+        }
+        uint64_t next = rd64_u(fp), lr = rd64_u(fp + 8);
         if (lr && !guest_addr_in_sdk(lr)) {
             // 第一个不属于 sdk 的返回地址：只接受收尾函数内的地址。
             return guest_lr_in_task_finalize(lr);
@@ -3326,6 +3395,7 @@ static int g_task_busy_core;
 // 不算“仍在执行”。调用时持有全局锁 G：g_all / t->cur 的链表结构受 G 保护；寄存器
 // 值用原子读，允许与正在运行的线程轻微竞争（只用于判定，不写 Guest 内存）。
 static int task_executor_busy(uint64_t task, uint64_t addr, RtThread *self) {
+    if (svc_diag()) g_teb_n++;   // 《健身环大冒险》诊断：主线程每执行一次全线程扫描就计数
     // 先清空诊断现场：如果本次没有找到执行者（task_finished_no_executor 因为
     // state/lock/环形计数不满足而失败），日志里的“executor thread”应显示 0，
     // 而不是上一次判定留下的旧线程。
@@ -3360,14 +3430,13 @@ static int task_executor_busy(uint64_t task, uint64_t addr, RtThread *self) {
     return 0;
 }
 
-static int kern_task_event_all_asleep(uint64_t addr) {
-    uint64_t task = 0;
-    if (!task_event_layout(addr, &task)) return 0;
+// 调用者已经用 task_event_layout(addr) 确认过布局并给出 task；本函数不再逐字段做
+// VirtualQuery，只在入口整段验证一次 [task, task+0x140)，随后直接读字段。
+static int kern_task_event_all_asleep(uint64_t addr, uint64_t task) {
+    if (!task || !dbg_readable(task, 0x140)) return 0;
 
-    uint32_t mask = 0, state18 = 0, prog = 0, lock1c = 0;
-    if (!dbg_u32(task + 0x20, &mask) || !dbg_u32(task + 0x18, &state18) || !dbg_u32(task + 0x70, &prog) ||
-        !dbg_u32(task + 0x1c, &lock1c))
-        return 0;
+    uint32_t mask = rd32_u(task + 0x20), state18 = rd32_u(task + 0x18);
+    uint32_t prog = rd32_u(task + 0x70), lock1c = rd32_u(task + 0x1c);
     if (mask == 0 || (mask >> 8) != 0) return 0;   // 最多 8 个 slot；超出范围不去猜
     int n = __builtin_popcount(mask);
     if (n < 2 || n > 8) return 0;
@@ -3380,8 +3449,7 @@ static int kern_task_event_all_asleep(uint64_t addr) {
     int any_active = 0;
     for (int i = 0; i < 8; i++) {
         if (!((mask >> i) & 1)) continue;
-        uint32_t flag = 1;
-        if (!dbg_u32(task + 0x64 + 4ull * (uint32_t)i, &flag)) return 0;
+        uint32_t flag = rd32_u(task + 0x64 + 4ull * (uint32_t)i);
         active[i] = flag;
         any_active |= flag != 0;
     }
@@ -3404,8 +3472,7 @@ static int kern_task_event_all_asleep(uint64_t addr) {
     //   4) 没有任何线程仍在该任务的调用栈上。
     if (nw + 1 < 2) return 0;
     if (lock1c != 0) return 0;
-    uint32_t c0 = 0, c4 = 0;
-    if (!dbg_u32(task + 0xc0, &c0) || !dbg_u32(task + 0xc4, &c4)) return 0;
+    uint32_t c0 = rd32_u(task + 0xc0), c4 = rd32_u(task + 0xc4);
     if (c4 < c0) return 0;
     if (task_executor_busy(task, addr, tcur)) return 0;
     // 只打印前 8 次，说明这次是“陈旧标志”而不是正常全员入睡路径；之后静默。
@@ -3770,6 +3837,30 @@ void kern_sched_report(uint64_t frame) {
     g_sync_calls = g_sync_blocks = 0;
     unlock();
     if (!span) return;
+    // 《健身环大冒险》适配：XC3_FNPROF 下的主线程 SVC 分阶段汇总（每 120 帧一行）。
+    // 四个阶段相加 ≈ 主线程在 SVC 0x34 里花掉的墙钟时间；“checks”里的 memory queries
+    // 是 dbg_readable 的 VirtualQuery 总耗时，executor scans / frame walks 是救援判定
+    // （task_executor_busy / Guest 帧链回溯）在 120 帧里执行的次数。见文件上方 svc_diag。
+    if (__builtin_expect(g_fnprof != 0, 0)) {
+        uint64_t wa_n = g_wa_calls, sg_n = g_sig_calls, mq_n = g_memq_n;
+        double wa_l = (double)g_wa_lock_ns / 1e6 / 120.0, wa_c = (double)g_wa_check_ns / 1e6 / 120.0;
+        double wa_b = (double)g_wa_block_ns / 1e6 / 120.0, wa_p = (double)g_wa_post_ns / 1e6 / 120.0;
+        double sg_l = (double)g_sig_lock_ns / 1e6 / 120.0, sg_s = (double)g_sig_scan_ns / 1e6 / 120.0;
+        double sg_w = (double)g_sig_wake_ns / 1e6 / 120.0, sg_p = (double)g_sig_post_ns / 1e6 / 120.0;
+        double mq = (double)g_memq_ns / 1e6 / 120.0;
+        unsigned teb = g_teb_n, walks = g_walk_n;
+        uint64_t mq_all = g_memq_all;
+        g_wa_lock_ns = g_wa_check_ns = g_wa_block_ns = g_wa_post_ns = g_wa_calls = 0;
+        g_sig_lock_ns = g_sig_scan_ns = g_sig_wake_ns = g_sig_post_ns = g_sig_calls = 0;
+        g_memq_ns = g_memq_n = 0;
+        g_memq_all = 0;
+        g_teb_n = g_walk_n = 0;
+        rt_log("kernel: main SVC profile per frame: WaitForAddress %llu calls: lock %.2f ms, checks %.2f ms, "
+               "block %.2f ms, post %.2f ms; SignalToAddress %llu calls: lock %.2f, scan %.2f, wake %.2f, post %.2f; "
+               "memory queries %.2f ms (%llu on main, %llu all threads), executor scans %u, frame walks %u",
+               (unsigned long long)wa_n, wa_l, wa_c, wa_b, wa_p, (unsigned long long)sg_n, sg_l, sg_s, sg_w, sg_p,
+               mq, (unsigned long long)mq_n, (unsigned long long)mq_all, teb, walks);
+    }
     rt_log("sched: frame %llu: %.2f s, cores busy %.2f of %d, core wait %.2f thread-s, preempt req %llu released %llu "
            "avg %.2f ms max %.2f ms, WaitSynchronization %llu calls %llu blocks, stale preempt %llu%s",
            (unsigned long long)frame, span / 1e9, (double)all_run / span, NCORE, all_core / 1e9,
@@ -4428,7 +4519,10 @@ int kern_svc(Cpu *c, uint32_t imm) {
             x[0] = R_INVALID_ENUM;
             return 1;
         }
+        int wd = svc_diag();   // XC3_FNPROF：主线程才记录下面四段耗时
+        uint64_t w0 = wd ? kern_now_ns() : 0;
         lock();
+        uint64_t w1 = wd ? kern_now_ns() : 0;
         uint32_t r, v = ld32(addr);
         int ok = type == 2 ? (int32_t)v == val : (int32_t)v < val;
         if (ok && type == 1)
@@ -4450,8 +4544,9 @@ int kern_svc(Cpu *c, uint32_t imm) {
         // 两者布局互斥（任务事件 addr-0x48 是 vtable；slot 事件 addr-0x48 是 slot+0x120
         // 的锁字），所以先用 task_event_layout 区分，再选择对应的判定。
         if (ok && type == 2 && val == 1 && dlb_enabled()) {
-            int is_task_event = task_event_layout(addr, NULL);
-            if (is_task_event && kern_task_event_all_asleep(addr)) {
+            uint64_t te_task = 0;
+            int is_task_event = task_event_layout(addr, &te_task);
+            if (is_task_event && kern_task_event_all_asleep(addr, te_task)) {
                 uint32_t expect = 1;
                 int injected = __atomic_compare_exchange_n((uint32_t *)(uintptr_t)addr, &expect, 2, 0,
                                                            __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
@@ -4460,7 +4555,15 @@ int kern_svc(Cpu *c, uint32_t imm) {
                     wake(w, 0);
                     woke++;
                 }
+                uint64_t w2 = wd ? kern_now_ns() : 0;
                 unlock();
+                uint64_t w3 = wd ? kern_now_ns() : 0;
+                if (wd) {
+                    g_wa_lock_ns += w1 - w0;
+                    g_wa_check_ns += w2 - w1;
+                    g_wa_post_ns += w3 - w2;
+                    g_wa_calls++;
+                }
                 kern_fastbreak_log(&g_fb_task, "actor-calc", addr, injected, woke);
                 x[0] = R_OK;
                 return 1;
@@ -4484,7 +4587,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
                                                            __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
                 // 与 job_signal_event 一致：只有真的注入成功（CAS 1 -> 2）才把
                 // slot+0xf8 置 1；若事件字已被别的线程改动，则保持 Guest 自己的状态。
-                if (injected && job && plat_mem_readable(job + 0xf8, 4))
+                if (injected && job && dbg_readable(job + 0xf8, 4))
                     __atomic_store_n((uint32_t *)(uintptr_t)(job + 0xf8), 1, __ATOMIC_RELAXED);
                 // f8=9：worker 正睡在任务完成事件上。补发该事件，让 worker 从
                 // f_7000f403a0 返回并走 f_7000f41990 的正常收尾（清 slot+0x128、
@@ -4495,19 +4598,37 @@ int kern_svc(Cpu *c, uint32_t imm) {
                     wake(w, 0);
                     woke++;
                 }
+                uint64_t w2 = wd ? kern_now_ns() : 0;
                 unlock();
+                uint64_t w3 = wd ? kern_now_ns() : 0;
+                if (wd) {
+                    g_wa_lock_ns += w1 - w0;
+                    g_wa_check_ns += w2 - w1;
+                    g_wa_post_ns += w3 - w2;
+                    g_wa_calls++;
+                }
                 kern_fastbreak_log(&g_fb_slot, "job-slot", addr, injected, woke);
                 x[0] = R_OK;
                 return 1;
             }
         }
+        uint64_t w2 = wd ? kern_now_ns() : 0;
         if (!ok) r = R_BAD_STATE;
         else {
             t->waddr = addr;
             t->wobj = addr;
             r = block(t, W_ADDRESS, (int64_t)x[3]);
         }
+        uint64_t w3 = wd ? kern_now_ns() : 0;
         unlock();
+        uint64_t w4 = wd ? kern_now_ns() : 0;
+        if (wd) {
+            g_wa_lock_ns += w1 - w0;
+            g_wa_check_ns += w2 - w1;
+            g_wa_block_ns += w3 - w2;
+            g_wa_post_ns += w4 - w3;
+            g_wa_calls++;
+        }
         x[0] = r;
         return 1;
     }
@@ -4520,7 +4641,10 @@ int kern_svc(Cpu *c, uint32_t imm) {
             x[0] = R_INVALID_ENUM;
             return 1;
         }
+        int wd = svc_diag();   // XC3_FNPROF：主线程才记录这四段耗时
+        uint64_t s0 = wd ? kern_now_ns() : 0;
         lock();
+        uint64_t s1 = wd ? kern_now_ns() : 0;
         int nw = 0;
         for (RtThread *w = g_wait; w; w = w->next) nw += w->wkind == W_ADDRESS && w->waddr == addr;
         uint32_t r = R_OK;
@@ -4535,6 +4659,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
             uint32_t e = (uint32_t)val;
             if (!cas32(addr, &e, (uint32_t)nv)) r = R_BAD_STATE;
         }
+        uint64_t s2 = wd ? kern_now_ns() : 0;
         // 《健身环大冒险》适配：这里每次 wake() 都会调用 core_offer()，被唤醒的 core=-1
         // 等待者当场拿到一个允许的空闲虚拟核心，不再等宿主调度之后才去 core_take 竞争。
         if (!r)
@@ -4543,10 +4668,19 @@ int kern_svc(Cpu *c, uint32_t imm) {
                 if (!w) break;
                 wake(w, 0);
             }
+        uint64_t s3 = wd ? kern_now_ns() : 0;
         unlock();
         // 刚完成一次 SignalToAddress（Job 完成事件的 signal 就走这里）：如果这次 signal
         // 因为等待者尚未登记而丢失，worker 侧此刻 slot+0xf8 已经落 0，立即补查并补发。
         job_poll_after_unlock();
+        uint64_t s4 = wd ? kern_now_ns() : 0;
+        if (wd) {
+            g_sig_lock_ns += s1 - s0;
+            g_sig_scan_ns += s2 - s1;
+            g_sig_wake_ns += s3 - s2;
+            g_sig_post_ns += s4 - s3;
+            g_sig_calls++;
+        }
         x[0] = r;
         return 1;
     }
