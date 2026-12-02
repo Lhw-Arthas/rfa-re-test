@@ -95,18 +95,21 @@
 #define RINGCON_RANGE_MIN             50     // 允许的最小行程（防止误校准把量程设成 0）
 #define RINGCON_RANGE_MAX             8000   // 允许的最大行程（原始 s16 力值的合理上限）
 
-// ---- Ring-Con 实时校准热键（仅游戏窗口聚焦时生效；上升沿触发一次） ----
+// ---- Ring-Con 实时校准 / 冷重连热键（仅游戏窗口聚焦时生效；上升沿触发一次） ----
 //
 // 热键冲突核查（Grep 全 runtime，排除 third_party）：
 //   F1  = 游戏内菜单开关（runtime/ui/menu_win.cpp）
+//   F5  = 未占用：input_map.c 的 DEFAULT_KEYS 没有绑定，也没有其它宿主功能使用；
+//         input_win.c / input_sdl.c 里的 KEY_F5 只是“可重映射键位”的编号。
 //   F8  = 飞行记录热键（runtime/input_win.c 的 input_flight_key），不能用；
 //   F10 = 性能图层切换（runtime/ui/menu_win.cpp）
 //   F11 = 全屏切换（runtime/gfx_window_win.c）
 //   F6/F7/F9 = 默认键位表（runtime/input_map.c 的 DEFAULT_KEYS）里没有任何绑定，
 //              也没有其它宿主功能使用 —— 因此选作 Ring-Con 校准热键，绝不与现有
-//              快捷键冲突。F2-F5/F12 虽然默认也未绑定，但保留给玩家自定义键位。
-// 说明：input_win.c 的 key_vk 里出现 F6/F7/F9 只是因为它们可以作为“可重映射键位”
-// 出现在键位表里，并不代表有默认游戏绑定或宿主快捷键。
+//              快捷键冲突。F2-F4/F12 虽然默认也未绑定，但保留给玩家自定义键位。
+// 说明：input_win.c 的 key_vk 里出现 F5/F6/F7/F9 只是因为它们可以作为“可重映射
+// 键位”出现在键位表里，并不代表有默认游戏绑定或宿主快捷键。
+#define RINGCON_HK_RECONNECT   VK_F5   // 一键冷重连：关闭左右 HID 句柄并重新初始化 MCU
 #define RINGCON_HK_IDLE_ZERO   VK_F6   // 一键静止归零：把当前力值设为新的 idle
 #define RINGCON_HK_SQUEEZE_CAL VK_F7   // 一键推压满格标定：2 秒内采集最大增量
 #define RINGCON_HK_RESET       VK_F9   // 重置校准：idle 重新 2 帧自动锁定，行程恢复默认
@@ -114,6 +117,16 @@
 // 推压满格标定窗口：按 F7 后 2 秒内采集“相对静止零点的最大增量”。
 #define RINGCON_CAL_PEAK_NS  2000000000ull
 #define RINGCON_CAL_MIN_RISE 150   // 增量低于该值视为“没有真正推压”，不采用
+
+// 《健身环大冒险》适配：Ring-Con 外部总线假死看门狗（2026-12-02 实机日志 xc3.2）。
+// 实机现象：刚唤醒休眠的蓝牙 Joy-Con 时，外部总线 MCU 偶尔会反复重连握手或直接
+// 假死；此时右手柄的 0x30 报告仍在 60 Hz 到来，但压力字段冻结在同一个整数（或 0）。
+// 真实 Ring-Con 即使平放静止，应变片 ADC 每秒也会有 ±1..4 的自然热噪声跳动，
+// 因此“连续 120 帧一比特未变”可以作为外部轮询断流的可靠判据。
+// 触发后作废零点并重新执行 MCU 外部总线初始化（0x22 -> 0x21 -> 0x59 -> 0x5C -> 0x5A），
+// 重新握手最多每 RINGCON_REINIT_COOLDOWN_NS（3 秒）一次，避免持续假死时刷屏/刷握手。
+#define RINGCON_FROZEN_FRAMES       120              // 60 Hz 下约 2 秒
+#define RINGCON_REINIT_COOLDOWN_NS  3000000000ull    // 自动重初始化限流：3 秒
 
 // 《健身环大冒险》适配：Ring-Con 静止零点（idle）的锁定窗口（2026-12-02 实机反馈）。
 // 实机多份日志测得物理 Ring-Con 的静止零点稳定在 2788..2816 左右。
@@ -229,10 +242,16 @@ typedef struct {
     int noise_logged;
     int other_reply_logs;
 
-    // 《健身环大冒险》适配：F6/F7/F9 校准热键的上升沿状态（只有该手柄自己的
+    // 《健身环大冒险》适配：F5/F6/F7/F9 热键的上升沿状态（只有该手柄自己的
     // 设备线程访问，不需要加锁）。prev 保存上一帧“按住”状态，用于只在按下瞬间
-    // 触发一次，按住不放不会反复校准。
-    int hk_idle_prev, hk_squeeze_prev, hk_reset_prev;
+    // 触发一次，按住不放不会反复校准/重连。
+    int hk_reconnect_prev, hk_idle_prev, hk_squeeze_prev, hk_reset_prev;
+    // F5 冷重连的全局序号在本设备线程里“已处理到”的值（见 g_reconnect_seq）。
+    // 左右两个线程各自保存一份，互不干扰。
+    uint32_t reconnect_seen;
+    // 外部总线假死看门狗：handle_report（右手柄线程）在锁内置 1，device_thread
+    // 在安全点读取并执行 ring_setup。两者始终是同一个线程，不需要原子操作。
+    int ring_watchdog_reinit;
 } JoyDev;
 
 // 一侧的最新输入快照，受 g_lock 保护。
@@ -255,6 +274,13 @@ typedef struct {
     uint64_t ring_calpeak_deadline_ns;   // 标定窗口的绝对截止时间（kern_now_ns）
     int ring_calpeak_rise;               // 窗口内见过的最大正增量
     int ring_raw_seen;                   // 至少收到过一帧真实 Ring-Con 压力值（热键前提）
+    // 《健身环大冒险》适配：外部总线假死看门狗的逐帧状态（受 g_lock 保护）。
+    //   ring_frozen_run    ：连续多少帧原始 force 与上一帧一比特不差；
+    //   ring_frozen_last   ：上一帧的原始 force；
+    //   ring_reinit_last_ns：上一次自动重初始化的时间（3 秒限流）。
+    int ring_frozen_run;
+    int16_t ring_frozen_last;
+    uint64_t ring_reinit_last_ns;
     // 《健身环大冒险》适配：idle 零点防误锁。旧实现把“第一帧压力值”直接当零点，如果玩家
     // 在第一次采样时正握着/推着健身环，零点就被锁到了施力值上，之后游戏的推压方向/幅度
     // 全部错位（实机表现：首次启动推压无反应，重启后玩家手松开了就正常）。
@@ -278,8 +304,22 @@ static MotionFusion *g_motion[2];
 // 连接状态日志只打印状态跃迁，避免每次热插拔重试刷屏。
 static volatile int32_t g_logged_pair, g_logged_pair_ring;
 
+// 《健身环大冒险》适配：F5 冷重连请求序号。右手柄线程检测到热键后 +1；左右两个
+// 设备线程各自与自己的 reconnect_seen 比较，命中后关闭自己的 HID 句柄并立即重新
+// 枚举/打开。用“全局序号 + 各线程自行关闭”的方式，而不是从一个线程直接关闭另一个
+// 线程的句柄：OVERLAPPED 结构的读写仍在对方线程栈上，跨线程 CloseHandle 容易与
+// 未完成的 ReadFile 竞争。
+static volatile int32_t g_reconnect_seq;
+
 static const char *side_name(int side) { return side == RINGCON_SIDE_LEFT ? "Left" : "Right"; }
 static uint16_t side_pid(int side) { return side == RINGCON_SIDE_LEFT ? JOYCON_L_PID : JOYCON_R_PID; }
+
+// 本设备线程是否还有未处理的 F5 冷重连请求。
+// send_sub_n / pump_reports 在等待窗口里也检查它：正在进行的 MCU 握手可以尽快退出，
+// 不必等完最长 42 次 × 400 ms 的 0x59 重试周期，玩家按下 F5 后能立刻重连。
+static int ringcon_reconnect_pending(const JoyDev *d) {
+    return (uint32_t)__atomic_load_n(&g_reconnect_seq, __ATOMIC_ACQUIRE) != d->reconnect_seen;
+}
 
 // ---- 《健身环大冒险》固定行程配置 ----------------------------------------------------
 // 进程级默认行程：启动时从 cfg_get 读取一次（环境变量优先，其次 xc3.ini），
@@ -315,13 +355,15 @@ static void ringcon_defaults_load(void) {
            "no historical peak expansion)", g_default_squeeze, g_default_pull);
 }
 
-// 首次检测到 Ring-Con 时打印最终绑定的（零冲突）校准热键提示。
-// 只在游戏窗口位于前台时生效；F6/F7/F9 均未被宿主菜单/全屏/飞行记录等快捷键占用。
+// 首次检测到 Ring-Con 时打印最终绑定的（零冲突）热键提示。
+// 只在游戏窗口位于前台时生效；F5/F6/F7/F9 均未被宿主菜单/全屏/飞行记录等快捷键占用。
 static void ringcon_log_hotkey_hint(void) {
     if (plat_xchg32(&g_hotkey_hint_logged, 1)) return;
-    rt_log("[HLE_INFO] ringcon-hid: Ring-Con calibration hotkeys (only while the game window is focused): "
-           "F6 = take the current force as the idle zero, F7 = squeeze fully within 2 s to set the "
-           "full-scale squeeze travel, F9 = reset calibration (idle re-locks automatically; travel %d/%d)",
+    rt_log("[HLE_INFO] ringcon-hid: Ring-Con hotkeys (only while the game window is focused): "
+           "F5 = force a cold reconnect of both Joy-Cons and the Ring-Con MCU, "
+           "F6 = take the current force as the idle zero, "
+           "F7 = squeeze fully within 2 s to set the full-scale squeeze travel, "
+           "F9 = reset calibration (idle re-locks automatically; travel %d/%d)",
            g_default_squeeze, g_default_pull);
 }
 
@@ -333,9 +375,15 @@ static int ringcon_hotkey_down(HWND w, int vk) {
     return (GetAsyncKeyState(vk) & 0x8000) != 0;   // bit 15：当前是否按下
 }
 
-// F6/F7/F9 校准热键轮询：只在右手柄的设备线程里调用（handle_report 每收到一帧 0x30
+// F5/F6/F7/F9 热键轮询：只在右手柄的设备线程里调用（handle_report 每收到一帧 0x30
 // 报告调用一次，约 60 Hz），因此不需要额外的线程。
 //
+//   F5 一键强制冷重连：递增全局重连序号；左右两个设备线程在下一次循环安全检查点
+//      关闭自己的 HID 句柄、清空会话/校准状态并立即重新枚举打开，完整重走
+//      joy_init: 0x03 -> 0x40 -> SPI 校准 -> MCU 0x22/0x21 -> 0x59 -> 0x5C -> 0x5A，
+//      零点随后由 2 帧自动锁定重新建立。用于唤醒休眠 Joy-Con 后 MCU 反复握手/假死、
+//      F6 已无法恢复的场合（不必重启整个游戏）。只检测右手柄报告的热键是因为
+//      Ring-Con/MCU 挂在右侧；若右手柄 HID 本身断开，设备线程本来就会每秒自动重连。
 //   F6 一键静止归零：把当前原始力值立即设为新的静止零点 ring_idle，并强制
 //      ring_valid = 1（跳过 2 帧自动锁定）。适合“连接瞬间手扶着健身环导致零点锁偏”
 //      的场景：玩家松手后按一下 F6 即可立即纠正。
@@ -344,22 +392,33 @@ static int ringcon_hotkey_down(HWND w, int vk) {
 //      就能让满格行程贴合自己的力度，不再依赖出厂假设的 450。
 //   F9 重置校准：零点重新进入 2 帧自动锁定流程，推压/拉伸行程恢复默认 450/650。
 //
-// 三个动作都是上升沿触发（按住不放只执行一次），日志打印在校准结果之后，
+// 四个动作都是上升沿触发（按住不放只执行一次），日志打印在执行结果之后，
 // 便于实机运行时通过最后一行日志确认热键确实被接收。
 static void ringcon_hotkeys_poll(JoyDev *d) {
     if (!d || d->side != RINGCON_SIDE_RIGHT) return;   // 只由右手柄（Ring-Con）线程处理
 
     HWND w = gfx_window_handle();
+    int k_rec = ringcon_hotkey_down(w, RINGCON_HK_RECONNECT);
     int k_idle = ringcon_hotkey_down(w, RINGCON_HK_IDLE_ZERO);
     int k_sq = ringcon_hotkey_down(w, RINGCON_HK_SQUEEZE_CAL);
     int k_rst = ringcon_hotkey_down(w, RINGCON_HK_RESET);
-    int e_idle = k_idle && !d->hk_idle_prev;      // 上升沿：上一帧没按、这一帧按下
+    int e_rec = k_rec && !d->hk_reconnect_prev;   // 上升沿：上一帧没按、这一帧按下
+    int e_idle = k_idle && !d->hk_idle_prev;
     int e_sq = k_sq && !d->hk_squeeze_prev;
     int e_rst = k_rst && !d->hk_reset_prev;
+    d->hk_reconnect_prev = k_rec;
     d->hk_idle_prev = k_idle;
     d->hk_squeeze_prev = k_sq;
     d->hk_reset_prev = k_rst;
-    if (!e_idle && !e_sq && !e_rst) return;
+    if (!e_rec && !e_idle && !e_sq && !e_rst) return;
+
+    // F5 一键冷重连：这里只递增全局序号并打印触发日志；真正的关闭句柄与重新枚举
+    // 由左右两个设备线程在各自的安全点完成（见 device_thread 的循环开头）。
+    // 这样即使热键是在 ring_setup 的等待窗口里检测到的，也不会递归重入握手。
+    if (e_rec) {
+        plat_add32(&g_reconnect_seq, 1);
+        rt_log("[HLE_INFO] ringcon-hid: [F5] manual Joy-Con + Ring-Con reconnect triggered");
+    }
 
     int warn_no_raw = 0;      // F6/F7：还没有收到过真实压力值
     int warn_no_idle = 0;     // F7：还没有静止零点
@@ -552,6 +611,9 @@ static int send_sub_n(JoyDev *d, uint8_t sub, const uint8_t *data, unsigned n,
     int dropped = 0;
     const int max_dropped = tries * 32;   // 最多处理这么多条非目标报告，防止异常设备占死线程
     for (;;) {
+        // 《健身环大冒险》适配：F5 冷重连请求一到就立刻放弃本次子命令等待，
+        // 让玩家不必等完整个握手周期（0x59 最多 42 次 × 400 ms）才看到重连生效。
+        if (ringcon_reconnect_pending(d)) return 0;
         uint64_t now = kern_now_ns();
         if (now >= deadline) break;
         uint64_t left_ms = (deadline - now) / 1000000ull;
@@ -601,6 +663,7 @@ static int send_sub(JoyDev *d, uint8_t sub, const uint8_t *data, unsigned n,
 static void pump_reports(JoyDev *d, uint64_t ns) {
     uint64_t end = kern_now_ns() + ns;
     for (;;) {
+        if (ringcon_reconnect_pending(d)) return;   // F5：尽快退出稳定等待窗口
         uint64_t now = kern_now_ns();
         if (now >= end) return;
         uint64_t left_ms = (end - now) / 1000000ull;
@@ -1312,6 +1375,8 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
     int cal_wait = 0, cal_lo = 0, cal_hi = 0;
     // F7 推压满格标定窗口的结束标志（锁内计算，解锁后再打印日志，避免持锁写日志）。
     int calpeak_done = 0, calpeak_rise = 0, calpeak_kept = 0;
+    // 外部总线假死看门狗：本帧触发时记录冻结的力值，解锁后再打印日志。
+    int frozen_trigger = 0, frozen_force = 0;
 
     plat_mutex_lock(&g_lock);
     SideState *st = &g_side[d->side];
@@ -1382,6 +1447,35 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
                 }
             }
         }
+        // ---- 外部总线假死看门狗（《健身环大冒险》适配，2026-12-02 实机反馈） ----
+        // 真实 Ring-Con 即使平放静止，应变片 ADC 每秒也有 ±1..4 的自然热噪声跳动；
+        // ring_valid 之后若连续 RINGCON_FROZEN_FRAMES（120）帧原始 force 一比特未变
+        // （完全卡在同一整数，或 0），说明 MCU 外部轮询已断流（假死）。此时作废零点
+        // 并置位重新握手请求；真正的 ring_setup 由 device_thread 在安全点执行
+        // （不能在本函数里调用：handle_report 可能正被 ring_setup 的等待窗口调用，
+        // 递归重入会破坏 MCU 会话状态）。
+        if (st->ring_valid) {
+            if (st->ring_frozen_run > 0 && force == st->ring_frozen_last) {
+                if (st->ring_frozen_run < 1000000) st->ring_frozen_run++;
+            } else {
+                st->ring_frozen_last = force;   // 新值（含从施力回到静止）：重新计数
+                st->ring_frozen_run = 1;
+            }
+            // 3 秒限流：持续假死时每 3 秒最多重新握手一次，避免刷屏和频繁打断输入。
+            if (st->ring_frozen_run >= RINGCON_FROZEN_FRAMES &&
+                now >= st->ring_reinit_last_ns + RINGCON_REINIT_COOLDOWN_NS) {
+                st->ring_reinit_last_ns = now;
+                st->ring_frozen_run = 0;
+                st->ring_valid = 0;             // 作废零点，重新走 2 帧自动锁定
+                st->ring_calpeak_active = 0;    // 冻结期间的推压标定同样作废
+                frozen_trigger = 1;
+                frozen_force = (int)force;
+                d->ring_watchdog_reinit = 1;    // 右线程：稍后在 device_thread 重新握手
+            }
+        } else {
+            st->ring_frozen_last = force;
+            st->ring_frozen_run = 0;
+        }
         st->ring_raw = force;
         idle = st->ring_idle;
         ring_moved = st->ring_valid && (force > st->ring_idle + 150 || force < st->ring_idle - 150);
@@ -1389,10 +1483,16 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
     st->ring_ready = d->ring_enabled;
     plat_mutex_unlock(&g_lock);
 
-    // 《健身环大冒险》适配：右手柄线程每个 0x30 报告轮询一次 F6/F7/F9 校准热键
+    // 《健身环大冒险》适配：右手柄线程每个 0x30 报告轮询一次 F5/F6/F7/F9 热键
     // （约 60 Hz，上升沿触发；只有游戏窗口聚焦时生效）。放在解锁之后调用：热键处理
     // 内部会自己加 g_lock，也保证它读取的是本帧刚写入的 ring_raw。
     ringcon_hotkeys_poll(d);
+
+    // 外部总线假死看门狗：用户要求的固定日志。下一轮 device_thread 会重新执行
+    // MCU 外部总线初始化（0x22 -> 0x21 -> 0x59 -> 0x5C -> 0x5A），玩家无需重启游戏。
+    if (frozen_trigger)
+        rt_log("[HLE_WARN] ringcon-hid: Ring-Con force frozen at %d for 2 s; re-initializing MCU polling",
+               frozen_force);
 
     if (!d->logged_first_report) {
         d->logged_first_report = 1;
@@ -1498,6 +1598,26 @@ static void publish_connected(int side, int ring_ready) {
     }
 }
 
+// 《健身环大冒险》适配：把一次“设备会话”的全部运行状态清零。
+// 打开新设备、连接断开、F5 强制冷重连、看门狗重初始化都会用到，保证 MCU 会话
+// （0x22/0x21）、Ring-Con 重试计数、静止噪声底、首帧日志开关与陀螺仪零偏学习
+// 全部从头开始，不会把上一次会话的残留状态带进新的握手。
+static void reset_session_state(JoyDev *d) {
+    d->mcu_ready = 0;
+    d->ring_enabled = 0;
+    d->ring_fail_run = 0;
+    d->other_reply_logs = 0;
+    d->noise_seed = 0;
+    d->noise_logged = 0;
+    d->logged_first_report = 0;
+    d->logged_imu = 0;
+    memset(d->gyro_bias, 0, sizeof d->gyro_bias);
+    d->have_last_acc = 0;
+    d->gyro_static_run = 0;
+    d->gyro_bias_ready = 0;
+    d->ring_watchdog_reinit = 0;
+}
+
 // ---- 后台线程 --------------------------------------------------------------------------
 // 每侧一个线程。打开失败时静默等 1 s 再枚举（没有手柄时不刷日志）；
 // 读报告出错视为断开，写回 disconnected 后重新进入枚举循环。
@@ -1508,6 +1628,22 @@ static void device_thread(void *arg) {
     d->side = side;
 
     for (;;) {
+        // 《健身环大冒险》适配：F5 一键冷重连（热键检测见 ringcon_hotkeys_poll）。
+        // 左右两个设备线程各自比较全局序号；命中后关闭自己的 HID 句柄、清空会话
+        // 状态并立即重新枚举/打开（下一轮 if (!d->h) 分支会重走 joy_init 和完整
+        // MCU 握手 0x22 -> 0x21 -> 0x59 -> 0x5C -> 0x5A，随后 2 帧自动归零）。
+        // 注意这里关闭的是“本线程自己”的句柄，避免跨线程关闭 OVERLAPPED 句柄。
+        if (ringcon_reconnect_pending(d)) {
+            d->reconnect_seen = (uint32_t)__atomic_load_n(&g_reconnect_seq, __ATOMIC_ACQUIRE);
+            if (d->h) {
+                rt_log("[HLE_INFO] ringcon-hid: Joy-Con %s: F5 cold reconnect, closing the HID handle",
+                       side_name(side));
+                publish_disconnected(side);
+                close_dev(d);
+            }
+            reset_session_state(d);
+            continue;   // 立即重新枚举，不等待 1 s 重试间隔
+        }
         if (!d->h) {
             if (!open_joycon(d)) {
                 plat_wait_ns(1000000000ull);
@@ -1538,6 +1674,29 @@ static void device_thread(void *arg) {
             d->next_log_ns = kern_now_ns() + 5000000000ull;
             d->next_ring_try_ns = kern_now_ns() + 1000000000ull;   // 《健身环大冒险》：1 s 后重试（原 5 s，首次启动太慢）
             publish_connected(side, side == RINGCON_SIDE_RIGHT ? d->ring_enabled : 0);
+        }
+
+        // 《健身环大冒险》适配：外部总线假死看门狗（handle_report 在 g_lock 内置位）。
+        // 这里在设备线程的安全点重新执行完整 MCU 初始化，避免在报告解析内部递归
+        // 调用 ring_setup。只有右手柄（Ring-Con 所在侧）需要。
+        if (side == RINGCON_SIDE_RIGHT && d->ring_watchdog_reinit) {
+            d->ring_watchdog_reinit = 0;
+            if (d->h) {
+                d->ring_enabled = 0;
+                d->mcu_ready = 0;    // 强制重新 0x22 -> 0x21 -> 0x59 -> 0x5C -> 0x5A
+                d->ring_fail_run = 0;
+                d->next_ring_try_ns = kern_now_ns() + 1000000000ull;   // 失败后由下方每秒重试
+                if (ring_setup(d)) {
+                    d->ring_enabled = 1;
+                    rt_log("[HLE_INFO] ringcon-hid: Ring-Con MCU polling re-initialized by the frozen-force watchdog");
+                    plat_mutex_lock(&g_lock);
+                    g_side[RINGCON_SIDE_RIGHT].ring_ready = 1;
+                    plat_mutex_unlock(&g_lock);
+                } else {
+                    rt_log("[HLE_WARN] ringcon-hid: Ring-Con MCU re-initialization after the frozen-force "
+                           "watchdog failed; will retry every 1 s");
+                }
+            }
         }
 
         // Ring-Con 可能晚于 Joy-Con 上电/卡入滑轨：每 1 秒重试一次外部设备初始化。
@@ -1587,6 +1746,10 @@ static void device_thread(void *arg) {
             continue;
         }
         if (got > 0) handle_report(d, d->in_buf, got);
+        // 《健身环大冒险》适配：设备静默（0x30 不再到来但句柄未报错）时也轮询一次
+        // 热键。F5 因此可以在“MCU 假死且报告停流”的情况下强制关闭/重开 HID 句柄；
+        // F6/F7 会按“还没有压力样本”给出警告，F9 仍可重置校准状态。
+        else if (side == RINGCON_SIDE_RIGHT) ringcon_hotkeys_poll(d);
     }
 }
 
