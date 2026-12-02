@@ -210,29 +210,21 @@ typedef struct {
 } IrVariant;
 
 static const IrVariant k_ir_variants[] = {
-    // 1) 最接近“真实服务”的组合：0x0009=7 + 阈值 0x10 + 刷新手部分析缓冲
+    // 1) 手部分析缓冲更新（0x0006=0 + 0x000C=2）——冻结包最可疑的原因
     {0x08, 0x03, 0x69, 7, 1, 0, 0, 0xFF, 0xFFFF},
     // 2) “图像 + 手部分析数据”（0x0009=6）——插件可能需要图像通路才会输出手形
     {0x08, 0x03, 0x69, 6, 0, 0, 0, 0xFF, 0xFFFF},
-    // 3) 回到基线寄存器（如果上面两个都会停流，这里马上恢复数据流）
-    {0x08, 0x03, 0x69, 7, 0, 0, 0, 0xFF, 0xFFFF},
-    // 4) 图像太暗：最大数字增益 / 600 us 曝光（先不动相机模式）
-    {0x08, 0x03, 0x69, 7, 0, 0, 0x0F, 0xFF, 0xFFFF},
-    {0x08, 0x03, 0x69, 7, 0, 0x4920, 0, 0xFF, 0xFFFF},
-    // 5) 图像过曝：128 us
-    {0x08, 0x03, 0x69, 7, 0, 0x0FA0, 0, 0xFF, 0xFFFF},
-    // 6) 刷新缓冲 + 增益的组合
+    {0x08, 0x03, 0x69, 6, 1, 0, 0, 0xFF, 0xFFFF},
+    // 3) 图像太暗：最大数字增益 / 600 us 曝光
     {0x08, 0x03, 0x69, 7, 1, 0, 0x0F, 0xFF, 0xFFFF},
-    // 6) 换相机模式（图像+剪影 / Tera 图像）
-    {0x0A, 0x03, 0x69, 7, 0, 0, 0, 0xFF, 0xFFFF},
-    {0x0A, 0x03, 0x69, 6, 0, 0, 0, 0xFF, 0xFFFF},
-    {0x09, 0x03, 0x69, 6, 0, 0, 0, 0xFF, 0xFFFF},
-    // 7) 分片数/分辨率（插件包固定 300 字节时 0 片/包更自然；80x60 给检测更多细节）
-    {0x08, 0x00, 0x69, 7, 0, 0, 0, 0xFF, 0xFFFF},
-    {0x08, 0x0F, 0x64, 7, 0, 0, 0, 0xFF, 0xFFFF},
-    {0x0A, 0x0F, 0x64, 6, 0, 0, 0, 0xFF, 0xFFFF},
-    // 8) LED 组（近距离只用 Near/Wide）与频闪（bit7；同时关闭外部光滤波）
-    {0x08, 0x03, 0x69, 7, 0, 0, 0, 0x10, 0x0F10},
+    {0x08, 0x03, 0x69, 7, 1, 0x4920, 0, 0xFF, 0xFFFF},
+    // 4) 图像过曝：128 us
+    {0x08, 0x03, 0x69, 7, 1, 0x0FA0, 0, 0xFF, 0xFFFF},
+    // 5) 分辨率（寄存器 0x002E；不改 ConfigureIR 分片数）
+    {0x08, 0x03, 0x64, 7, 1, 0, 0, 0xFF, 0xFFFF},
+    {0x08, 0x03, 0x50, 7, 1, 0, 0, 0xFF, 0xFFFF},
+    // 6) LED 组（近距离只用 Near/Wide）与频闪（bit7；同时关闭外部光滤波）
+    {0x08, 0x03, 0x69, 7, 1, 0, 0, 0x10, 0x0F10},
     {0x08, 0x03, 0x69, 7, 1, 0, 0, 0x80, 0x0F10},
 };
 #define RINGCON_IR_VARIANTS (sizeof k_ir_variants / sizeof k_ir_variants[0])
@@ -2173,9 +2165,37 @@ static int ir_send_configure_ir(JoyDev *d, uint8_t cam, uint8_t frags) {
     return 0;
 }
 
+// 直播式寄存器写（jctool 的 ir_sensor_config_live 做法）：只发 0x23/0x04 命令，
+// 不等待 0x21 ack（实机日志显示相机在出流时回 0x03 并让 ack 超时），
+// 留 30 ms 让 MCU 处理，同时继续解析/ACK 0x31 数据片。
+// 返回 0 仅表示 HID 写失败。
+static int ir_write_regs_step_soft(JoyDev *d, const uint8_t *regs, unsigned nreg) {
+    if (nreg < 1 || nreg > 9) return 0;
+    uint8_t cfg[0x26];
+    memset(cfg, 0, sizeof cfg);
+    cfg[0] = 0x23;   // MCUCommand::ConfigureIR
+    cfg[1] = 0x04;   // MCUSubCommand::WriteDeviceRegisters
+    cfg[2] = (uint8_t)nreg;
+    unsigned off = 3;
+    for (unsigned i = 0; i < nreg; i++) {
+        cfg[off++] = regs[i * 3 + 0];
+        cfg[off++] = regs[i * 3 + 1];
+        cfg[off++] = regs[i * 3 + 2];
+    }
+    cfg[37] = mcu_crc8(cfg + 1, 36);
+    if (!ir_write_output01(d, 0x21, cfg, sizeof cfg)) return 0;
+    pump_reports(d, 30000000ull);
+    return 1;
+}
+
+static int ir_write_regs_step_auto(JoyDev *d, const uint8_t *regs, unsigned nreg, int soft) {
+    return soft ? ir_write_regs_step_soft(d, regs, nreg) : ir_write_regs_step(d, regs, nreg);
+}
+
 // 写入红外会话的全部寄存器（标准 step1/step2 + 手部分析专用寄存器）。
-// ConfigureIR 之后必须重写一遍；分片数重配后也复用它。
-static int ir_write_ir_registers(JoyDev *d) {
+// soft=0：初始配置，逐条等待 0x13/0x23 ack（可靠但慢）。
+// soft=1：运行中调参，使用 jctool 的 live 写法（不等待 ack，避免出流时被拒）。
+static int ir_write_ir_registers_ex(JoyDev *d, int soft) {
     uint8_t regs1[9 * 3] = {
         0x00, 0x2E, (uint8_t)d->ir_res,
         0x01, 0x30, (uint8_t)(d->ir_exp & 0xFF),
@@ -2187,7 +2207,7 @@ static int ir_write_ir_registers(JoyDev *d) {
         0x00, 0x0E, (uint8_t)d->ir_exf,
         0x01, 0x43, 0xC8,                       // white pixel 阈值
     };
-    if (!ir_write_regs_step(d, regs1, 9)) return 0;
+    if (!ir_write_regs_step_auto(d, regs1, 9, soft)) return 0;
 
     uint8_t regs2[8 * 3] = {
         0x00, 0x11, (uint8_t)(d->ir_led_int >> 8),
@@ -2199,20 +2219,25 @@ static int ir_write_ir_registers(JoyDev *d) {
         0x00, 0x04, (uint8_t)(d->ir_res == 0x69 ? 0x2D : 0x32),
         0x00, 0x07, 0x01,                       // finalize
     };
-    if (!ir_write_regs_step(d, regs2, 8)) return 0;
+    if (!ir_write_regs_step_auto(d, regs2, 8, soft)) return 0;
 
     // hand analysis 专用寄存器（CTCaer 的寄存器表）：
     //   0x0009 = ir_reg09（5=普通图像, 6=图像+手部分析, 7=仅手部分析）
-    //   0x000C = 2（可选，“更新手部分析缓冲”；很多固件要求它才会刷新分析数据）
+    //   0x0006 = 0（“更新缓冲”；实机包冻结时这一对 0x0006/0x000C 最可疑）
+    //   0x000C = 2（可选，“更新手部分析缓冲”）
     //   0x0020 = 0x10（手部分析阈值的推荐默认）
     //   0x0007 = 1（finalize，寄存器才生效）
-    // 失败只告警，不终止会话。0x07（ImageTransfer）是纯图像诊断模式，不写这批寄存器。
+    // 0x07（ImageTransfer）是纯图像诊断模式，不写这批寄存器。
     if (d->ir_cam_mode != 0x07) {
-        uint8_t regs_ha[4 * 3];
+        uint8_t regs_ha[6 * 3];
         unsigned nreg = 0;
         regs_ha[nreg * 3 + 0] = 0x00;
         regs_ha[nreg * 3 + 1] = 0x09;
         regs_ha[nreg * 3 + 2] = (uint8_t)d->ir_reg09;
+        nreg++;
+        regs_ha[nreg * 3 + 0] = 0x00;
+        regs_ha[nreg * 3 + 1] = 0x06;
+        regs_ha[nreg * 3 + 2] = 0x00;
         nreg++;
         if (d->ir_ha_buf) {
             regs_ha[nreg * 3 + 0] = 0x00;
@@ -2228,7 +2253,7 @@ static int ir_write_ir_registers(JoyDev *d) {
         regs_ha[nreg * 3 + 1] = 0x07;
         regs_ha[nreg * 3 + 2] = 0x01;
         nreg++;
-        if (!ir_write_regs_step(d, regs_ha, nreg))
+        if (!ir_write_regs_step_auto(d, regs_ha, nreg, soft) && !soft)
             rt_log("[HLE_WARN] ringcon-hid: hand-analysis registers (0x0009=%u, 0x000C=%s, "
                    "0x0020=10) were not acknowledged; continuing with the camera defaults",
                    d->ir_reg09, d->ir_ha_buf ? "2" : "default");
@@ -2236,56 +2261,43 @@ static int ir_write_ir_registers(JoyDev *d) {
     return 1;
 }
 
-// 让 MCU 重新进入 IR 模式 5。实机日志（2026-12）显示：相机在 0x31 数据流
-// 持续输出时，寄存器写会回 0x21 data=0x03（不是 0x13/0x23）并一直超时——
-// 即流式状态下 MCU 拒绝重新配置。必须先 0x22=0/1 复位 MCU、重新 SetMCUMode(5)，
-// 再 ConfigureIR + 写寄存器（与 yuzu 的 SetIrsConfig -> DisableIrs/EnableIrs 一致）。
-// 返回 1 表示已进入模式 5。
-static int ir_enter_mcu_ir(JoyDev *d) {
-    uint8_t rep[0x30];
-    // 先关 MCU（停止 0x31 数据流），再重发 0x31 报告模式（jctool 的顺序：
-    // SetInputReportMode 必须在 EnableMCU 之前，且不应在 IR 流进行中发送）。
-    uint8_t off = 0;
-    int off_ok = send_sub(d, 0x22, &off, 1, rep, sizeof rep);
-    rt_log("[RingCon] right: IR re-entry: MCU disable (0x22=0) -> %s",
-           off_ok ? "acked" : "no ack (continuing)");
-    pump_reports(d, 40000000ull);
-    // MCU 复位不会改变 HID 报告模式，但重发一次 0x31 更稳（有些固件会回退到 0x3F）。
-    uint8_t mode31 = 0x31;
-    if (!send_sub(d, 0x03, &mode31, 1, rep, sizeof rep))
-        rt_log("[HLE_WARN] ringcon-hid: IR re-entry: SET_REPORT_MODE(0x31) was not acknowledged; "
-               "continuing (the report mode normally survives an MCU reset)");
-    uint8_t on = 1;
-    if (!send_sub(d, 0x22, &on, 1, rep, sizeof rep)) {
-        rt_log("[HLE_WARN] ringcon-hid: IR re-entry: MCU enable (0x22=1) failed");
-        return 0;
+static int ir_write_ir_registers(JoyDev *d) { return ir_write_ir_registers_ex(d, 0); }
+static int ir_write_ir_registers_soft(JoyDev *d) { return ir_write_ir_registers_ex(d, 1); }
+
+// 显式关闭 IR 模式（ConfigureIR 0x23/0x01，IR mode 0x02 = disable）。jctool 的
+// TODO 指出应在关闭 MCU 前发这一条；否则相机会保留上一次的分析配置，下一次
+// MCU 重入后会直接按旧配置出流，ConfigureIR 再被拒绝。best-effort：不要求 ack。
+static void ir_disable_ir_mode(JoyDev *d) {
+    uint8_t cfg[0x26];
+    memset(cfg, 0, sizeof cfg);
+    cfg[0] = 0x23;   // MCUCommand::ConfigureIR
+    cfg[1] = 0x01;   // MCUSubCommand::SetDeviceMode
+    cfg[2] = 0x02;   // IR mode: disable / no mode
+    uint16_t wmaj = ir_mcu_version_wire(d->ir_mcu_major);
+    uint16_t wmin = ir_mcu_version_wire(d->ir_mcu_minor);
+    cfg[4] = (uint8_t)(wmaj & 0xFF);
+    cfg[5] = (uint8_t)(wmaj >> 8);
+    cfg[6] = (uint8_t)(wmin & 0xFF);
+    cfg[7] = (uint8_t)(wmin >> 8);
+    cfg[37] = mcu_crc8(cfg + 1, 36);
+    if (ir_write_output01(d, 0x21, cfg, sizeof cfg)) {
+        static const uint8_t mode_ok = 0x0b;
+        ir_wait_reply_set(d, 0x21, &mode_ok, 1, 150000000ull);
     }
-    pump_reports(d, 70000000ull);
-    if (ir_wait_mcu_mode(d, 0x01, 800000000ull) <= 0)
-        rt_log("[HLE_WARN] ringcon-hid: IR re-entry: no Standby report within 800 ms");
-    pump_reports(d, 100000000ull);
-    for (int attempt = 0; attempt < 3; attempt++) {
-        uint8_t cfg[0x26];
-        memset(cfg, 0, sizeof cfg);
-        cfg[0] = 0x21;   // ConfigureMCU
-        cfg[1] = (attempt == 2) ? 0x01 : 0x00;
-        cfg[2] = 0x05;   // MCUMode::IR
-        cfg[37] = mcu_crc8(cfg + 1, 36);
-        if (!ir_write_output01(d, 0x21, cfg, sizeof cfg)) return 0;
-        if (ir_wait_mcu_mode(d, 0x05, RINGCON_IR_MODE_TIMEOUT_NS) > 0) {
-            rt_log("[RingCon] right: IR re-entry: MCU mode 5 accepted (attempt %d/3)", attempt + 1);
-            return 1;
-        }
-    }
-    rt_log("[HLE_WARN] ringcon-hid: IR re-entry: MCU did not enter mode 5");
-    return 0;
+    rt_log("[RingCon] right: IR mode disable (0x23/0x01 mode=0x02) sent");
 }
 
-// 应用一个自适应变体：完整复位 MCU 到 IR 模式，再 ConfigureIR + 写全部寄存器。
-// 不采用“流式直接改寄存器”的快路径：实机已证明相机会回 0x03 拒绝。
-// 返回 1 表示 MCU 模式、ConfigureIR 和寄存器都成功。
+// 应用一个自适应变体。本版只做“运行中调寄存器”（jctool live 写法）：
+// 实机日志证明 MCU 重入后 ConfigureIR 会被出流状态拒绝，反而把相机切到默认
+// 全分辨率图像流，所以先不做模式/分片数切换，保持已经工作的 0x08 手部分析模式。
+// 返回 1 表示寄存器命令已发出（软写不等待 ack）。
 static int ir_apply_variant(JoyDev *d, const IrVariant *v) {
-    if (!ir_enter_mcu_ir(d)) return 0;
+    if ((uint8_t)v->cam != (uint8_t)d->ir_cam_mode ||
+        (uint8_t)v->frags != (uint8_t)d->ir_frag_total) {
+        rt_log("[HLE_WARN] ringcon-hid: variant cam=0x%02x frags=0x%02x needs an IR mode switch; "
+               "skipping in this build (mode switching is deferred)", v->cam, v->frags);
+        return 0;
+    }
     d->ir_res = v->res;
     d->ir_exp = v->exp ? v->exp : d->ir_exp_default;
     d->ir_gain = v->gain ? v->gain : d->ir_gain_default;
@@ -2295,11 +2307,7 @@ static int ir_apply_variant(JoyDev *d, const IrVariant *v) {
     d->ir_exf = (d->ir_leds & 0x80) ? 0x00 : d->ir_exf_default;
     d->ir_reg09 = v->reg09;
     d->ir_ha_buf = v->c2;
-    if (!ir_send_configure_ir(d, v->cam, v->frags)) return 0;
-    d->ir_cam_mode = v->cam;
-    d->ir_frag_total = v->frags;
-    __atomic_store_n(&g_ir_cam_mode, (int32_t)v->cam, __ATOMIC_RELEASE);
-    return ir_write_ir_registers(d);
+    return ir_write_ir_registers_soft(d);
 }
 
 // 传输诊断探针：用 ImageTransfer(0x07) 配置相机。0x07 是 jctool/yuzu 完整验证过的
@@ -2368,6 +2376,7 @@ static void ir_restore_after_ir(JoyDev *d, int hard) {
     d->ir_session = 0;
     d->ir_stream_ready = 0;                        // 先停止向游戏转发
     if (!hard && d->h) {
+        ir_disable_ir_mode(d);                     // 先显式关 IR 模式（jctool 的 TODO）
         uint8_t off = 0;
         send_sub(d, 0x22, &off, 1, NULL, 0);      // 关闭 MCU（同时停止 IR/NFC）
         uint8_t m30 = 0x30;
