@@ -3955,6 +3955,11 @@ uint64_t kern_threads_created(void) {
     return n;
 }
 
+// 《健身环大冒险》适配：返回当前宿主线程正在执行的 Guest 线程句柄。
+// tcur 是 _Thread_local，始终指向本宿主线程当前正在跑的 RtThread；宿主线程不在 Guest
+// 代码里（例如看门狗/采样器）时返回 0。fnprof 用它判断“是不是要采样的 worker”。
+uint32_t kern_current_handle(void) { return tcur ? tcur->handle : 0; }
+
 Cpu *kern_cpu(void) { return tcur ? tcur->cur : NULL; }
 
 uint32_t kern_main_thread(Cpu **cpu) {

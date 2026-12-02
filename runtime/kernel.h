@@ -24,6 +24,9 @@ void kern_fiber_switch(Cpu *c);
 void kern_fiber_current(Cpu *c);
 
 uint64_t kern_threads_created(void);
+// 《健身环大冒险》适配：当前宿主线程正在执行的 Guest 线程句柄（不在 Guest 代码里时返回 0）。
+// XC3_FNPROF_THREAD 用它按 Guest 句柄（例如 0x100d）选择要采样的 worker 线程。
+uint32_t kern_current_handle(void);
 
 // The guest frame-pointer chain from c->x[29] to stderr.
 void kern_backtrace(const Cpu *c);

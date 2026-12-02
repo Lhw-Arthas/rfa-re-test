@@ -17,12 +17,14 @@
 // 注意：统计包含“上一次 fnprof_hit 的处理时间”之外的一切 Guest 执行；调用次数极多时
 // profiler 自身的 rdtsc/哈希开销会摊进热点函数，读数时结合 entries 一起看。
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cfg.h"
 #include "cpu.h"
 #include "fnprof.h"
 #include "host.h"
+#include "kernel.h"
 #include "prof.h"
 #include "platform/platform.h"
 
@@ -42,6 +44,7 @@ static FnpSlot fnp_tab[FNP_SETS][FNP_WAYS];
 static volatile int fnp_busy;      // 汇总/清零期间让 fnprof_hit 直接返回
 static int fnp_ready;              // fnp_hz 已校准
 static uint64_t fnp_hz;            // 每秒的计数器刻度数（启动时用 QPC 校准）
+static uint32_t fnp_target;        // XC3_FNPROF_THREAD：要采样的 Guest 线程句柄（0 = 主线程）
 // SVC / 最外层 host 调用的时间桶：按 SVC 立即数分开，报告里打印前几名。
 #define FNP_SVC_N 0x100
 static uint64_t fnp_svc_ticks[FNP_SVC_N], fnp_svc_calls[FNP_SVC_N];
@@ -89,13 +92,20 @@ static FnpSlot *fnp_slot(uint64_t addr, int create) {
     return s;
 }
 
-// 本宿主线程是否 Guest 主线程：第一次调用时与 prof_main_tid 比较，之后只读 TLS。
-static int fnp_attached;   // 已打印过“挂到主线程”的日志（诊断用，允许并发重复一次）
-static inline int fnp_main(void) {
+// 本宿主线程是否要采样的线程：默认是 Guest 主线程（按 prof_main_tid 比较）；设置
+// XC3_FNPROF_THREAD=<Guest 句柄> 时改为按句柄匹配（例如 0x100d 这个 Job worker）。
+// 第一次调用时判断，之后只读 TLS。_Thread_local 保证每个宿主线程只判断一次。
+static int fnp_attached;   // 已打印过“挂到目标线程”的日志（诊断用，允许并发重复一次）
+static inline int fnp_on(void) {
     if (__builtin_expect(fnp_is_main < 0, 0)) {
-        fnp_is_main = plat_thread_id() == prof_main_tid;
-        if (fnp_is_main && !__atomic_exchange_n(&fnp_attached, 1, __ATOMIC_RELAXED))
-            rt_log("[fnprof] attached to guest main thread tid %u", (unsigned)prof_main_tid);
+        fnp_is_main = fnp_target ? (kern_current_handle() == fnp_target)
+                                 : (plat_thread_id() == prof_main_tid);
+        if (fnp_is_main && !__atomic_exchange_n(&fnp_attached, 1, __ATOMIC_RELAXED)) {
+            if (fnp_target)
+                rt_log("[fnprof] attached to guest thread %#x", (unsigned)fnp_target);
+            else
+                rt_log("[fnprof] attached to guest main thread tid %u", (unsigned)prof_main_tid);
+        }
     }
     return fnp_is_main;
 }
@@ -157,14 +167,17 @@ void fnprof_init(void) {
     uint64_t dt = t1 - t0, dn = n1 - n0;
     fnp_hz = dt && dn ? dt * 1000000000ull / dn : 1000000000ull;
     fnp_ready = 1;
+    const char *t = cfg_get("XC3_FNPROF_THREAD");
+    if (t && *t) fnp_target = (uint32_t)strtoul(t, NULL, 0);
     g_fnprof = 1;
-    rt_log("[fnprof] on: main-thread guest self-time per function, %.1f MHz counter (XC3_FNPROF)",
-           (double)fnp_hz / 1e6);
+    rt_log("[fnprof] on: %s guest self-time per function, %.1f MHz counter (XC3_FNPROF)",
+           fnp_target ? "worker-thread" : "main-thread", (double)fnp_hz / 1e6);
+    if (fnp_target) rt_log("[fnprof] target guest thread %#x (XC3_FNPROF_THREAD)", (unsigned)fnp_target);
 }
 
 void fnprof_pause(int kind, uint32_t imm) {
     (void)kind;   // 只为 SVC 调用；host 调用走 fnprof_host_enter
-    if (!fnp_main()) return;
+    if (!fnp_on()) return;
     if (fnp_svc_depth++ != 0) return;   // SVC 内部再进 SVC：外层已经计时
     uint64_t now = fnp_now();
     fnp_svc_saved = fnp_last_fn;        // 进入 SVC 前正在执行的 Guest 函数
@@ -178,7 +191,7 @@ void fnprof_pause(int kind, uint32_t imm) {
 
 void fnprof_resume(int kind) {
     (void)kind;
-    if (!fnp_main()) return;
+    if (!fnp_on()) return;
     if (fnp_svc_depth <= 0) return;
     if (--fnp_svc_depth != 0) return;
     uint64_t now = fnp_now();
@@ -197,7 +210,7 @@ void fnprof_resume(int kind) {
 }
 
 void fnprof_host_enter(const char *name) {
-    if (!fnp_main()) return;
+    if (!fnp_on()) return;
     if (fnp_host_depth++ != 0) return;   // 嵌套 host 调用：外层已经计时
     uint64_t now = fnp_now();
     fnp_host_saved = fnp_last_fn;
@@ -208,7 +221,7 @@ void fnprof_host_enter(const char *name) {
 }
 
 void fnprof_host_leave(void) {
-    if (!fnp_main()) return;
+    if (!fnp_on()) return;
     if (fnp_host_depth <= 0) return;
     if (--fnp_host_depth != 0) return;
     uint64_t now = fnp_now();
@@ -224,7 +237,7 @@ void fnprof_host_leave(void) {
 void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) {
     (void)x0;
     if (__builtin_expect(__atomic_load_n(&fnp_busy, __ATOMIC_RELAXED), 0)) return;
-    if (!fnp_main()) return;   // 只统计 Guest 主线程 0x1001
+    if (!fnp_on()) return;   // 只统计选中的线程（默认 Guest 主线程 0x1001）
     uint64_t now = fnp_now();
     fnp_flush(now);
     FnpSlot *s = fnp_slot(addr, 1);
@@ -289,17 +302,20 @@ void fnprof_report(uint64_t frame, uint64_t span_ns) {
     double total_ms = (double)total * 1e3 / (double)fnp_hz;
     double svc_ms = (double)svc_total * 1e3 / (double)fnp_hz;
     double host_ms = (double)fnp_host_ticks * 1e3 / (double)fnp_hz;
-    rt_log("[fnprof] frame %llu: main window %.1f ms: guest %.1f ms (%.1f%%), SVC %.1f ms (%llu calls), host %.1f ms",
-           (unsigned long long)frame, span_ms, total_ms, span_ms > 0 ? 100.0 * total_ms / span_ms : 0.0, svc_ms,
+    char who[40];
+    if (fnp_target) snprintf(who, sizeof who, "thread %#x", (unsigned)fnp_target);
+    else snprintf(who, sizeof who, "main");
+    rt_log("[fnprof] frame %llu: %s window %.1f ms: guest %.1f ms (%.1f%%), SVC %.1f ms (%llu calls), host %.1f ms",
+           (unsigned long long)frame, who, span_ms, total_ms, span_ms > 0 ? 100.0 * total_ms / span_ms : 0.0, svc_ms,
            (unsigned long long)svc_calls, host_ms);
     for (int k = 0; k < SVC_TOP && stop[k].ticks; k++)
         rt_log("  svc %#04x: %.1f ms, %llu calls", stop[k].imm, (double)stop[k].ticks * 1e3 / (double)fnp_hz,
                (unsigned long long)stop[k].calls);
-    // 诊断：主线程如果在报告时刻仍在一个 host 调用里，把函数名和已经持续的时间打出来。
-    // 这能直接抓住“某个宿主调用整帧/整段都不返回”导致 SVC 计时看起来为 0 的情况。
+    // 诊断：目标线程如果在报告时刻仍在一个 host 调用里，把函数名和已经持续的时间打出来。
+    // 这能直接抓住“某个宿主调用整帧/整段都不返回”的情况（主线程的 nnMain 观察者就是一例）。
     const char *host_open = __atomic_load_n(&fnp_open_host_name, __ATOMIC_RELAXED);
     if (host_open)
-        rt_log("  host call still open on main: %.1f ms in %s",
+        rt_log("  host call still open on %s: %.1f ms in %s", who,
                (double)(kern_now_ns() - fnp_open_host_t0) / 1e6, host_open);
     for (int k = 0; k < TOPN && top[k].addr; k++) {
         char d[128], c[160];
