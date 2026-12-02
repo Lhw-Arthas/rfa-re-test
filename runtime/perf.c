@@ -7,6 +7,7 @@
 
 #include "cfg.h"
 #include "flight.h"
+#include "fnprof.h"
 #include "gfx.h"
 #include "host.h"
 #include "perfmon.h"
@@ -332,6 +333,15 @@ void perf_present(uint64_t frame) {
     prof_render_tid = plat_thread_id();
     if (rt_trace & RT_TRACE_SCHED) kern_sched_report(frame);
     uint64_t now = kern_now_ns(), d = last ? now - last : 0;
+    // 《健身环大冒险》适配：XC3_FNPROF —— 每 60 个 Present 汇总一次主线程 Guest 函数
+    // 自耗时；不依赖 XC3_TRACE=perf（正常游玩 g_fnprof=0，这里只多一次整数比较）。
+    if (__builtin_expect(g_fnprof != 0, 0)) {
+        static uint64_t fnp_win_start;
+        if (frame % 60 == 0) {
+            if (fnp_win_start) fnprof_report(frame, now - fnp_win_start);
+            fnp_win_start = now;
+        }
+    }
     prof_sampler_frame(frame, now, last ? d : 0);
     uint64_t rep = ft_frame(frame, now, d);   // d is 0 on the first present: it only starts the period
     ab_b += rt_ab();

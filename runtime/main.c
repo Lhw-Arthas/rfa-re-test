@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "fnprof.h"
 #include "host.h"
 #include "platform/platform.h"
 #ifdef _WIN32
@@ -155,8 +156,9 @@ static RtConfig cfg;
 const RtConfig *rt_config(void) { return &cfg; }
 
 // ---- runtime services the generated code calls (cpu.h)
+// 《健身环大冒险》适配：FN_ENTER 的开关。默认 0（生成代码里只剩一条可预测分支）；
+// XC3_FNPROF=1 时由 runtime/fnprof.c 的 fnprof_init 打开，并实现 fnprof_hit 的统计。
 volatile int g_fnprof = 0;
-void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) { (void)addr, (void)lr, (void)x0; }
 
 void rt_brk(Cpu *c, uint32_t imm, uint64_t pc) {
     char at[128], lr[128];
@@ -647,6 +649,7 @@ int main(int argc, char **argv) {
 #endif
     parse_trace();
     prof_start();
+    fnprof_init();   // 《健身环大冒险》适配：XC3_FNPROF 的主线程 Guest 函数自耗时统计
     // Timed guest waits (kernel.c block_inner) sleep in whole milliseconds; at the default 15.6 ms tick a 1 ms wait
     // costs a full tick. XC3_TIMER_1MS=0 keeps the default for comparison.
     if (cfg_bool("XC3_TIMER_1MS")) plat_timer_1ms();

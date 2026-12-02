@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "fs.h"
+#include "fnprof.h"
 #include "host.h"
 #include "kernel.h"
 #include "vk.h"
@@ -148,6 +149,9 @@ static void get_info(Cpu *c, uint64_t pc) {
 static void svc_body(Cpu *c, uint32_t imm, uint64_t pc);
 
 void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
+    // 《健身环大冒险》适配：XC3_FNPROF 开启时，SVC 里的等待/阻塞不应算进上一个 Guest
+    // 函数的自耗时（fnprof_pause 只清本线程的 TLS，正常游玩 g_fnprof=0 时不执行）。
+    if (__builtin_expect(g_fnprof != 0, 0)) fnprof_pause();
     // 《健身环大冒险》perf 归因：给“最外层 SVC”计时，归入 PERF_OCC_OS。SVC 里的阻塞等待
     // （WaitSynchronization、SleepThread、互斥量/条件变量等）都发生在 svc_body 内，因此一并计入；
     // 嵌套 SVC（host_depth 非 0）属于外层 host 调用的一部分，不重复计。正常游玩 rt_trace 没有
