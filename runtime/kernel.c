@@ -1768,20 +1768,38 @@ void kern_excl_spin_wait(Cpu *c, uint64_t addr, uint64_t val) {
         exw_ho = 0;
     }
     uint64_t held = now - exw_since;
-    if (held >= 1000000000ull && now - exw_log >= 1000000000ull) {
-        exw_log = now;
-        char pc_s[128] = "-";
-        char own_s[160] = "no owner note (never written as 1 by stx)";
-        uint64_t owner = 0, opc = 0;
-        if (excl_note_lookup(addr, &owner, &opc)) {
-            snprintf(own_s, sizeof own_s, "last owner=%#llx pc=%s", (unsigned long long)owner,
-                     ldr_describe(opc, pc_s, sizeof pc_s));
+    // 《健身环大冒险》适配：孤儿 WAITERS_BIT (0x80000000) 自旋死锁自愈。
+    // 当锁字仅剩最高位 0x80000000（无任何持有者句柄）且连续 LDXR 自旋超过 1 ms 时，
+    // 检查内核 W_LOCK 队列是否已无该地址的等待者；若无等待者，说明是残留的孤儿状态位，
+    // 用 CAS 0x80000000 -> 0 清除，打破 100~300ms 的假死自旋。
+    if (val == (uint64_t)WAITERS_BIT && held >= 1000000ull && plat_mem_readable(addr, 4)) {
+        lock();
+        int has_lock_waiter = 0;
+        for (RtThread *w = g_wait; w; w = w->next) {
+            if (w->wkind == W_LOCK && w->waddr == addr) {
+                has_lock_waiter = 1;
+                break;
+            }
         }
-        char site_s[128] = "-";
-        ldr_describe(c->ex_spin_pc, site_s, sizeof site_s);
-        rt_log("[HLE_WARN] kernel: guest spin stuck %.1f s at %#llx value=%#llx (thread %#x p%d, %llu passes, "
-               "site=%s); %s", (double)held / 1e9, (unsigned long long)addr, (unsigned long long)val, t->handle,
-               t->prio, (unsigned long long)c->ex_spin_n, site_s, own_s);
+        int cleared = 0;
+        if (!has_lock_waiter) {
+            uint32_t exp = WAITERS_BIT;
+            cleared = __atomic_compare_exchange_n((uint32_t *)(uintptr_t)addr, &exp, 0u, 0,
+                                                  __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+        }
+        unlock();
+        if (cleared) {
+            static volatile int32_t orphan_logs;
+            if (plat_xadd32(&orphan_logs, 1) < 16) {
+                char site_s[128] = "-";
+                ldr_describe(c->ex_spin_pc, site_s, sizeof site_s);
+                rt_log("[HLE_WARN] kernel: cleared orphan WAITERS_BIT (0x80000000 -> 0) at %#llx after %.2f ms "
+                       "spin (thread %#x, site=%s)", (unsigned long long)addr, (double)held / 1e6,
+                       t->handle, site_s);
+            }
+            exw_addr = 0;
+            return;
+        }
     }
     // 没有核心等待者时不让出：短时间的锁竞争不应该付出宿主调度开销。
     if (!__atomic_load_n(&g_core_wait, __ATOMIC_RELAXED)) return;
