@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import struct
 import sys
-import oead
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'recomp'))
 from nso import Nso  # noqa: E402
@@ -14,7 +13,6 @@ CONTROL_MAGIC = b'\x34\x12\x76\x98'
 CODE_MAGICS = (bytes.fromhex('78563412'), bytes.fromhex('79563412'))
 SPH_STAGES = {1: 'vs', 4: 'gs', 5: 'ps'}
 
-# RFA 全部包含着色器的目标路径（精确匹配 index.json）
 TARGET_ROMFS_PATHS = {
     'Shader/Billy_Proc.Nin_NX_NVN.release.szs',
     'Shader/apkg.Nin_NX_NVN.release.szs',
@@ -27,6 +25,73 @@ TARGET_ROMFS_PATHS = {
     'System/Font/nvn_font_shader_jis1_mipmap.bin',
     'System/PrimitiveRenderer/primitive_drawer_nvn_shader.bin',
 }
+
+
+def yaz0_decompress(data: bytes) -> bytes:
+    """纯 Python 实现任天堂 Yaz0 解压（零外部依赖）"""
+    if data[:4] != b'Yaz0':
+        return data
+    uncompressed_size = struct.unpack_from('>I', data, 4)[0]
+    out = bytearray(uncompressed_size)
+    src = 16
+    dst = 0
+    code_byte = 0
+    valid_bits = 0
+    n = len(data)
+    while dst < uncompressed_size and src < n:
+        if valid_bits == 0:
+            code_byte = data[src]
+            src += 1
+            valid_bits = 8
+        if code_byte & 0x80:
+            out[dst] = data[src]
+            dst += 1
+            src += 1
+        else:
+            b1 = data[src]
+            b2 = data[src + 1]
+            src += 2
+            dist = ((b1 & 0x0F) << 8) | b2
+            copy_src = dst - (dist + 1)
+            num_bytes = b1 >> 4
+            if num_bytes == 0:
+                num_bytes = data[src] + 0x12
+                src += 1
+            else:
+                num_bytes += 2
+            for _ in range(num_bytes):
+                if dst < uncompressed_size:
+                    out[dst] = out[copy_src]
+                    dst += 1
+                    copy_src += 1
+        code_byte <<= 1
+        valid_bits -= 1
+    return bytes(out)
+
+
+def parse_sarc(data: bytes):
+    """纯 Python 解析任天堂 SARC 归档（零外部依赖）"""
+    if data[:4] != b'SARC':
+        return
+    bom = struct.unpack_from('<H', data, 6)[0]
+    endian = '<' if bom == 0xFEFF else '>'
+    data_offset = struct.unpack_from(endian + 'I', data, 0x0C)[0]
+    sfat_offset = 0x14
+    node_count = struct.unpack_from(endian + 'H', data, sfat_offset + 6)[0]
+    sfnt_offset = sfat_offset + 0x0C + node_count * 0x10
+    str_base = sfnt_offset + 8
+    for i in range(node_count):
+        entry_off = sfat_offset + 0x0C + i * 0x10
+        name_flags, start_off, end_off = struct.unpack_from(
+            endian + 'III', data, entry_off + 4
+        )
+        if name_flags & 0x01000000:
+            str_off = str_base + (name_flags & 0x00FFFFFF) * 4
+            str_end = data.find(b'\0', str_off)
+            name = data[str_off:str_end].decode('utf-8', errors='replace')
+        else:
+            name = f'file_{i:04d}.bin'
+        yield name, data[data_offset + start_off : data_offset + end_off]
 
 
 def stage_of(code):
@@ -83,27 +148,17 @@ def extract_nvn_pairs(data: bytes):
                 yield found
 
 
-def decompress_if_needed(raw_data: bytes) -> bytes:
-    if raw_data[:4] == b'Yaz0':
-        return bytes(oead.yaz0.decompress(raw_data))
-    return raw_data
-
-
 def scan_archive_bytes(raw_data: bytes, source_prefix: str):
-    data = decompress_if_needed(raw_data)
+    data = yaz0_decompress(raw_data)
     if data[:4] == b'SARC':
-        sarc = oead.Sarc(data)
-        for f in sarc.get_files():
-            yield from scan_archive_bytes(
-                bytes(f.data), f'{source_prefix}/{f.name}'
-            )
+        for name, file_data in parse_sarc(data):
+            yield from scan_archive_bytes(file_data, f'{source_prefix}/{name}')
     else:
         for key, stage, control, code in extract_nvn_pairs(data):
             yield source_prefix, key, stage, control, code
 
 
 def iter_target_files(root: Path):
-    """同时兼容 romfs.bin+index.json 模式以及直接解包后的目录模式"""
     index_path = root / 'romfs' / 'index.json'
     bin_path = root / 'romfs' / 'romfs.bin'
     if index_path.is_file() and bin_path.is_file():
@@ -132,7 +187,6 @@ def main_shaders(root: Path):
 
 def inventory(root, progress=None, workers=None):
     shaders = {}
-    # 1. 提取 exefs/main 中的启动着色器
     for key, stage, control, code in main_shaders(root):
         shaders.setdefault(
             key,
@@ -146,7 +200,6 @@ def inventory(root, progress=None, workers=None):
             ),
         )
 
-    # 2. 提取 RomFS 中全部 10 个核心着色器资源
     for rel_path, raw_bytes in iter_target_files(root):
         is_startup = rel_path.startswith('Shader/') or rel_path.startswith('System/')
         for src, key, stage, control, code in scan_archive_bytes(
@@ -185,3 +238,4 @@ def main():
 
 if __name__ == '__main__':
     sys.exit(main())
+    
