@@ -1167,12 +1167,15 @@ size_t plat_system_user_name(char *out, size_t cap) {
 // SID 转 "S-1-5-21-..." 字符串。不依赖 sddl.h 的 ConvertSidToStringSidW：
 // 发布包里的 llvm-mingw 头文件并不总是齐全，这里只用 winnt.h 的 SID 访问器。
 static int sid_to_string(PSID sid, wchar_t *out, size_t cap) {
-    if (!sid || !IsValidSid(sid) || cap < 16) return 0;
-    PSID_IDENTIFIER_AUTHORITY ia = GetSidIdentifierAuthority(sid);
-    DWORD nsub = *GetSidSubAuthorityCount(sid);
-    int used = swprintf(out, cap, L"S-%u-", (unsigned)GetSidRevision(sid));
+    if (!sid || cap < 16) return 0;
+    // 直接读 SID 的公开布局，不调用 GetSidRevision 等函数：发布包的 llvm-mingw
+    // 头文件没有声明该函数，但 SID 结构体本身由 winnt.h 提供。
+    const SID *s = (const SID *)sid;
+    unsigned nsub = s->SubAuthorityCount;
+    if (nsub > 15) return 0;   // SID 最多 15 个子权限
+    int used = swprintf(out, cap, L"S-%u-", (unsigned)s->Revision);
     if (used < 0 || (size_t)used >= cap) return 0;
-    const BYTE *v = ia->Value;
+    const BYTE *v = s->IdentifierAuthority.Value;
     if (!v[0] && !v[1] && !v[2] && !v[3] && !v[4]) {
         used += swprintf(out + used, cap - (size_t)used, L"%u", (unsigned)v[5]);
     } else {
@@ -1181,9 +1184,9 @@ static int sid_to_string(PSID sid, wchar_t *out, size_t cap) {
         used += swprintf(out + used, cap - (size_t)used, L"0x%llx", a);
     }
     if (used < 0 || (size_t)used >= cap) return 0;
-    for (DWORD i = 0; i < nsub && used > 0 && (size_t)used < cap; i++) {
+    for (unsigned i = 0; i < nsub && used > 0 && (size_t)used < cap; i++) {
         used += swprintf(out + used, cap - (size_t)used, L"-%lu",
-                         (unsigned long)*GetSidSubAuthority(sid, i));
+                         (unsigned long)s->SubAuthority[i]);
     }
     return used > 0 && (size_t)used < cap;
 }
