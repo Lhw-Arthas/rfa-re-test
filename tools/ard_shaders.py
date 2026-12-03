@@ -187,8 +187,6 @@ def extract_nvn_pairs(data: bytes):
         yield from bnsh_results
         return
 
-    # 针对 BAHS (.sharcb) 与 main 可执行文件中的裸 NVN 着色器：
-    # 图形阶段 (CODE_MAGICS[0]) 与 CONTROL_MAGIC 严格 1:1 按顺序配对
     n = len(data)
     all_controls = []
     for c in marks(data, CONTROL_MAGIC):
@@ -200,6 +198,16 @@ def extract_nvn_pairs(data: bytes):
             all_controls.append((c, size, length))
 
     gfx_codes = list(marks(data, CODE_MAGICS[0]))
+    all_codes = sorted(gfx_codes + list(marks(data, CODE_MAGICS[1])))
+
+    # 1. 若控制块数量与全部代码块（含 CS）或图形代码块数量一致，直接按顺序 1:1 配对
+    if all_controls and len(all_controls) == len(all_codes):
+        for (c, size, length), pos in zip(all_controls, all_codes):
+            if pos + length <= n:
+                res = make_shader(data, c, data[pos : pos + length])
+                if res:
+                    yield res
+        return
 
     if all_controls and len(all_controls) == len(gfx_codes):
         for (c, size, length), pos in zip(all_controls, gfx_codes):
@@ -209,8 +217,7 @@ def extract_nvn_pairs(data: bytes):
                     yield res
         return
 
-    # 兜底：包含 Compute Shader 时双指针顺次配对
-    all_codes = sorted(gfx_codes + list(marks(data, CODE_MAGICS[1])))
+    # 2. 双指针顺次消耗配对（放宽对齐间隙至 0x800）
     code_idx = 0
     num_codes = len(all_codes)
     for c, size, length in all_controls:
@@ -219,11 +226,11 @@ def extract_nvn_pairs(data: bytes):
             next_pos = all_codes[code_idx + 1] if code_idx + 1 < num_codes else n
             span = next_pos - pos
             code_idx += 1
-            if 0 <= (span - length) <= 0x100 and pos + length <= n:
+            if 0 <= (span - length) <= 0x800 and pos + length <= n:
                 res = make_shader(data, c, data[pos : pos + length])
                 if res:
                     yield res
-                break
+                break                
 
 
 def scan_archive_bytes(raw_data: bytes, source_prefix: str):
