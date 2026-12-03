@@ -18,11 +18,13 @@
 #include "backends/imgui_impl_vulkan.h"
 
 #include "account.h"
-#include "platform/platform.h"
 #include "ui/account_ui.h"
 #include "ui/menu.h"
 
 extern "C" {
+// platform.h 是纯 C 头文件；从 C++ 包含时必须放在 extern "C" 里，否则
+// plat_* 会被当成 C++ 函数声明，和 platform/win32.c 的定义对不上（链接错误）。
+#include "platform/platform.h"
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void vk_queue_lock(void);
 void vk_queue_unlock(void);
