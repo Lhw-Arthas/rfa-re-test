@@ -42,22 +42,7 @@ static class SwshXlate
         public SetBindingPair CreateImageBinding(int count, bool isBuffer) { int b = _binding; _binding += count; return new(0, b); }
         public SetBindingPair CreateStorageBufferBinding(int index) => new(0, _binding++);
         public SetBindingPair CreateTextureBinding(int count, bool isBuffer) { int b = _binding; _binding += count; return new(0, b); }
-        public ReadOnlySpan<ulong> GetCode(ulong address, int minimumSize)
-        {
-            int off = (int)address;
-            if (off < 0 || off >= _code.Length)
-            {
-                return new ulong[Math.Max(1, (minimumSize + 7) / 8)];
-            }
-            int avail = _code.Length - off;
-            if (avail < minimumSize)
-            {
-                byte[] padded = new byte[Math.Max(minimumSize, 8)];
-                Buffer.BlockCopy(_code, off, padded, 0, avail);
-                return MemoryMarshal.Cast<byte, ulong>(padded);
-            }
-            return MemoryMarshal.Cast<byte, ulong>(new ReadOnlySpan<byte>(_code).Slice(off, avail & ~7));
-        }
+        public ReadOnlySpan<ulong> GetCode(ulong address, int minimumSize) => MemoryMarshal.Cast<byte, ulong>(new ReadOnlySpan<byte>(_code)[(int)address..]);
         public int QuerySamplerArrayLengthFromPool() => 32;
         public int QueryTextureArrayLengthFromBuffer(int slot) => 32;
         public int QueryTextureArrayLengthFromPool() => 32;
@@ -102,8 +87,8 @@ static class SwshXlate
         public GpuGraphicsState QueryGraphicsState()
         {
             Array32<AttributeType> attr = default; Array8<AttributeType> fout = default;
-                        if (_job["attr"] is JsonObject a) foreach (var kv in a) if (int.TryParse(kv.Key, out int k) && (uint)k < 32) attr[k] = Attr((string)kv.Value);
-            if (_job["fout"] is JsonObject f) foreach (var kv in f) if (int.TryParse(kv.Key, out int k) && (uint)k < 8) fout[k] = Attr((string)kv.Value);
+            if (_job["attr"] is JsonObject a) foreach (var kv in a) attr[int.Parse(kv.Key)] = Attr((string)kv.Value);
+            if (_job["fout"] is JsonObject f) foreach (var kv in f) fout[int.Parse(kv.Key)] = Attr((string)kv.Value);
             // Vulkan: VK_EXT_depth_clip_control handles NEAR_IS_MINUS_W, so the shader is never rewritten ("depth_minus_w" in a job is ignored).
             const bool depthMinusW = false;
             // "early_fragment_tests": the fragment shader's NVN control byte +0x718 (the driver's early-Z-force, Ryujinx's

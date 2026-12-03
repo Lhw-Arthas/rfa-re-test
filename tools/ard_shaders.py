@@ -139,8 +139,8 @@ def extract_nvn_pairs(data: bytes):
                 matched_len = length
                 break
 
-        if matched_c is None and i < len(all_controls):
-            matched_c, matched_len = all_controls[i]
+        # if matched_c is None and i < len(all_controls):
+        #     matched_c, matched_len = all_controls[i]
 
         if matched_c is not None and pos + matched_len <= len(data):
             found = shader(data, matched_c, data[pos : pos + matched_len])
