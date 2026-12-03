@@ -58,6 +58,21 @@ static uint64_t g_del_uid[2];
 static char g_del_name[ACCOUNT_NAME_CAP];
 static bool g_del_save;
 
+// 游戏内“新建用户”：ShowUserCreator 在 Guest 线程阻塞，Present 线程画创建面板。
+static std::atomic<int> g_game_create{0};
+static PlatMutex g_creator_lock = PLAT_MUTEX_INIT;
+static PlatCond g_creator_cv = PLAT_COND_INIT;
+static int g_creator_done, g_creator_result;
+static void creator_finish(int created);
+
+// 导入图片：文件选择框与 WIC 解码放到独立线程，Present 线程继续绘制。
+// 直接在 Present 线程弹模态框会让游戏停帧数秒，并触发 vk timeline 校验崩溃。
+enum { IMPORT_IDLE, IMPORT_RUNNING, IMPORT_READY, IMPORT_FAILED, IMPORT_CANCELLED };
+static PlatMutex g_import_lock = PLAT_MUTEX_INIT;
+static int g_import_state;
+static uint8_t *g_import_rgba;
+static int g_import_w, g_import_h;
+
 static char g_last_font_name[ACCOUNT_NAME_CAP];
 
 // ---- Vulkan 纹理缓存 -------------------------------------------------------
@@ -396,14 +411,18 @@ extern "C" int account_ui_active(void) { return g_active.load(std::memory_order_
 extern "C" int account_ui_blocking(void) { return g_blocking.load(std::memory_order_acquire); }
 
 extern "C" void account_ui_require_creation(void) {
+    g_game_create.store(0, std::memory_order_release);
     g_active.store(1, std::memory_order_release);
     g_blocking.store(1, std::memory_order_release);
     g_force_create.store(1, std::memory_order_release);
     g_focus_panel = 1;
+    g_mode = MODE_LIST;
+    g_form_ready = 0;
     menu_account_open();
 }
 
 extern "C" void account_ui_open(void) {
+    g_game_create.store(0, std::memory_order_release);
     g_active.store(1, std::memory_order_release);
     g_blocking.store(0, std::memory_order_release);
     g_force_create.store(0, std::memory_order_release);
@@ -415,6 +434,11 @@ extern "C" void account_ui_open(void) {
 
 extern "C" void account_ui_close(void) {
     if (g_blocking.load(std::memory_order_acquire)) return;   // 首次启动必须建完用户
+    if (g_game_create.load(std::memory_order_acquire)) {
+        // 游戏内“新建用户”：关闭等同于取消，必须唤醒阻塞的 Guest 线程。
+        creator_finish(0);
+        return;
+    }
     g_active.store(0, std::memory_order_release);
     g_mode = MODE_LIST;
     g_form_ready = 0;
@@ -433,6 +457,90 @@ static void draft_clear(void) {
     g_draft_w = g_draft_h = 0;
     g_draft_ver++;
     tex_clear(2);
+}
+
+// ---- 异步导入图片 ----------------------------------------------------------
+// 文件选择框是模态 Win32 对话框。若在 Present 线程调用，整个呈现会停住数秒，
+// 游戏侧的 nvn present 与菜单补帧会争用同一个 timeline，最终触发
+// “present of frame N signalled X, queued as Y”。所以对话框与 WIC 解码都在
+// 独立线程完成，Present 线程只在下一次布局时取结果。
+static void import_thread(void *arg) {
+    (void)arg;
+    char path[1024];
+    int picked = plat_open_image_dialog(path, sizeof path);
+    uint8_t *src = NULL;
+    int sw = 0, sh = 0;
+    uint8_t *sq = NULL;
+    int w = 0, h = 0;
+    int ok = 0;
+    if (picked && plat_image_load_rgba(path, &src, &sw, &sh))
+        ok = account_image_square_rgba(src, sw, sh, &sq, &w, &h);
+    free(src);
+    plat_mutex_lock(&g_import_lock);
+    if (!picked) {
+        free(sq);
+        g_import_state = IMPORT_CANCELLED;
+    } else if (!ok) {
+        free(sq);
+        g_import_state = IMPORT_FAILED;
+    } else {
+        g_import_rgba = sq;
+        g_import_w = w;
+        g_import_h = h;
+        g_import_state = IMPORT_READY;
+    }
+    plat_mutex_unlock(&g_import_lock);
+    if (ok) rt_log("[Account] avatar imported from %s", path);
+    // 对话框关闭时可能没有任何游戏帧或菜单输入；主动请求一帧来消费结果。
+    gfx_present_menu_refresh();
+}
+
+static void import_start(void) {
+    plat_mutex_lock(&g_import_lock);
+    if (g_import_state == IMPORT_RUNNING) {
+        plat_mutex_unlock(&g_import_lock);
+        return;
+    }
+    free(g_import_rgba);
+    g_import_rgba = NULL;
+    g_import_state = IMPORT_RUNNING;
+    plat_mutex_unlock(&g_import_lock);
+    if (!plat_thread_spawn(import_thread, NULL, "account image", 0)) {
+        plat_mutex_lock(&g_import_lock);
+        g_import_state = IMPORT_FAILED;
+        plat_mutex_unlock(&g_import_lock);
+    }
+    gfx_present_menu_refresh();
+}
+
+// Present 线程：取走 worker 的结果。
+static void import_poll(void) {
+    int state;
+    uint8_t *px = NULL;
+    int w = 0, h = 0;
+    plat_mutex_lock(&g_import_lock);
+    state = g_import_state;
+    if (state == IMPORT_READY || state == IMPORT_FAILED || state == IMPORT_CANCELLED) {
+        px = g_import_rgba;
+        w = g_import_w;
+        h = g_import_h;
+        g_import_rgba = NULL;
+        g_import_state = IMPORT_IDLE;
+    }
+    plat_mutex_unlock(&g_import_lock);
+    if (state == IMPORT_READY && px) {
+        free(g_draft_rgba);
+        g_draft_rgba = px;
+        g_draft_w = w;
+        g_draft_h = h;
+        g_draft_ver++;
+        tex_clear(2);
+        g_custom = 1;
+        g_avatar_touched = 1;
+        g_error[0] = 0;
+    } else if (state == IMPORT_FAILED) {
+        snprintf(g_error, sizeof g_error, "The image could not be read. Use a PNG or JPEG.");
+    }
 }
 
 static void form_begin_create(void) {
@@ -511,6 +619,49 @@ static void blocking_finish(void) {
     menu_account_close();
 }
 
+// 游戏内 ShowUserCreator：关闭面板（释放输入），再唤醒阻塞的 Guest 线程。
+static void creator_finish(int created) {
+    g_game_create.store(0, std::memory_order_release);
+    g_active.store(0, std::memory_order_release);
+    g_blocking.store(0, std::memory_order_release);
+    g_force_create.store(0, std::memory_order_release);
+    form_leave();
+    menu_account_close();
+    plat_mutex_lock(&g_creator_lock);
+    g_creator_result = created ? 1 : 0;
+    g_creator_done = 1;
+    plat_cond_broadcast(&g_creator_cv);
+    plat_mutex_unlock(&g_creator_lock);
+}
+
+static void form_cancel(void) {
+    if (g_game_create.load(std::memory_order_acquire)) creator_finish(0);
+    else form_leave();
+}
+
+extern "C" int account_ui_show_creator(void) {
+    plat_mutex_lock(&g_creator_lock);
+    g_creator_done = 0;
+    g_creator_result = 0;
+    plat_mutex_unlock(&g_creator_lock);
+
+    g_game_create.store(1, std::memory_order_release);
+    g_active.store(1, std::memory_order_release);
+    g_blocking.store(0, std::memory_order_release);   // 允许取消
+    g_force_create.store(1, std::memory_order_release);
+    g_focus_panel = 1;
+    g_mode = MODE_LIST;
+    g_form_ready = 0;
+    g_error[0] = 0;
+    menu_account_open();
+
+    plat_mutex_lock(&g_creator_lock);
+    while (!g_creator_done) plat_cond_wait(&g_creator_cv, &g_creator_lock);
+    int created = g_creator_result;
+    plat_mutex_unlock(&g_creator_lock);
+    return created;
+}
+
 static int utf8_cut(const char *s, int max_bytes) {
     int used = 0;
     while (s[used] && used < max_bytes) {
@@ -530,35 +681,6 @@ static int name_cb(ImGuiInputTextCallbackData *d) {
     return 0;
 }
 
-static void import_image(void) {
-    char path[1024];
-    if (!plat_open_image_dialog(path, sizeof path)) return;
-    uint8_t *src = NULL;
-    int sw = 0, sh = 0;
-    if (!plat_image_load_rgba(path, &src, &sw, &sh)) {
-        snprintf(g_error, sizeof g_error, "The image could not be read. Use a PNG or JPEG.");
-        return;
-    }
-    uint8_t *sq = NULL;
-    int w = 0, h = 0;
-    if (!account_image_square_rgba(src, sw, sh, &sq, &w, &h)) {
-        free(src);
-        snprintf(g_error, sizeof g_error, "The image could not be scaled.");
-        return;
-    }
-    free(src);
-    free(g_draft_rgba);
-    g_draft_rgba = sq;
-    g_draft_w = w;
-    g_draft_h = h;
-    g_draft_ver++;
-    tex_clear(2);
-    g_custom = 1;
-    g_avatar_touched = 1;
-    g_error[0] = 0;
-    rt_log("[Account] avatar imported from %s", path);
-}
-
 static void form_save(void) {
     if (g_edit) {
         int mode = ACCOUNT_AVATAR_KEEP;
@@ -575,7 +697,8 @@ static void form_save(void) {
             snprintf(g_error, sizeof g_error, "The user could not be created (8 users maximum).");
             return;
         }
-        if (g_blocking.load(std::memory_order_acquire)) blocking_finish();
+        if (g_game_create.load(std::memory_order_acquire)) creator_finish(1);
+        else if (g_blocking.load(std::memory_order_acquire)) blocking_finish();
         else form_leave();
     }
 }
@@ -641,7 +764,19 @@ static void draw_form(float scale, float footer) {
         ImGui::PopID();
         if (i % 4 != 3) ImGui::SameLine();
     }
-    if (ImGui::Button("Import PNG or JPEG...", ImVec2(0, 0))) import_image();
+    {
+        int state;
+        plat_mutex_lock(&g_import_lock);
+        state = g_import_state;
+        plat_mutex_unlock(&g_import_lock);
+        if (state == IMPORT_RUNNING) {
+            ImGui::BeginDisabled();
+            ImGui::Button("Choosing an image...", ImVec2(0, 0));
+            ImGui::EndDisabled();
+        } else if (ImGui::Button("Import PNG or JPEG...", ImVec2(0, 0))) {
+            import_start();
+        }
+    }
     if (g_custom) {
         ImGui::SameLine();
         if (ImGui::Button("Use preset color")) {
@@ -663,11 +798,11 @@ static void draw_form(float scale, float footer) {
     if (ImGui::Button(g_edit ? "Save" : "Create user", ImVec2(170 * scale, 0))) form_save();
     if (!g_blocking.load()) {
         ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(120 * scale, 0))) form_leave();
+        if (ImGui::Button("Cancel", ImVec2(120 * scale, 0))) form_cancel();
     }
     if (!g_blocking.load() && !ImGui::GetIO().WantTextInput &&
         (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))
-        form_leave();
+        form_cancel();
     ImGui::SameLine();
     ImGui::TextDisabled("D-pad + A selects; the keyboard types the name.");
 }
@@ -831,6 +966,7 @@ extern "C" void account_ui_layout(uint32_t w, uint32_t h, float scale, const Men
     }
     tex_flush_stale();
     if (g_force_create.exchange(0, std::memory_order_acq_rel) && g_mode != MODE_FORM) form_begin_create();
+    if (g_mode == MODE_FORM) import_poll();
 
     ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2((float)w, (float)h),
                                                   IM_COL32(0, 0, 0, 150));

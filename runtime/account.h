@@ -91,6 +91,9 @@ int account_store_uid_from_text(const char *text, uint64_t out[2]);         // �
 // ---- 账号面板（ui/account_ui.cpp） ---------------------------------------
 // 首次启动没有用户时由 load_uid() 调用：强制打开独立的账号面板并进入创建视图。
 void account_ui_require_creation(void);
+// 游戏内“新建用户”（_ZN2nn7account15ShowUserCreatorEv）使用：打开创建视图并阻塞
+// 调用线程，直到用户创建成功（1）或取消（0）。界面仍由 Present 线程绘制。
+int account_ui_show_creator(void);
 int account_ui_active(void);
 int account_ui_blocking(void);
 void account_ui_open(void);    // F1 设置菜单的“账号管理”按钮

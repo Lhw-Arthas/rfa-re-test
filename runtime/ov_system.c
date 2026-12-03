@@ -833,6 +833,21 @@ static void ov_last_user(Cpu *c) {
     ret_x(c, 0);
 }
 
+// Result ShowUserCreator()：游戏内“新建用户”入口。SDK 客户端会打开系统账号创建 Applet；
+// 本运行时改为打开宿主账号面板的创建视图，并阻塞调用线程直到创建或取消。
+// 取消返回 0x27C：游戏 wrapper（main 的 ShowUserCreator 调用点）把低 22 位为 0x27C
+// 视为普通取消，其余非零结果会走断言/错误路径，这正是之前 NN_ABORT 的原因。
+#define ACCOUNT_R_SHOW_USER_CREATOR_CANCELLED 0x27cu
+static void ov_show_user_creator(Cpu *c) {
+    rt_log("[HLE_INFO] nn::account::ShowUserCreator: opening the host account panel");
+    // 等用户操作期间把虚拟核心让给其它 Guest 线程（渲染/作业线程），否则选择界面会停住。
+    int away = kern_core_away();
+    int created = account_ui_show_creator();
+    kern_core_back(&away);
+    rt_log("[HLE_INFO] nn::account::ShowUserCreator -> %s", created ? "created" : "cancelled");
+    ret_x(c, created ? 0 : ACCOUNT_R_SHOW_USER_CREATOR_CANCELLED);
+}
+
 // Result ShowUserSelector(Uid *out)：没有系统账号选择 Applet，直接返回当前活跃用户。
 // 游戏真正的“选择以哪个用户游玩”用的是 ListQualifiedUsers/OpenUser；这个接口只作为
 // SDK 客户端调用时的安全兜底，避免它掉进需要内部服务对象的 SDK 实现而崩溃。
@@ -1582,6 +1597,8 @@ HOST_OVERRIDE("_ZN2nn7account17GetLastOpenedUserEPNS0_3UidE", ov_last_user);
 // 《健身环大冒险》适配：SDK 的系统账号选择 Applet 在本运行时不存在。返回活跃用户而不是
 // 落入需要内部 account 客户端对象的 SDK 实现。游戏自身的用户选择走 ListQualifiedUsers/OpenUser。
 HOST_OVERRIDE("_ZN2nn7account16ShowUserSelectorEPNS0_3UidE", ov_show_user_selector);
+// 游戏内“新建用户”：必须由宿主接管，SDK 实现是在线/系统 Applet 客户端，会 NN_ABORT。
+HOST_OVERRIDE("_ZN2nn7account15ShowUserCreatorEv", ov_show_user_creator);
 HOST_OVERRIDE("_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE", ov_no_nsa);
 // 《健身环大冒险》适配：创建存档时游戏会查询“是否有网络服务账号”。必须由宿主接管，
 // 否则 SDK 实现会解引用 Initialize stub 从未创建的服务客户端对象（实机 reading 0x1 崩溃）。
