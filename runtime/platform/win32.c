@@ -4,9 +4,6 @@
 #define _WIN32_WINNT 0x0601   // WIC 与账号图片 API（Windows 7 及以上）
 #endif
 #define COBJMACROS   // WIC 的 C 接口：用 IWICxxx_Method(obj, ...) 直接调用
-#ifndef SECURITY_WIN32
-#define SECURITY_WIN32   // GetUserNameExW / NameDisplay
-#endif
 #include <io.h>
 #include <stdio.h>
 #include <windows.h>
@@ -18,8 +15,6 @@
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <psapi.h>
-#include <sddl.h>
-#include <secur32.h>
 #include <shellapi.h>
 #include <timeapi.h>
 #include <wincodec.h>
@@ -1136,12 +1131,32 @@ static IWICImagingFactory *wic_factory(void) {
     return SUCCEEDED(hr) ? f : NULL;
 }
 
+// 发布包使用的 llvm-mingw 头文件里没有 secur32.h；GetUserNameExW 从 secur32.dll
+// 动态取，失败时退回 advapi32 的 GetUserNameW。EXTENDED_NAME_FORMAT 的 NameDisplay = 3。
+typedef BOOLEAN(WINAPI *GetUserNameExW_t)(int, LPWSTR, PULONG);
+enum { ACCOUNT_NAME_DISPLAY = 3 };
+
+static GetUserNameExW_t get_user_name_ex(void) {
+    static GetUserNameExW_t fn;
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        HMODULE lib = LoadLibraryW(L"secur32.dll");
+        if (lib) fn = (GetUserNameExW_t)(void *)GetProcAddress(lib, "GetUserNameExW");
+    }
+    return fn;
+}
+
 size_t plat_system_user_name(char *out, size_t cap) {
     if (!out || cap < 2) return 0;
     wchar_t w[256];
-    ULONG n = (ULONG)(sizeof w / sizeof *w);
-    BOOL ok = GetUserNameExW(NameDisplay, w, &n);
-    if (!ok || !w[0]) {
+    BOOL ok = FALSE;
+    GetUserNameExW_t ex = get_user_name_ex();
+    if (ex) {
+        ULONG n = (ULONG)(sizeof w / sizeof *w);
+        ok = ex(ACCOUNT_NAME_DISPLAY, w, &n) && w[0] != 0;
+    }
+    if (!ok) {
         DWORD m = (DWORD)(sizeof w / sizeof *w);
         if (!GetUserNameW(w, &m)) return 0;
     }
@@ -1149,7 +1164,31 @@ size_t plat_system_user_name(char *out, size_t cap) {
     return k > 0 ? (size_t)(k - 1) : 0;
 }
 
-// 当前进程用户的 SID 字符串（S-1-5-21-...），用于定位账号图片注册表项。
+// SID 转 "S-1-5-21-..." 字符串。不依赖 sddl.h 的 ConvertSidToStringSidW：
+// 发布包里的 llvm-mingw 头文件并不总是齐全，这里只用 winnt.h 的 SID 访问器。
+static int sid_to_string(PSID sid, wchar_t *out, size_t cap) {
+    if (!sid || !IsValidSid(sid) || cap < 16) return 0;
+    PSID_IDENTIFIER_AUTHORITY ia = GetSidIdentifierAuthority(sid);
+    DWORD nsub = *GetSidSubAuthorityCount(sid);
+    int used = swprintf(out, cap, L"S-%u-", (unsigned)GetSidRevision(sid));
+    if (used < 0 || (size_t)used >= cap) return 0;
+    const BYTE *v = ia->Value;
+    if (!v[0] && !v[1] && !v[2] && !v[3] && !v[4]) {
+        used += swprintf(out + used, cap - (size_t)used, L"%u", (unsigned)v[5]);
+    } else {
+        unsigned long long a = 0;
+        for (int i = 0; i < 6; i++) a = (a << 8) | v[i];
+        used += swprintf(out + used, cap - (size_t)used, L"0x%llx", a);
+    }
+    if (used < 0 || (size_t)used >= cap) return 0;
+    for (DWORD i = 0; i < nsub && used > 0 && (size_t)used < cap; i++) {
+        used += swprintf(out + used, cap - (size_t)used, L"-%lu",
+                         (unsigned long)*GetSidSubAuthority(sid, i));
+    }
+    return used > 0 && (size_t)used < cap;
+}
+
+// 当前进程用户的 SID 字符串，用于定位账号图片注册表项。
 static int current_user_sid(wchar_t *sid, size_t cap) {
     HANDLE tok = NULL;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return 0;
@@ -1157,15 +1196,8 @@ static int current_user_sid(wchar_t *sid, size_t cap) {
     GetTokenInformation(tok, TokenUser, NULL, 0, &len);
     TOKEN_USER *tu = len ? malloc(len) : NULL;
     int ok = 0;
-    if (tu && GetTokenInformation(tok, TokenUser, tu, len, &len)) {
-        LPWSTR s = NULL;
-        if (ConvertSidToStringSidW(tu->User.Sid, &s) && s) {
-            wcsncpy(sid, s, cap - 1);
-            sid[cap - 1] = 0;
-            LocalFree(s);
-            ok = 1;
-        }
-    }
+    if (tu && GetTokenInformation(tok, TokenUser, tu, len, &len))
+        ok = sid_to_string(tu->User.Sid, sid, cap);
     free(tu);
     CloseHandle(tok);
     return ok;
