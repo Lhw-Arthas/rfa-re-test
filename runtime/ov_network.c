@@ -133,3 +133,20 @@ static void ov_nsd_environment(Cpu *c) {
 static void ov_nsd_fail(Cpu *c) { ret_x(c, NSD_R_UNAVAILABLE); }
 HOST_OVERRIDE("_ZN2nn3nsd24GetEnvironmentIdentifierEPNS0_21EnvironmentIdentifierE", ov_nsd_environment);
 HOST_OVERRIDE("_ZN2nn3nsd9ResolveExEPNS0_4FqdnERKS1_", ov_nsd_fail);
+
+static void ov_friends_get_list(Cpu *c) {
+    int32_t *out_count = (int32_t *)arg_p(c, 0);
+    if (out_count) *out_count = 0;
+    ret_x(c, 0); // ResultSuccess: 返回 0 个好友
+}
+
+// 修复本次闪退的核心函数
+HOST_OVERRIDE("_ZN2nn7friends13GetFriendListEPiPNS0_6FriendERKNS_7account3UidEiiRKNS0_12FriendFilterE", ov_friends_get_list);
+
+// 建议一并补充的同系列查询接口（防止进入下一阶段或点击排行榜时继续崩溃）
+HOST_OVERRIDE("_ZN2nn7friends13GetFriendListEPiPNS_7account9NetworkIdERKNS2_3UidEiiRKNS0_12FriendFilterE", ov_friends_get_list);
+HOST_OVERRIDE("_ZN2nn7friends16GetFriendListIdsEPiPNS_7account9NetworkIdERKNS2_3UidEiiRKNS0_12FriendFilterE", ov_friends_get_list);
+HOST_OVERRIDE("_ZN2nn7friends23GetBlockedUserListIdsEPiPNS_7account9NetworkIdERKNS2_3UidEii", ov_friends_get_list);
+HOST_OVERRIDE("_ZN2nn7friends21EnsureFriendListAvailableERKNS_7account3UidE", ov_friends_fail);
+HOST_OVERRIDE("_ZN2nn7friends10InitializeEv", ov_ok);
+HOST_OVERRIDE("_ZN2nn7friends8FinalizeEv", ov_ok);
