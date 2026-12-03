@@ -58,7 +58,7 @@ EXTRA_PRESETS = [
 ]
 CONTROL = 0x880
 ANS_REC = 4 + 32 + 32 + 147 + 1
-PLAYED = Path('non_existent_played_file.bin.gz')
+PLAYED = ROOT / 'tools' / 'data' / 'shader-variants-rfa-1.2.0.bin.gz'
 
 
 def parse_list(text):
@@ -129,10 +129,7 @@ def main():
     t1 = time.monotonic()
     progs, recs, seen, skipped = {}, [], set(), {'not in this version': 0, 'stage': 0}
     listed = len(variants)
-    for key in sorted(shaders):
-        variants.append((key, DEFAULT))
-        for preset in EXTRA_PRESETS:
-            variants.append((key, preset))
+    variants += [(key, DEFAULT) for key in sorted(shaders)]
     for key, deps in variants:
         s = shaders.get(key)
         if not s:
@@ -188,7 +185,7 @@ def main():
     if not r.returncode:
         (out / 'seed-programs.bin').unlink()
         (out / 'seed-answers.bin').unlink()
-        # pipeline_list.install(out)   # the pipelines met in play, built by the first start's prewarm
+        pipeline_list.install(out)   # the pipelines met in play, built by the first start's prewarm
     return r.returncode
 
 

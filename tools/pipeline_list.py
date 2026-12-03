@@ -28,8 +28,8 @@ import sys
 from pathlib import Path
 
 DATA = Path(__file__).resolve().parent / 'data'
-KEYS = DATA / 'pipeline-keys-xc3-2.2.1.bin.gz'
-VARIANTS = DATA / 'shader-variants-xc3-2.2.1.bin.gz'
+KEYS = DATA / 'pipeline-keys-rfa-2.2.1.bin.gz'
+VARIANTS = DATA / 'shader-variants-rfa-1.2.0.bin.gz'
 KEYS_MAGIC, KEYS_VERSION, KEY_REC = b'XC3PKEY\0', 3, 432        # vk_pipeline.c KeysHeader, KEYS_VERSION, KeyRec
 ANS_MAGIC, ANS_VERSION, ANS_REC = b'XC3SANS\0', 1, 4 + 32 + 32 + 147 + 1   # gfx_shader.c RecHeader, ANS_VERSION, ANS_REC
 
