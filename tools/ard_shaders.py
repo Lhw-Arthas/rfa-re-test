@@ -1,9 +1,16 @@
 import hashlib
 import json
-import os
 from pathlib import Path
 import struct
 import sys
+
+try:
+    from compression import zstd as _zstd
+except Exception:
+    try:
+        import zstandard as _zstd
+    except Exception:
+        _zstd = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'recomp'))
 from nso import Nso  # noqa: E402
@@ -13,17 +20,9 @@ CONTROL_MAGIC = b'\x34\x12\x76\x98'
 CODE_MAGICS = (bytes.fromhex('78563412'), bytes.fromhex('79563412'))
 SPH_STAGES = {1: 'vs', 4: 'gs', 5: 'ps'}
 
-TARGET_ROMFS_PATHS = {
-    'Shader/Billy_Proc.Nin_NX_NVN.release.szs',
-    'Shader/apkg.Nin_NX_NVN.release.szs',
-    'Effect/Static.Nin_NX_NVN.szs',
-    'System/Agl/agl_resource.Nin_NX_NVN.release.szs',
-    'System/GSys/gsys_resource.Nin_NX_NVN.release.szs',
-    'System/Terrain/tera_resource.Nin_NX_NVN.release.szs',
-    'System/lp_resource.Nin_NX_NVN.szs',
-    'System/Font/nvn_font_shader_jis1.bin',
-    'System/Font/nvn_font_shader_jis1_mipmap.bin',
-    'System/PrimitiveRenderer/primitive_drawer_nvn_shader.bin',
+SKIP_EXTS = {
+    '.webm', '.mp4', '.bfstm', '.bwav', '.bfsar', '.bars',
+    '.txt', '.json', '.xml', '.csv', '.png', '.jpg', '.ttf', '.otf',
 }
 
 
@@ -59,103 +58,186 @@ def yaz0_decompress(data: bytes) -> bytes:
                 src += 1
             else:
                 num_bytes += 2
-            for _ in range(num_bytes):
-                if dst < uncompressed_size:
-                    out[dst] = out[copy_src]
-                    dst += 1
-                    copy_src += 1
+            end_dst = min(dst + num_bytes, uncompressed_size)
+            while dst < end_dst:
+                out[dst] = out[copy_src]
+                dst += 1
+                copy_src += 1
         code_byte <<= 1
         valid_bits -= 1
     return bytes(out)
 
 
+def decompress_any(data: bytes) -> bytes:
+    if data[:4] == b'Yaz0':
+        return yaz0_decompress(data)
+    if data[:4] == b'\x28\xb5\x2f\xfd' and _zstd is not None:
+        return _zstd.decompress(data)
+    return data
+
+
 def parse_sarc(data: bytes):
     """纯 Python 解析任天堂 SARC 归档（零外部依赖）"""
-    if data[:4] != b'SARC':
+    if data[:4] != b'SARC' or len(data) < 0x20:
         return
-    bom = struct.unpack_from('<H', data, 6)[0]
+    header_len, bom = struct.unpack_from('<HH', data, 4)
     endian = '<' if bom == 0xFEFF else '>'
     data_offset = struct.unpack_from(endian + 'I', data, 0x0C)[0]
-    sfat_offset = 0x14
-    node_count = struct.unpack_from(endian + 'H', data, sfat_offset + 6)[0]
-    sfnt_offset = sfat_offset + 0x0C + node_count * 0x10
+    sfat_offset = header_len
+    if data[sfat_offset : sfat_offset + 4] != b'SFAT':
+        return
+    sfat_header_len, node_count = struct.unpack_from(endian + 'HH', data, sfat_offset + 4)
+    sfnt_offset = sfat_offset + sfat_header_len + node_count * 0x10
+    if sfnt_offset + 8 > len(data):
+        return
     str_base = sfnt_offset + 8
     for i in range(node_count):
-        entry_off = sfat_offset + 0x0C + i * 0x10
+        entry_off = sfat_offset + sfat_header_len + i * 0x10
+        if entry_off + 16 > len(data):
+            break
         name_flags, start_off, end_off = struct.unpack_from(
             endian + 'III', data, entry_off + 4
         )
         if name_flags & 0x01000000:
             str_off = str_base + (name_flags & 0x00FFFFFF) * 4
             str_end = data.find(b'\0', str_off)
-            name = data[str_off:str_end].decode('utf-8', errors='replace')
+            name = data[str_off:str_end].decode('utf-8', errors='replace') if str_end >= 0 else f'file_{i:04d}.bin'
         else:
             name = f'file_{i:04d}.bin'
         yield name, data[data_offset + start_off : data_offset + end_off]
 
 
-def stage_of(code):
+def stage_of(code: bytes):
     if code[:4] == CODE_MAGICS[1]:
         return 'cs'
     if code[:4] != CODE_MAGICS[0] or len(code) < 0x34:
         return None
-    return SPH_STAGES.get(struct.unpack_from('<I', code, 0x30)[0] >> 10 & 0xF)
+    return SPH_STAGES.get((struct.unpack_from('<I', code, 0x30)[0] >> 10) & 0xF)
 
 
-def shader(data, c, code):
-    control = data[c : c + CONTROL].ljust(CONTROL, b'\0')
-    return hashlib.sha256(control + code).hexdigest(), stage_of(code), control, code
+def make_shader(data: bytes, ctl_off: int, code: bytes):
+    # 直接读取从 ctl_off 开始的完整 0x880 字节，与运行时 NVN 内存块完全一致
+    control = data[ctl_off : ctl_off + CONTROL].ljust(CONTROL, b'\0')
+    st = stage_of(code)
+    if not st:
+        return None
+    key = hashlib.sha256(control + code).hexdigest()
+    return key, st, control, code
 
 
-def marks(data, magic):
+def extract_bnsh_shaders(data: bytes):
+    """精确解析数据块中所有 BNSH (Binary Nintendo Shader) 容器的成对 control 与 code"""
+    n = len(data)
+    at = -1
+    while (at := data.find(b'BNSH', at + 1)) >= 0:
+        if at + 0x40 > n:
+            continue
+        bom = struct.unpack_from('<H', data, at + 0x0C)[0]
+        if bom != 0xFEFF:
+            continue
+        grsc_rel = struct.unpack_from('<H', data, at + 0x16)[0]
+        grsc = at + grsc_rel
+        if grsc + 0x30 > n or data[grsc : grsc + 4] != b'grsc':
+            continue
+        var_count = struct.unpack_from('<I', data, grsc + 0x1C)[0]
+        var_arr_rel = struct.unpack_from('<Q', data, grsc + 0x20)[0]
+        var_arr = at + var_arr_rel
+        if var_count == 0 or var_count > 100000 or var_arr + var_count * 0x40 > n:
+            continue
+
+        for v in range(var_count):
+            prog_rel = struct.unpack_from('<Q', data, var_arr + v * 0x40 + 0x10)[0]
+            prog = at + prog_rel
+            if prog == at or prog + 0x40 > n:
+                continue
+            for s_idx in range(6):
+                stage_rel = struct.unpack_from('<Q', data, prog + 0x08 + s_idx * 8)[0]
+                if not stage_rel:
+                    continue
+                st_off = at + stage_rel
+                if st_off + 0x20 > n:
+                    continue
+                ctl_rel, code_rel = struct.unpack_from('<QQ', data, st_off + 0x08)
+                code_size, ctl_size = struct.unpack_from('<II', data, st_off + 0x18)
+                ctl_off = at + ctl_rel
+                code_off = at + code_rel
+                if (
+                    ctl_rel
+                    and code_rel
+                    and 0x760 <= ctl_size <= CONTROL
+                    and code_size > 0
+                    and ctl_off + ctl_size <= n
+                    and code_off + code_size <= n
+                ):
+                    if data[ctl_off : ctl_off + 4] == CONTROL_MAGIC:
+                        res = make_shader(data, ctl_off, data[code_off : code_off + code_size])
+                        if res:
+                            yield res
+
+
+def marks(data: bytes, magic: bytes):
     at = -1
     while (at := data.find(magic, at + 1)) >= 0:
         yield at
 
 
 def extract_nvn_pairs(data: bytes):
+    bnsh_results = list(extract_bnsh_shaders(data))
+    if bnsh_results:
+        yield from bnsh_results
+        return
+
+    # 针对 BAHS (.sharcb) 与 main 可执行文件中的裸 NVN 着色器：
+    # 图形阶段 (CODE_MAGICS[0]) 与 CONTROL_MAGIC 严格 1:1 按顺序配对
+    n = len(data)
     all_controls = []
     for c in marks(data, CONTROL_MAGIC):
-        if c + 0x708 > len(data):
+        if c + 0x708 > n:
             continue
         size = struct.unpack_from('<I', data, c + 0x20)[0]
         c1, length = struct.unpack_from('<II', data, c + 0x700)
         if 0x760 <= size <= CONTROL and 0 < length and c1 <= length:
-            all_controls.append((c, length))
+            all_controls.append((c, size, length))
 
-    code_offsets = sorted(
-        list(marks(data, CODE_MAGICS[0])) + list(marks(data, CODE_MAGICS[1]))
-    )
+    gfx_codes = list(marks(data, CODE_MAGICS[0]))
 
-    for i, pos in enumerate(code_offsets):
-        next_pos = code_offsets[i + 1] if i + 1 < len(code_offsets) else len(data)
-        max_span = next_pos - pos
+    if all_controls and len(all_controls) == len(gfx_codes):
+        for (c, size, length), pos in zip(all_controls, gfx_codes):
+            if pos + length <= n:
+                res = make_shader(data, c, data[pos : pos + length])
+                if res:
+                    yield res
+        return
 
-        matched_c = None
-        matched_len = 0
-        for c, length in all_controls:
-            if 0 <= (max_span - length) <= 0x100:
-                matched_c = c
-                matched_len = length
+    # 兜底：包含 Compute Shader 时双指针顺次配对
+    all_codes = sorted(gfx_codes + list(marks(data, CODE_MAGICS[1])))
+    code_idx = 0
+    num_codes = len(all_codes)
+    for c, size, length in all_controls:
+        while code_idx < num_codes:
+            pos = all_codes[code_idx]
+            next_pos = all_codes[code_idx + 1] if code_idx + 1 < num_codes else n
+            span = next_pos - pos
+            code_idx += 1
+            if 0 <= (span - length) <= 0x100 and pos + length <= n:
+                res = make_shader(data, c, data[pos : pos + length])
+                if res:
+                    yield res
                 break
-
-        # if matched_c is None and i < len(all_controls):
-        #     matched_c, matched_len = all_controls[i]
-
-        if matched_c is not None and pos + matched_len <= len(data):
-            found = shader(data, matched_c, data[pos : pos + matched_len])
-            if found[1]:
-                yield found
 
 
 def scan_archive_bytes(raw_data: bytes, source_prefix: str):
-    data = yaz0_decompress(raw_data)
+    data = decompress_any(raw_data)
     if data[:4] == b'SARC':
         for name, file_data in parse_sarc(data):
             yield from scan_archive_bytes(file_data, f'{source_prefix}/{name}')
     else:
         for key, stage, control, code in extract_nvn_pairs(data):
             yield source_prefix, key, stage, control, code
+
+
+def should_scan(rel_path: str) -> bool:
+    return Path(rel_path).suffix.lower() not in SKIP_EXTS
 
 
 def iter_target_files(root: Path):
@@ -165,15 +247,17 @@ def iter_target_files(root: Path):
         index = json.loads(index_path.read_text(encoding='utf-8'))
         with open(bin_path, 'rb') as f:
             for row in index['files']:
-                if row['path'] in TARGET_ROMFS_PATHS:
+                if should_scan(row['path']):
                     f.seek(row['offset'])
                     yield row['path'], f.read(row['size'])
     else:
         romfs_dir = root / 'romfs'
-        for rel_path in sorted(TARGET_ROMFS_PATHS):
-            full_path = romfs_dir / rel_path
-            if full_path.is_file():
-                yield rel_path, full_path.read_bytes()
+        if romfs_dir.is_dir():
+            for full_path in sorted(romfs_dir.rglob('*')):
+                if full_path.is_file():
+                    rel_path = full_path.relative_to(romfs_dir).as_posix()
+                    if should_scan(rel_path):
+                        yield rel_path, full_path.read_bytes()
 
 
 def main_shaders(root: Path):
@@ -230,7 +314,7 @@ def main():
         by[s['source']] = by.get(s['source'], 0) + 1
     print(
         f'{len(shaders)} shaders, code'
-        f' {sum(len(s["code"]) for s in shaders.values()) >> 20} MiB, {by},'
+        f' {sum(len(s["code"]) for s in shaders.values()) >> 20} MiB, {len(by)} sources,'
         f' {problems}'
     )
     return 0

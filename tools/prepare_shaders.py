@@ -110,8 +110,12 @@ def answers(deps, stage, control):
 
 def code_hash(stage, control, code, length, c1):
     """gfx_shader.c build_code_hash."""
-    return hashlib.sha256(struct.pack('<I', stage) + control + struct.pack('<Q', length) + code[:length] +
-                          struct.pack('<I', len(c1)) + c1).digest()
+    ctl_size = struct.unpack_from('<I', control, 0x20)[0]
+    if ctl_size < 0x760 or ctl_size > CONTROL:
+        ctl_size = CONTROL
+    norm_ctl = control[:ctl_size].ljust(CONTROL, b'\0')
+    return hashlib.sha256(struct.pack('<I', stage) + norm_ctl + struct.pack('<Q', length) + code[:length] +
+                          struct.pack('<I', len(c1)) + c1).digest()    
 
 
 def main():

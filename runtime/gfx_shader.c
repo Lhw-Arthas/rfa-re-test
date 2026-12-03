@@ -1114,11 +1114,18 @@ static size_t pack_answers(uint8_t *o, const GfxShaderAnswers *a) {
 
 static int build_code_hash(int stage, const uint8_t *control, const uint8_t *code, uint64_t code_size,
                            const uint8_t *c1, uint32_t c1_len, uint8_t hash[32]) {
+    uint32_t ctl_size = CONTROL_SIZE;
+    memcpy(&ctl_size, control + 0x20, 4);
+    if (ctl_size < 0x760 || ctl_size > CONTROL_SIZE) ctl_size = CONTROL_SIZE;
+
+    uint8_t norm_ctl[CONTROL_SIZE] = {0};
+    memcpy(norm_ctl, control, ctl_size);
+
     size_t total = 4 + CONTROL_SIZE + 8 + (size_t)code_size + 4 + c1_len;
     uint8_t *buf = malloc(total), *p = buf;
     if (!buf) return 0;
     put_u32(&p, (uint32_t)stage);
-    memcpy(p, control, CONTROL_SIZE), p += CONTROL_SIZE;
+    memcpy(p, norm_ctl, CONTROL_SIZE), p += CONTROL_SIZE;
     memcpy(p, &code_size, 8), p += 8;
     memcpy(p, code, (size_t)code_size), p += code_size;
     put_u32(&p, c1_len);
