@@ -778,8 +778,8 @@ class Prepare(Step):
         layout = ctx.layout
         return fingerprint('prepare-7', ctx.keys['compile'], ctx.keys['dlc'], layout.xlate,
                            layout.xlate.with_suffix('.id'), layout.tools / 'prepare_shaders.py',
-                           layout.tools / 'ard_shaders.py', layout.tools / 'data' / 'shader-variants-xc3-2.2.1.bin.gz',
-                           layout.tools / 'pipeline_list.py', layout.tools / 'data' / 'pipeline-keys-xc3-2.2.1.bin.gz',
+                           layout.tools / 'ard_shaders.py', layout.tools / 'data' / 'shader-variants-rfa-1.2.0.bin.gz',
+                           layout.tools / 'pipeline_list.py', layout.tools / 'data' / 'pipeline-keys-rfa-2.2.1.bin.gz',
                            layout.tools / 'pack_shader_cache.py')
 
     def current(self, ctx, record):
