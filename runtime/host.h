@@ -289,9 +289,10 @@ void ipc_handle_closed(int kind, void *obj);               // CloseHandle on a K
 // ---- file system (romfs.c / fs_host.c)
 void fs_init(void);                                        // idempotent; paths from rt_config()
 
-// ---- account (ov_system.c)
-void account_uid(uint64_t out[2]);                         // the local user's nn::account::Uid {lo, hi}, persistent in
+// ---- account (ov_system.c, account.c)
+void account_uid(uint64_t out[2]);                         // the active user's nn::account::Uid {lo, hi}, persisted in
                                                            // <profile>/account.uid; fs_host.c names save data after it
+                                                           // (users.json in account.c lists every user)
 
 // ---- movies (ov_movie.c)
 void movie_tick(Cpu *c);                                   // at every present, on the presenting guest thread: hands

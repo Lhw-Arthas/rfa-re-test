@@ -40,9 +40,58 @@ static ImGuiKey key_of(WPARAM vk) {
     }
 }
 
+// WM_CHAR 的 UTF-16 码元转 UTF-8。输入法提交的中文通常以代理对形式到达，
+// 这里把高位缓存到下一消息，拼成完整码点再交给 ImGui。
+static void send_utf16(WPARAM w) {
+    static WCHAR high;
+    char out[8] = {};
+    uint32_t cp = (uint32_t)w;
+    if (high) {
+        WCHAR h = high;
+        high = 0;
+        if (cp >= 0xDC00 && cp <= 0xDFFF) {
+            cp = 0x10000 + (((uint32_t)h - 0xD800) << 10) + (cp - 0xDC00);
+        } else if (cp < 0x20) {
+            return;
+        }
+    } else if (cp >= 0xD800 && cp <= 0xDBFF) {
+        high = (WCHAR)cp;
+        return;
+    } else if (cp < 0x20 || cp == 0x7F) {
+        return;   // 控制字符已由 WM_KEYDOWN（回车、退格、方向键）处理
+    }
+    int n;
+    if (cp < 0x80) { n = 1; out[0] = (char)cp; }
+    else if (cp < 0x800) {
+        n = 2;
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        n = 3;
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+    } else {
+        n = 4;
+        out[0] = (char)(0xF0 | (cp >> 18));
+        out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[3] = (char)(0x80 | (cp & 0x3F));
+    }
+    out[n] = 0;
+    menu_event_text(out);
+}
+
 extern "C" int menu_window_msg(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *res) {
     (void)h;
     switch (m) {
+    case WM_CHAR:
+        if (menu_is_open()) {
+            send_utf16(w);
+            *res = 0;
+            return 1;   // 吃掉字符，避免 DefWindowProc 的提示音
+        }
+        return 0;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
         // bit 30: auto-repeat

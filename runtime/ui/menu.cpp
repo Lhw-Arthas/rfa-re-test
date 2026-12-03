@@ -47,6 +47,9 @@ extern const char rt_game_name[];   // the game version shown, "2.0.0" (tools/bu
 extern const char rt_port_version[];
 }
 
+#include "account.h"
+#include "ui/account_ui.h"
+
 // Roboto Medium (Apache-2.0, ui/fonts/LICENSE-Roboto.txt) with Latin and Cyrillic glyphs.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wc23-extensions"   // #embed in C++
@@ -89,7 +92,8 @@ extern "C" int menu_is_open(void) { return g_open.load(std::memory_order_relaxed
 extern "C" void menu_toggle(void) {
     // 《健身环大冒险》个人菜单显示期间，F1/Esc 不能把运行时菜单关掉：否则游戏输入
     // 会被重新放开，而游戏此时正卡在离线网页会话循环里等待我们发消息。
-    if (rfa_menu_active()) return;
+    // 独立账号面板同样由它自己的按钮关闭（首次启动更是必须建完用户），不走 F1 切换。
+    if (rfa_menu_active() || account_ui_active()) return;
     if (!g_failed_flag()) change_open(-1);   // change_open 内会请求宿主 Present（停帧时主动刷新菜单）
 }
 
@@ -98,10 +102,14 @@ extern "C" void menu_toggle(void) {
 // ui/rfa_menu.cpp 的 rfa_menu_layout 绘制。
 extern "C" void menu_game_menu_open(void) { set_open(1); }
 extern "C" void menu_game_menu_close(void) { set_open(0); }
+// 《健身环大冒险》多用户账号面板：打开同样复用菜单的输入屏蔽与 Present 补帧；
+// 面板内容由 ui/account_ui.cpp 绘制，menu_overlay_frame 会跳过设置页。
+extern "C" void menu_account_open(void) { set_open(1); }
+extern "C" void menu_account_close(void) { set_open(0); }
 
 // ---- events from the window adapter, queued while the menu is open; the present path hands them to ImGui
-enum { EV_KEY, EV_POS, EV_BUTTON, EV_WHEEL, EV_FOCUS, EV_MAX = 256 };
-struct Ev { int type, a, b; float x, y; };
+enum { EV_KEY, EV_POS, EV_BUTTON, EV_WHEEL, EV_FOCUS, EV_TEXT, EV_MAX = 256 };
+struct Ev { int type, a, b; float x, y; char text[8]; };
 static PlatMutex ev_lock = PLAT_MUTEX_INIT;
 static Ev ev_q[EV_MAX];
 static int ev_n;
@@ -118,6 +126,20 @@ static void push(Ev e) {
 }
 
 extern "C" void menu_event_key(int key, int down) { push({EV_KEY, key, down, 0, 0}); }
+// UTF-8 文本（账号面板的用户名输入框）。按码点拆成事件：一个事件最多 4 字节，
+// 避免把多字节字符截断后送进 ImGui 的输入队列。
+extern "C" void menu_event_text(const char *utf8) {
+    if (!utf8) return;
+    for (const unsigned char *p = (const unsigned char *)utf8; *p;) {
+        int n = *p < 0x80 ? 1 : (*p & 0xE0) == 0xC0 ? 2 : (*p & 0xF0) == 0xE0 ? 3 : (*p & 0xF8) == 0xF0 ? 4 : 1;
+        Ev e = {};
+        e.type = EV_TEXT;
+        for (int i = 0; i < n && p[i]; i++) e.text[i] = (char)p[i];
+        e.text[n] = 0;
+        push(e);
+        p += n;
+    }
+}
 extern "C" void menu_event_mouse_pos(float x, float y) { push({EV_POS, 0, 0, x, y}); }
 extern "C" void menu_event_mouse_button(int button, int down) { push({EV_BUTTON, button, down, 0, 0}); }
 extern "C" void menu_event_wheel(float dx, float dy) { push({EV_WHEEL, 0, 0, dx, dy}); }
@@ -138,6 +160,7 @@ static void drain_events(ImGuiIO &io) {
         case EV_BUTTON: io.AddMouseButtonEvent(e.a, e.b != 0); break;
         case EV_WHEEL: io.AddMouseWheelEvent(e.x, e.y); break;
         case EV_FOCUS: io.AddFocusEvent(e.a != 0); break;
+        case EV_TEXT: io.AddInputCharactersUTF8(e.text); break;
         }
     }
 }
@@ -234,6 +257,8 @@ static void make_context(void) {
 
 static void vk_down(void) {
     if (!g_vk_ok) return;
+    // 账号面板的纹理先释放：它们通过 ImGui 后端注册，后端销毁后再 RemoveTexture 会访问已释放的池。
+    account_ui_vk_release();
     ImGui_ImplVulkan_Shutdown();
     g_vk_ok = 0;
     g_font_scale = 0;
@@ -277,6 +302,59 @@ static const struct { const char *lang; UiTextId name; } kCjk[] = {
     {"zh-Hant", UI_MENU_LANGNAME_ZH_HANT},
 };
 
+// 只把非拉丁码点交给 CJK 字体；ASCII 仍由 Roboto 提供，避免合并字体覆盖原有字形。
+static void add_cjk_codepoints(ImFontGlyphRangesBuilder &b, const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; p && *p;) {
+        uint32_t cp;
+        int n;
+        if (*p < 0x80) { p++; continue; }
+        else if ((*p & 0xE0) == 0xC0) { cp = *p & 0x1F; n = 2; }
+        else if ((*p & 0xF0) == 0xE0) { cp = *p & 0x0F; n = 3; }
+        else if ((*p & 0xF8) == 0xF0) { cp = *p & 0x07; n = 4; }
+        else { p++; continue; }
+        const unsigned char *q = p + 1;
+        int bad = 0;
+        for (int i = 1; i < n; i++, q++) {
+            if ((*q & 0xC0) != 0x80) { bad = 1; break; }
+            cp = (cp << 6) | (*q & 0x3F);
+        }
+        p = bad ? p + 1 : q;
+        if (!bad && cp >= 0x1100 && cp <= 0xFFFF) b.AddChar((ImWchar)cp);
+    }
+}
+
+// 账号面板的用户名可能是中文/日文/韩文：在系统 CJK 字体里合并这些字符的字形，
+// 否则 InputText 与用户卡片只会显示方块。
+static const char *cjk_lang_for_text(const char *s) {
+    int kana = 0, han = 0, hangul = 0;
+    for (const unsigned char *p = (const unsigned char *)s; p && *p;) {
+        uint32_t cp;
+        int n;
+        if (*p < 0x80) { cp = *p; n = 1; }
+        else if ((*p & 0xE0) == 0xC0) { cp = *p & 0x1F; n = 2; }
+        else if ((*p & 0xF0) == 0xE0) { cp = *p & 0x0F; n = 3; }
+        else if ((*p & 0xF8) == 0xF0) { cp = *p & 0x07; n = 4; }
+        else { p++; continue; }
+        const unsigned char *q = p + 1;
+        int bad = 0;
+        for (int i = 1; i < n; i++, q++) {
+            if ((*q & 0xC0) != 0x80) { bad = 1; break; }
+            cp = (cp << 6) | (*q & 0x3F);
+        }
+        p = bad ? p + 1 : q;
+        if (cp >= 0x3040 && cp <= 0x30FF) kana = 1;
+        else if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0xF900 && cp <= 0xFAFF))
+            han = 1;
+        else if ((cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0x1100 && cp <= 0x11FF)) hangul = 1;
+    }
+    if (hangul) return "ko";
+    if (kana) return "ja";
+    return han ? "zh-Hans" : nullptr;
+}
+
+static int g_account_font_rev = -1;   // account_ui_font_revision() at the last font build
+static uint64_t g_font_rev_ns;
+
 static int fonts_up(float scale) {
     enum { N = sizeof kCjk / sizeof *kCjk };
     ImFontAtlas *fa = ImGui::GetIO().Fonts;
@@ -285,20 +363,44 @@ static int fonts_up(float scale) {
     fc.FontDataOwnedByAtlas = false;
     fa->AddFontFromMemoryTTF((void *)roboto_ttf, (int)sizeof roboto_ttf, 26.0f * scale, &fc, kRanges);
     uint8_t *data[N] = {};
+    uint64_t data_size[N] = {};
     ImVector<ImWchar> ranges[N];
-    int merged = 0;
+    int merged = 0, added_account = 0;
+    const char *extra = account_ui_font_names();
+    const char *extra_lang = cjk_lang_for_text(extra);
     for (int i = 0; i < N; i++) {
         char path[512];
         uint64_t size = 0;
         if (!plat_font_path(kCjk[i].lang, path, sizeof path) || !(data[i] = plat_file_read(path, &size))) continue;
+        data_size[i] = size;
         merged++;
         ImFontGlyphRangesBuilder b;
         b.AddText(ui_text_in("en", kCjk[i].name));
+        if (extra_lang && !strcmp(kCjk[i].lang, extra_lang)) {
+            add_cjk_codepoints(b, extra);
+            added_account = 1;
+        }
         b.BuildRanges(&ranges[i]);
         ImFontConfig mc;
         mc.MergeMode = true;
         mc.FontDataOwnedByAtlas = false;
         fa->AddFontFromMemoryTTF(data[i], (int)size, 26.0f * scale, &mc, ranges[i].Data);
+    }
+    // 系统没有首选语言的字体时，退而用第一个可用的 CJK 字体补上用户名字形。
+    if (extra && extra[0] && extra_lang && !added_account && merged) {
+        int pick = -1;
+        for (int i = 0; i < N; i++)
+            if (data[i]) { pick = i; break; }
+        if (pick >= 0) {
+            ImFontGlyphRangesBuilder eb;
+            add_cjk_codepoints(eb, extra);
+            ImVector<ImWchar> er;
+            eb.BuildRanges(&er);
+            ImFontConfig mc;
+            mc.MergeMode = true;
+            mc.FontDataOwnedByAtlas = false;
+            fa->AddFontFromMemoryTTF(data[pick], (int)data_size[pick], 26.0f * scale, &mc, er.Data);
+        }
     }
     vk_queue_lock();   // the upload submits on the queue and waits for it
     int ok = ImGui_ImplVulkan_CreateFontsTexture();
@@ -306,7 +408,8 @@ static int fonts_up(float scale) {
     fa->ClearInputData();   // the glyphs are in the texture: the font files and the pixels are not needed again
     fa->ClearTexData();
     for (uint8_t *d : data) free(d);
-    rt_log("menu: font atlas at %.1f px, language names from %d of %d system fonts", 26.0f * scale, merged, (int)N);
+    rt_log("menu: font atlas at %.1f px, language names from %d of %d system fonts, user-name glyphs %s",
+           26.0f * scale, merged, (int)N, extra_lang ? extra_lang : "none");
     g_font_scale = ok ? scale : 0;
     return ok;
 }
@@ -683,6 +786,8 @@ static void tab_menu(float scale) {
     static const UiTextId langs[] = {UI_MENU_MENU_LANG_AUTO, UI_MENU_LANGNAME_EN, UI_MENU_LANGNAME_RU,
                                      UI_MENU_LANGNAME_PT_BR};
     opt_choice("XC3_MENU_LANG", UI_MENU_MENU_LANG, langs, 4, UI_MENU_MENU_LANG_DESC);
+    // 《健身环大冒险》多用户：设置页只放一个入口，真正的账号管理是独立窗口。
+    if (opt_button("##account_manage", UI_MENU_ACCOUNT, UI_MENU_ACCOUNT_DESC)) account_ui_open();
     opt_end();
 }
 
@@ -1183,8 +1288,10 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     perf_tick(plat_now_ns(), t);
     // 《健身环大冒险》：nn::web 会话进行中时，即使 g_open 尚未置位也要绘制；
     // 布局阶段会改画 rfa_menu_layout（原生个人菜单），而不是运行时的设置页。
+    // 独立账号面板同理：首次启动时它会先于游戏任何一帧出现。
     bool game_menu = rfa_menu_active() != 0;
-    bool open = game_menu || g_open.load(std::memory_order_relaxed);
+    bool account = account_ui_active() != 0;
+    bool open = account || game_menu || g_open.load(std::memory_order_relaxed);
     if (!open) {
         if (g_save_pending) g_save_pending = opt_save_tick(1);   // closed: the last change goes to xc3.ini now
         if (g_test.at && !g_test.opened && frame >= g_test.at) {
@@ -1204,11 +1311,29 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     uint64_t t0 = plat_now_ns();
     if (!g_ctx_ok) make_context();
     float scale = menu_scale(t->height);
-    if (!vk_up(t) || (g_font_scale != scale && !fonts_up(scale))) {
+    if (!vk_up(t)) {
         rt_log("menu: Dear ImGui Vulkan back end set-up failed; the menu stays closed");
         g_failed.store(1);
         set_open(0);
         return 0;
+    }
+    // 字体图集：窗口高度变化时重建；账号面板的用户名带来新的 CJK 字形时也重建，
+    // 但打字过程中按 350 ms 节流，避免每输入一个汉字就重新读一遍系统字体。
+    int account_rev = account_ui_font_revision();
+    int font_scale_due = g_font_scale != scale;
+    int font_name_due = account_rev != g_account_font_rev;
+    if (font_scale_due || font_name_due) {
+        uint64_t now = plat_now_ns();
+        if (font_scale_due || !g_font_rev_ns || now - g_font_rev_ns >= 350000000ull) {
+            if (!fonts_up(scale)) {
+                rt_log("menu: Dear ImGui Vulkan back end set-up failed; the menu stays closed");
+                g_failed.store(1);
+                set_open(0);
+                return 0;
+            }
+            g_account_font_rev = account_rev;
+            g_font_rev_ns = now;
+        }
     }
     if (g_style_scale != scale) {
         ImGui::GetStyle() = g_base_style;
@@ -1241,11 +1366,14 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     }
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
-    if (game_menu) rfa_menu_layout(t->width, t->height, scale);
+    // 账号面板是独立的顶层窗口：打开时设置页不绘制，关闭后回到设置页（“账号管理”
+    // 按钮不会破坏 F1 菜单原本的打开状态）。
+    if (account) account_ui_layout(t->width, t->height, scale, t);
+    else if (game_menu) rfa_menu_layout(t->width, t->height, scale);
     else if (open) layout_menu(t->width, t->height, scale);
     perf_draw(t, scale);
     ImGui::Render();
-    if (open && !game_menu) g_save_pending = opt_save_tick(0);
+    if (open && !game_menu && !account) g_save_pending = opt_save_tick(0);
     g_cost_ns += plat_now_ns() - t0;
     if (g_test.page >= 0 && frame >= g_test.opened + g_test.per_page * (uint64_t)(g_test.page + 1)) {
         static char path[512];   // this frame's image goes to a file; then the next tab, or the menu closes

@@ -30,10 +30,17 @@ void menu_perf_cycle(void);               // F10: the performance overlay off, f
 // 此时 layout_menu 不会绘制，而是由 ui/rfa_menu.cpp 绘制原生个人菜单。
 void menu_game_menu_open(void);
 void menu_game_menu_close(void);
+// 《健身环大冒险》多用户账号面板：首次启动无用户时由 account.c/ov_system.c 打开；
+// 面板本身由 ui/account_ui.cpp 绘制，打开期间同样屏蔽游戏输入。
+void menu_account_open(void);
+void menu_account_close(void);
 
 // ---- events from the window adapter, used only while the menu is open. key: an ImGuiKey; coordinates in pixels of the
 // window's client area, which is the swapchain image.
 void menu_event_key(int key, int down);
+// 文本输入：WM_CHAR / SDL_TEXTINPUT 转成 UTF-8 后交给当前获得焦点的 ImGui InputText。
+// 账号面板的用户名输入框依赖它；游戏其它界面不使用。
+void menu_event_text(const char *utf8);
 void menu_event_mouse_pos(float x, float y);
 void menu_event_mouse_button(int button, int down);   // 0 left, 1 right, 2 middle
 void menu_event_wheel(float dx, float dy);

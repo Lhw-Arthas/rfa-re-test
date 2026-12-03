@@ -349,6 +349,20 @@ int plat_stderr_path(char *out, size_t cap);
 int plat_clipboard_set(const char *utf8);                 // replaces the clipboard's text; 1 on success
 int plat_open_folder(const char *path);                   // shows the folder in the file manager; 1 on success
 
+// ---- 账号面板：系统用户名/头像、图片解码编码、文件选择器
+// 返回当前系统用户的显示名（UTF-8，无则 0），用于“创建用户”的初始预填。
+size_t plat_system_user_name(char *out, size_t cap);
+// 当前系统用户的头像文件路径（Windows 的账号图片；无则 0）。
+int plat_system_user_avatar_path(char *out, size_t cap);
+// 解码 PNG/JPEG/BMP 为 RGBA8（malloc，调用方 free）。0 = 失败。
+int plat_image_load_rgba(const char *path, uint8_t **pixels, int *w, int *h);
+// 把 RGBA8 编码成 PNG 并原子写入 path；1 = 成功。
+int plat_image_save_png_rgba(const char *path, const uint8_t *pixels, int w, int h);
+// 把 RGBA8 编码成 JPEG（nn::account::LoadProfileImage 用）；malloc 结果，调用方 free。
+int plat_image_encode_jpeg(const uint8_t *pixels, int w, int h, uint8_t **out, size_t *size);
+// 系统文件选择器，只列图片；选中路径写入 out。1 = 选了文件。
+int plat_open_image_dialog(char *out, size_t cap);
+
 // ---- dynamic libraries: a library some machines lack (a GPU vendor's), loaded at run time. A bare name is searched
 // in the system directories only. NULL when missing.
 void *plat_lib_open(const char *name);

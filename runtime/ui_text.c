@@ -231,6 +231,8 @@ static const char *const text_en[UI_TEXT_COUNT] = {
 
     [UI_MENU_MENU_LANG] = "Menu language", [UI_MENU_MENU_LANG_DESC] = "Language of this menu and the overlay.",
     [UI_MENU_MENU_LANG_AUTO] = "Automatic (from Windows)",
+    [UI_MENU_ACCOUNT] = "Account management",
+    [UI_MENU_ACCOUNT_DESC] = "Creates, edits and deletes local users. The game lists them in its own user selection.",
 
     [UI_MENU_ADV_WARNING] = "These settings are for testing and troubleshooting. Change them only when you know why.",
     [UI_MENU_GROUP_SCHED] = "Scheduling", [UI_MENU_GROUP_SHADERS] = "Shaders and pipelines",
@@ -544,6 +546,8 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
 
     [UI_MENU_MENU_LANG] = "Idioma do menu", [UI_MENU_MENU_LANG_DESC] = "Idioma deste menu e do painel de desempenho.",
     [UI_MENU_MENU_LANG_AUTO] = "Automático (pelo Windows)",
+    [UI_MENU_ACCOUNT] = "Gerenciamento de contas",
+    [UI_MENU_ACCOUNT_DESC] = "Cria, edita e exclui usuários locais. O jogo os lista na própria seleção de usuário.",
 
     [UI_MENU_ADV_WARNING] = "Estas opções são para testes e solução de problemas. Mude só quando souber o porquê.",
     [UI_MENU_GROUP_SCHED] = "Agendamento", [UI_MENU_GROUP_SHADERS] = "Shaders e pipelines",
@@ -866,6 +870,8 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
 
     [UI_MENU_MENU_LANG] = "Язык меню", [UI_MENU_MENU_LANG_DESC] = "Язык этого меню и индикатора.",
     [UI_MENU_MENU_LANG_AUTO] = "Автоматически (из Windows)",
+    [UI_MENU_ACCOUNT] = "Управление учётными записями",
+    [UI_MENU_ACCOUNT_DESC] = "Создаёт, изменяет и удаляет локальных пользователей. Игра показывает их при выборе пользователя.",
 
     [UI_MENU_ADV_WARNING] = "Эти настройки нужны для тестов и поиска неполадок. Меняйте их, только если знаете зачем.",
     [UI_MENU_GROUP_SCHED] = "Планирование", [UI_MENU_GROUP_SHADERS] = "Шейдеры и конвейеры",

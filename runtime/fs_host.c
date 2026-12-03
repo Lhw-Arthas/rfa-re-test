@@ -14,6 +14,10 @@
 //   <romfs>/../aoc/<index>/            add-on content: the extracted RomFS of each one the player has (installer),
 //                                      mounted read-only by MountAddOnContent
 //
+// 《健身环大冒险》多用户：save_root 不再固定为启动时的 account.uid，而是当前 MountSaveData
+// 的 Uid 对应的 profile/save/<uid>。游戏内切换用户后，下一次挂载会把工作副本换成那个
+// 用户的存档；同一时间只允许一个 M_SAVE 挂载（切换前必须 Unmount）。
+//
 // The save mount is journaled as on Horizon: changes go to a working copy and become the committed save atomically at
 // Commit; a crash or an Unmount before Commit leaves the previous committed save. Commit returns at once and the copy
 // runs on a background thread (section "save transactions"); fs_save_flush lets the exit paths wait for it. Paths are
@@ -22,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "account.h"
 #include "fs.h"
 #include "host.h"
 #include "platform/platform.h"
@@ -56,6 +61,7 @@ static File files[NFILES];
 static Dir dirs[NDIRS];
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static char profile[1024], save_root[1100], work_root[1100];
+static uint64_t save_uid[2];   // save_root 当前对应的用户 Uid（高 64 位、低 64 位）
 static volatile int32_t storage_ready;
 
 static void need(int c, const char *m) {
@@ -455,6 +461,12 @@ static uint32_t save_commit(void) {
 }
 
 // ---- storage roots
+// 用户 Uid 对应的提交存档目录：<profile>/save/<uid hi><uid lo>（与旧运行时完全一致）。
+static void save_dir_of(const uint64_t uid[2], char *out, size_t cap) {
+    need(snprintf(out, cap, "%s/save/%016llx%016llx", profile, (unsigned long long)uid[1],
+                  (unsigned long long)uid[0]) < (int)cap, "save path");
+}
+
 static void storage_init(void *param) {
     (void)param;
     if (!*profile)
@@ -463,10 +475,11 @@ static void storage_init(void *param) {
     char p[PATH_CAP];
     make_dirs(profile);
     account_uid(uid);
+    save_uid[0] = uid[0];
+    save_uid[1] = uid[1];
     snprintf(p, sizeof p, "%s/save", profile);
     make_dirs(p);
-    need(snprintf(save_root, sizeof save_root, "%s/save/%016llx%016llx", profile, (unsigned long long)uid[1],
-                  (unsigned long long)uid[0]) < (int)sizeof save_root, "save path");
+    save_dir_of(uid, save_root, sizeof save_root);
     need(snprintf(tx_root, sizeof tx_root, "%s/save-tx", profile) < (int)sizeof tx_root, "save path");
     snprintf(work_root, sizeof work_root, "%s/work", tx_root);
     snprintf(backup_root, sizeof backup_root, "%s/save-backup", profile);
@@ -494,6 +507,8 @@ static void ready(void) {
 void fs_host_set_profile(const char *dir) {
     if (plat_cas32(&storage_ready, 0, 0)) rt_fatal("fs_host_set_profile after the first storage use");
     need(dir && snprintf(profile, sizeof profile, "%s", dir) < (int)sizeof profile, "profile path");
+    // --probe-fs 使用的临时 profile 也要让账号存储看见，否则 users.json 会写到真实档案目录。
+    account_store_set_profile(dir);
 }
 
 // ---- mounts and paths
@@ -583,17 +598,34 @@ static uint32_t fs_result(int e) {
 }
 
 // ---- storage mounts
-static int my_uid(const uint64_t *uid) {
-    uint64_t me[2];
-    account_uid(me);
-    return uid && uid[0] == me[0] && uid[1] == me[1];
+// 切换用户（tx_lock 已在调用方持有，且没有活动的 M_SAVE 挂载）：
+//   1. 把 save_root 指向新用户的提交存档；
+//   2. 对这份存档做一次崩溃恢复（可能上次退出时停在 Commit 中途）；
+//   3. 从它创建新的工作副本。
+static void save_prepare_locked(const uint64_t uid[2]) {
+    if (uid[0] != save_uid[0] || uid[1] != save_uid[1]) {
+        save_uid[0] = uid[0];
+        save_uid[1] = uid[1];
+        save_dir_of(uid, save_root, sizeof save_root);
+        save_recover();
+        make_dirs(save_root);
+        rt_log("[HLE_INFO] fs: save mount switched to user %016llx%016llx (%s)",
+               (unsigned long long)uid[1], (unsigned long long)uid[0], save_root);
+    }
+    work_create();
 }
 
 static uint32_t mount_save(const char *name, const uint64_t *uid) {
     ready();
-    if (!my_uid(uid)) return FS_R_TARGET_NOT_FOUND;
+    if (!account_store_is_user(uid)) return FS_R_TARGET_NOT_FOUND;
+    save_wait_commit();   // 上一个用户的 Commit 必须先结束，save_root 才能改写
     plat_mutex_lock(&tx_lock);
-    if (!save_mounts) work_create();
+    if (save_mounts && (uid[0] != save_uid[0] || uid[1] != save_uid[1])) {
+        plat_mutex_unlock(&tx_lock);
+        rt_log("[HLE_WARN] fs: MountSaveData for another user while a save is mounted; Unmount first");
+        return FS_R_TARGET_NOT_FOUND;
+    }
+    if (!save_mounts) save_prepare_locked(uid);
     uint32_t r = mount_add(name, M_SAVE, work_root);
     if (!r) save_mounts++;
     else if (!save_mounts) remove_tree(work_root);
@@ -603,13 +635,18 @@ static uint32_t mount_save(const char *name, const uint64_t *uid) {
 
 static uint8_t save_exists(uint64_t application, const uint64_t *uid) {
     ready();
-    return application == RINGFIT_APPLICATION_ID && my_uid(uid);
+    if (application != RINGFIT_APPLICATION_ID || !account_store_is_user(uid)) return 0;
+    char dir[PATH_CAP];
+    save_dir_of(uid, dir, sizeof dir);
+    return plat_dir_exists(dir) != 0;
 }
 
 // Other titles' save data (data-link bonuses) is not present on this host.
 static uint32_t mount_save_ro(const char *name, uint64_t application, const uint64_t *uid) {
     if (!save_exists(application, uid)) return FS_R_TARGET_NOT_FOUND;
-    return mount_add(name, M_SAVE_RO, save_root);
+    char dir[PATH_CAP];
+    save_dir_of(uid, dir, sizeof dir);
+    return mount_add(name, M_SAVE_RO, dir);
 }
 
 static uint32_t mount_temp(const char *name) {
@@ -1281,8 +1318,16 @@ static void ov_close_cache_list(Cpu *c) { close_cache_list(arg_x(c, 0)); }
 static void ov_set_priority(Cpu *c) { (void)c; }
 // XC3. void SetAllocator(alloc, free): the host fs allocates on its own side, so the guest allocator is never called.
 static void ov_set_allocator(Cpu *c) { (void)c; }
-// Result EnsureSaveData(const Uid &): the save directory is created on mount, so there is nothing to make ahead.
-static void ov_ensure_save(Cpu *c) { ret_x(c, my_uid(arg_p(c, 0)) ? 0 : FS_R_TARGET_NOT_FOUND); }
+// Result EnsureSaveData(const Uid &): 为指定用户创建 profile/save/<uid>（新用户第一次开档）。
+static void ov_ensure_save(Cpu *c) {
+    ready();
+    const uint64_t *uid = arg_p(c, 0);
+    if (!account_store_is_user(uid)) { ret_x(c, FS_R_TARGET_NOT_FOUND); return; }
+    char dir[PATH_CAP];
+    save_dir_of(uid, dir, sizeof dir);
+    make_dirs(dir);
+    ret_x(c, 0);
+}
 // bool IsSaveDataExisting(const Uid &): the overload for the calling application.
 static void ov_save_exists_own(Cpu *c) { ret_x(c, save_exists(RINGFIT_APPLICATION_ID, arg_p(c, 0))); }
 #undef I32

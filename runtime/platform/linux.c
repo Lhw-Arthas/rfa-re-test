@@ -10,6 +10,7 @@
 #include <linux/futex.h>
 #include <linux/userfaultfd.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <sched.h>
 #include <signal.h>
 #include <spawn.h>
@@ -1414,6 +1415,73 @@ int plat_open_folder(const char *path) {
     if (e) return 0;
     plat_thread_spawn(reap_main, (void *)(intptr_t)pid, "reap", 64 << 10);
     return 1;
+}
+
+// ---- 账号面板（Linux 降级实现） -------------------------------------------
+// WIC 只在 Windows 上存在。Linux 构建仍然可以使用预设头像和手输用户名；
+// 导入自定义图片与系统头像预填会平滑失败，界面自动回退到预设纯色头像。
+
+size_t plat_system_user_name(char *out, size_t cap) {
+    if (!out || cap < 2) return 0;
+    const char *name = getenv("USER");
+    if (!name || !*name) name = getenv("LOGNAME");
+    if (!name || !*name) {
+        struct passwd *pw = getpwuid(getuid());
+        if (pw) name = pw->pw_name;
+    }
+    if (!name || !*name) return 0;
+    size_t n = strlen(name);
+    if (n >= cap) n = cap - 1;
+    memcpy(out, name, n);
+    out[n] = 0;
+    return n;
+}
+
+int plat_system_user_avatar_path(char *out, size_t cap) {
+    const char *home = getenv("HOME");
+    if (!home || !*home || cap < 2) return 0;
+    static const char *const rel[] = {".face", ".face.icon", ".config/accountsservice/face"};
+    for (size_t i = 0; i < sizeof rel / sizeof *rel; i++) {
+        struct stat st;
+        char path[1024];
+        int n = snprintf(path, sizeof path, "%s/%s", home, rel[i]);
+        if (n > 0 && (size_t)n < sizeof path && !stat(path, &st) && S_ISREG(st.st_mode)) {
+            snprintf(out, cap, "%s", path);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int plat_image_load_rgba(const char *path, uint8_t **pixels, int *w, int *h) {
+    (void)path;
+    if (pixels) *pixels = NULL;
+    if (w) *w = 0;
+    if (h) *h = 0;
+    return 0;
+}
+
+int plat_image_save_png_rgba(const char *path, const uint8_t *pixels, int w, int h) {
+    (void)path;
+    (void)pixels;
+    (void)w;
+    (void)h;
+    return 0;
+}
+
+int plat_image_encode_jpeg(const uint8_t *pixels, int w, int h, uint8_t **out, size_t *size) {
+    (void)pixels;
+    (void)w;
+    (void)h;
+    if (out) *out = NULL;
+    if (size) *size = 0;
+    return 0;
+}
+
+int plat_open_image_dialog(char *out, size_t cap) {
+    (void)out;
+    (void)cap;
+    return 0;
 }
 
 // ---- dynamic libraries

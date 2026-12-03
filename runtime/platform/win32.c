@@ -1,14 +1,28 @@
 // Windows implementation of platform.h: CreateThread, QueryPerformanceCounter, high-resolution waitable timers,
 // SRW locks and condition variables.
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601   // WIC 与账号图片 API（Windows 7 及以上）
+#endif
+#define COBJMACROS   // WIC 的 C 接口：用 IWICxxx_Method(obj, ...) 直接调用
+#ifndef SECURITY_WIN32
+#define SECURITY_WIN32   // GetUserNameExW / NameDisplay
+#endif
 #include <io.h>
 #include <stdio.h>
 #include <windows.h>
 #include <bcrypt.h>
+#include <commdlg.h>
+#include <objbase.h>
+#include <ocidl.h>
+#include <oleauto.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <psapi.h>
+#include <sddl.h>
+#include <secur32.h>
 #include <shellapi.h>
 #include <timeapi.h>
+#include <wincodec.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -1097,6 +1111,275 @@ int plat_open_folder(const char *path) {
     if (!t) return free(w), 0;
     CloseHandle(t);
     return 1;
+}
+
+// ============================================================================
+// 账号面板：系统用户名/头像、WIC 图片解码编码、图片文件选择器。
+// ============================================================================
+
+// 每个线程初始化一次 COM（WIC 是 COM 组件）。RPC_E_CHANGED_MODE 表示本线程
+// 已被别处以另一种套间初始化过，这时 COM 仍可用，只是不要再次初始化。
+static int com_ready(void) {
+    static __thread int state;
+    if (!state) {
+        HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        state = (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) ? 1 : 2;
+    }
+    return state == 1;
+}
+
+static IWICImagingFactory *wic_factory(void) {
+    if (!com_ready()) return NULL;
+    IWICImagingFactory *f = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory,
+                                  (void **)&f);
+    return SUCCEEDED(hr) ? f : NULL;
+}
+
+size_t plat_system_user_name(char *out, size_t cap) {
+    if (!out || cap < 2) return 0;
+    wchar_t w[256];
+    ULONG n = (ULONG)(sizeof w / sizeof *w);
+    BOOL ok = GetUserNameExW(NameDisplay, w, &n);
+    if (!ok || !w[0]) {
+        DWORD m = (DWORD)(sizeof w / sizeof *w);
+        if (!GetUserNameW(w, &m)) return 0;
+    }
+    int k = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL);
+    return k > 0 ? (size_t)(k - 1) : 0;
+}
+
+// 当前进程用户的 SID 字符串（S-1-5-21-...），用于定位账号图片注册表项。
+static int current_user_sid(wchar_t *sid, size_t cap) {
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return 0;
+    DWORD len = 0;
+    GetTokenInformation(tok, TokenUser, NULL, 0, &len);
+    TOKEN_USER *tu = len ? malloc(len) : NULL;
+    int ok = 0;
+    if (tu && GetTokenInformation(tok, TokenUser, tu, len, &len)) {
+        LPWSTR s = NULL;
+        if (ConvertSidToStringSidW(tu->User.Sid, &s) && s) {
+            wcsncpy(sid, s, cap - 1);
+            sid[cap - 1] = 0;
+            LocalFree(s);
+            ok = 1;
+        }
+    }
+    free(tu);
+    CloseHandle(tok);
+    return ok;
+}
+
+static int wide_to_utf8_file(const wchar_t *w, char *out, size_t cap) {
+    DWORD a = GetFileAttributesW(w);
+    if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+    return WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL) != 0;
+}
+
+int plat_system_user_avatar_path(char *out, size_t cap) {
+    if (!out || cap < 2) return 0;
+    wchar_t sid[128];
+    if (!current_user_sid(sid, sizeof sid / sizeof *sid)) return 0;
+
+    // 1) HKCU\Software\Microsoft\Windows\CurrentVersion\AccountPicture\Users\<SID>
+    //    的 Image448/240/192/32 值。Windows 10/11 的“账户图片”就写在这里。
+    wchar_t key[512];
+    swprintf(key, sizeof key / sizeof *key,
+             L"Software\\Microsoft\\Windows\\CurrentVersion\\AccountPicture\\Users\\%ls", sid);
+    HKEY hk = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+        static const wchar_t *const names[] = {L"Image448", L"Image240", L"Image192", L"Image32"};
+        for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+            wchar_t val[WPATH];
+            DWORD type = 0, bytes = sizeof val;
+            if (RegQueryValueExW(hk, names[i], NULL, &type, (BYTE *)val, &bytes) != ERROR_SUCCESS ||
+                (type != REG_SZ && type != REG_EXPAND_SZ))
+                continue;
+            val[WPATH - 1] = 0;
+            if (type == REG_EXPAND_SZ) {
+                wchar_t expanded[WPATH];
+                if (ExpandEnvironmentStringsW(val, expanded, WPATH)) wcscpy(val, expanded);
+            }
+            if (wide_to_utf8_file(val, out, cap)) { RegCloseKey(hk); return 1; }
+        }
+        RegCloseKey(hk);
+    }
+
+    // 2) 公共账号图片目录：%PUBLIC%\AccountPictures\<SID>\Image240.jpg 等。
+    wchar_t pub[WPATH];
+    DWORD n = GetEnvironmentVariableW(L"PUBLIC", pub, WPATH);
+    if (n && n < WPATH) {
+        static const wchar_t *const stems[] = {L"Image448", L"Image240", L"Image192", L"Image32"};
+        static const wchar_t *const exts[] = {L".jpg", L".png", L".bmp"};
+        for (size_t i = 0; i < sizeof stems / sizeof *stems; i++)
+            for (size_t k = 0; k < sizeof exts / sizeof *exts; k++) {
+                wchar_t path[WPATH];
+                swprintf(path, WPATH, L"%ls\\AccountPictures\\%ls\\%ls%ls", pub, sid, stems[i], exts[k]);
+                if (wide_to_utf8_file(path, out, cap)) return 1;
+            }
+    }
+    return 0;
+}
+
+int plat_image_load_rgba(const char *path, uint8_t **pixels, int *w, int *h) {
+    if (!pixels || !w || !h) return 0;
+    *pixels = NULL;
+    *w = *h = 0;
+    wchar_t wp[WPATH];
+    if (!widen(path, wp, WPATH)) return 0;
+    IWICImagingFactory *f = wic_factory();
+    if (!f) return 0;
+    IWICBitmapDecoder *dec = NULL;
+    IWICBitmapFrameDecode *frame = NULL;
+    IWICFormatConverter *conv = NULL;
+    uint8_t *buf = NULL;
+    HRESULT hr = IWICImagingFactory_CreateDecoderFromFilename(f, wp, NULL, GENERIC_READ,
+                                                              WICDecodeMetadataCacheOnDemand, &dec);
+    if (FAILED(hr)) goto done;
+    hr = IWICBitmapDecoder_GetFrame(dec, 0, &frame);
+    if (FAILED(hr)) goto done;
+    UINT W = 0, H = 0;
+    hr = IWICBitmapFrameDecode_GetSize(frame, &W, &H);
+    if (FAILED(hr) || !W || !H || W > 4096 || H > 4096 || (uint64_t)W * H > 32ull * 1024 * 1024) goto done;
+    hr = IWICImagingFactory_CreateFormatConverter(f, &conv);
+    if (FAILED(hr)) goto done;
+    hr = IWICFormatConverter_Initialize(conv, (IWICBitmapSource *)frame, &GUID_WICPixelFormat32bppRGBA,
+                                        WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) goto done;
+    {
+        UINT stride = W * 4, size = stride * H;
+        buf = malloc(size ? size : 1);
+        if (!buf) goto done;
+        hr = IWICFormatConverter_CopyPixels(conv, NULL, stride, size, buf);
+        if (FAILED(hr)) { free(buf); buf = NULL; goto done; }
+    }
+    *pixels = buf;
+    *w = (int)W;
+    *h = (int)H;
+    buf = NULL;
+done:
+    free(buf);
+    if (conv) IWICFormatConverter_Release(conv);
+    if (frame) IWICBitmapFrameDecode_Release(frame);
+    if (dec) IWICBitmapDecoder_Release(dec);
+    IWICImagingFactory_Release(f);
+    return *pixels != NULL;
+}
+
+// 把 RGBA8 编码到内存。container / pixel_format：PNG+32bppBGRA 或 JPEG+24bppBGR。
+static int wic_encode_memory(REFGUID container, REFGUID pixel_format, const uint8_t *px, int w, int h,
+                             uint8_t **out, size_t *size) {
+    if (!px || w <= 0 || h <= 0 || w > 4096 || h > 4096) return 0;
+    IWICImagingFactory *f = wic_factory();
+    if (!f) return 0;
+    IWICBitmap *bitmap = NULL;
+    IWICFormatConverter *conv = NULL;
+    IWICStream *stream = NULL;
+    IStream *mem = NULL;
+    IWICBitmapEncoder *enc = NULL;
+    IWICBitmapFrameEncode *frame = NULL;
+    IPropertyBag2 *props = NULL;
+    uint8_t *result = NULL;
+    size_t result_size = 0;
+    UINT stride = (UINT)w * 4;
+    HRESULT hr = IWICImagingFactory_CreateBitmapFromMemory(f, (UINT)w, (UINT)h, &GUID_WICPixelFormat32bppRGBA,
+                                                           stride, stride * (UINT)h, (BYTE *)px, &bitmap);
+    if (FAILED(hr)) goto done;
+    hr = IWICImagingFactory_CreateFormatConverter(f, &conv);
+    if (FAILED(hr)) goto done;
+    hr = IWICFormatConverter_Initialize(conv, (IWICBitmapSource *)bitmap, pixel_format, WICBitmapDitherTypeNone,
+                                        NULL, 0.0, WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) goto done;
+    hr = CreateStreamOnHGlobal(NULL, TRUE, &mem);
+    if (FAILED(hr)) goto done;
+    hr = IWICImagingFactory_CreateStream(f, &stream);
+    if (FAILED(hr)) goto done;
+    hr = IWICStream_InitializeFromIStream(stream, mem);
+    if (FAILED(hr)) goto done;
+    hr = IWICImagingFactory_CreateEncoder(f, container, NULL, &enc);
+    if (FAILED(hr)) goto done;
+    hr = IWICBitmapEncoder_Initialize(enc, (IStream *)stream, WICBitmapEncoderNoCache);
+    if (FAILED(hr)) goto done;
+    hr = IWICBitmapEncoder_CreateNewFrame(enc, &frame, &props);
+    if (FAILED(hr)) goto done;
+    hr = IWICBitmapFrameEncode_Initialize(frame, props);
+    if (FAILED(hr)) goto done;
+    hr = IWICBitmapFrameEncode_SetSize(frame, (UINT)w, (UINT)h);
+    if (FAILED(hr)) goto done;
+    WICPixelFormatGUID fmt = *pixel_format;
+    hr = IWICBitmapFrameEncode_SetPixelFormat(frame, &fmt);
+    if (FAILED(hr)) goto done;
+    hr = IWICBitmapFrameEncode_WriteSource(frame, (IWICBitmapSource *)conv, NULL);
+    if (FAILED(hr)) goto done;
+    hr = IWICBitmapFrameEncode_Commit(frame);
+    if (FAILED(hr)) goto done;
+    hr = IWICBitmapEncoder_Commit(enc);
+    if (FAILED(hr)) goto done;
+    {
+        HGLOBAL hg = NULL;
+        hr = GetHGlobalFromStream(mem, &hg);
+        if (FAILED(hr) || !hg) goto done;
+        SIZE_T n = GlobalSize(hg);
+        void *p = GlobalLock(hg);
+        if (!p || !n) { if (p) GlobalUnlock(hg); goto done; }
+        result = malloc(n);
+        if (result) {
+            memcpy(result, p, n);
+            result_size = n;
+        }
+        GlobalUnlock(hg);
+    }
+done:
+    if (props) IPropertyBag2_Release(props);
+    if (frame) IWICBitmapFrameEncode_Release(frame);
+    if (enc) IWICBitmapEncoder_Release(enc);
+    if (stream) IWICStream_Release(stream);
+    if (mem) IStream_Release(mem);
+    if (conv) IWICFormatConverter_Release(conv);
+    if (bitmap) IWICBitmap_Release(bitmap);
+    IWICImagingFactory_Release(f);
+    if (result && result_size) {
+        *out = result;
+        *size = result_size;
+        return 1;
+    }
+    free(result);
+    return 0;
+}
+
+int plat_image_save_png_rgba(const char *path, const uint8_t *pixels, int w, int h) {
+    if (!path || !pixels || w <= 0 || h <= 0) return 0;
+    uint8_t *png = NULL;
+    size_t n = 0;
+    if (!wic_encode_memory(&GUID_ContainerFormatPng, &GUID_WICPixelFormat32bppBGRA, pixels, w, h, &png, &n))
+        return 0;
+    int ok = plat_file_write_atomic(path, png, n);
+    free(png);
+    return ok;
+}
+
+int plat_image_encode_jpeg(const uint8_t *pixels, int w, int h, uint8_t **out, size_t *size) {
+    if (!out || !size) return 0;
+    *out = NULL;
+    *size = 0;
+    return wic_encode_memory(&GUID_ContainerFormatJpeg, &GUID_WICPixelFormat24bppBGR, pixels, w, h, out, size);
+}
+
+int plat_open_image_dialog(char *out, size_t cap) {
+    if (!out || cap < 2) return 0;
+    wchar_t file[WPATH];
+    file[0] = 0;
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof ofn);
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = GetForegroundWindow();
+    ofn.lpstrFilter = L"Image files (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0All files (*.*)\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = WPATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameW(&ofn)) return 0;
+    return WideCharToMultiByte(CP_UTF8, 0, file, -1, out, (int)cap, NULL, NULL) != 0;
 }
 
 // ---- dynamic libraries

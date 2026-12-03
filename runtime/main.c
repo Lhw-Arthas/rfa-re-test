@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "account.h"
 #include "cfg.h"
 #include "fnprof.h"
 #include "host.h"
@@ -686,6 +687,9 @@ int main(int argc, char **argv) {
     if (cfg.seconds && mode) return usage(argv[0]);
     log_open(!mode);
     if (!mode) {
+        // 正常交互启动：没有用户时允许账号面板阻塞启动。--boot/--probe-*/--seconds 不设置，
+        // 这些无窗口/自动化模式会直接创建一个默认用户，避免等待键盘输入。
+        account_store_set_interactive(1);
         cfg.boot = cfg.seconds > 0;   // --seconds starts the game like --boot, with its checkpoints
         rt_boot();
         return 0;

@@ -20,6 +20,7 @@
 #include <strings.h>
 #include <time.h>
 
+#include "account.h"
 #include "cfg.h"
 #include "fs.h"
 #include "host.h"
@@ -417,57 +418,67 @@ static void obs_memory_pages(Cpu *c) {
         rt_log("AllocateMemoryPages address %#llx size %#llx result %#x", (unsigned long long)a, (unsigned long long)size, r);
 }
 
-// ==== nn::account (account.c): one offline local user whose Uid survives restarts in <profile>/account.uid
+// ==== nn::account：多用户账号（持久化在 runtime/account.c，界面在 ui/account_ui.cpp）
+//
+// 旧的运行时只有一个写死在 <profile>/account.uid 的用户。现在：
+//   - users.json 列出全部用户，account.uid 仍同步写入“最后活跃用户”，兼容存档目录与旧逻辑；
+//   - 每个 OpenUser 句柄记住自己的 Uid，GetUserId/CloseUser 不再假定只有一个用户；
+//   - 游戏内选择不同用户后，OpenUser 立刻把该 Uid 设为活跃用户，fs_host.c 的 MountSaveData
+//     按这个 Uid 动态挂载 profile/save/<uid>；
+//   - 首次启动没有任何用户时，load_uid 会阻塞并打开独立的账号创建面板。
 typedef struct { uint64_t lo, hi; } Uid;
 typedef struct { Uid uid; uint64_t token; } UserHandle;
+typedef struct { uint64_t token; Uid uid; } OpenAccount;
 static PlatMutex account_lock = PLAT_MUTEX_INIT;
-static Uid local;
-static uint64_t tokens[64], next_token = 1;
+static Uid local;                       // 最近一次同步的活跃用户（保存目录命名用）
+static OpenAccount opens[64];
+static uint64_t next_token = 1;
 
-static void make_dirs(const char *dir) {
-    plat_file_mkdir_p(dir);
-    if (!plat_dir_exists(dir)) rt_fatal("account: cannot create %s", dir);
+static void refresh_local_locked(void) {
+    uint64_t a[2];
+    if (account_store_active(a)) {
+        local.lo = a[0];
+        local.hi = a[1];
+    }
 }
 
-// Holding account_lock.
+// Holding account_lock. 第一次调用会加载 users.json；没有用户且是交互启动时，
+// 打开账号面板并释放锁等待面板创建用户。
 static void load_uid(void) {
     if (local.lo || local.hi) return;
-    const char *dir = rt_config()->profile;
-    char path[1100];
-    make_dirs(dir);
-    need(snprintf(path, sizeof path, "%s/account.uid", dir) < (int)sizeof path, "account: path too long");
-    int64_t size = plat_file_size(path);
-    if (size <= 0) {
-        do need(plat_random(&local, sizeof local), "account: random uid");
-        while (!local.lo && !local.hi);
-        need(plat_file_write_atomic(path, &local, sizeof local), "account: persist the local account identity");
-        rt_log("account: new local account in %s", path);
-    } else {
-        uint64_t got = 0;
-        uint8_t *b = plat_file_read(path, &got);
-        if (b && got == sizeof local) memcpy(&local, b, sizeof local);
-        free(b);
-        if (got != sizeof local || (!local.lo && !local.hi))
-            rt_fatal("account: %s is not a local account identity (16 bytes)", path);
+    account_store_init();
+    if (account_store_count() == 0 && account_store_interactive()) {
+        account_ui_require_creation();
+        plat_mutex_unlock(&account_lock);
+        account_store_wait_first_user();
+        plat_mutex_lock(&account_lock);
     }
+    refresh_local_locked();
+    if (!local.lo && !local.hi)
+        rt_fatal("account: no local user could be created; the game cannot start");
 }
 
 // host.h: the save directory of fs_host.c is named after this Uid.
 void account_uid(uint64_t out[2]) {
     plat_mutex_lock(&account_lock);
     load_uid();
+    refresh_local_locked();   // 面板/HLE 可能刚切换过活跃用户
     out[0] = local.lo;
     out[1] = local.hi;
     plat_mutex_unlock(&account_lock);
 }
 
-static int same_uid(const Uid *u) { return u && u->lo == local.lo && u->hi == local.hi; }
+static int user_known(const Uid *u) {
+    if (!u) return 0;
+    uint64_t a[2] = {u->lo, u->hi};
+    return account_store_is_user(a);
+}
 
 // Holding account_lock.
-static int valid_handle(const UserHandle *h) {
-    if (!h || !same_uid(&h->uid)) return 0;
+static int valid_handle_locked(const UserHandle *h) {
+    if (!h || !user_known(&h->uid)) return 0;
     for (int i = 0; i < 64; i++)
-        if (tokens[i] && tokens[i] == h->token) return 1;
+        if (opens[i].token && opens[i].token == h->token) return 1;
     return 0;
 }
 
@@ -476,11 +487,10 @@ static void ov_account_initialize(Cpu *c) {
     uint64_t uid[2];
     (void)c;
     account_uid(uid);
-    // 《健身环大冒险》适配：确认本地存档账号已经生成。后面的 TryOpenPreselectedUser/GetUserId 都依赖这个
-    // Uid；如果这里没有输出，说明游戏调用的 account 初始化符号与我们的 override 不一致，需要看
-    // XC3_TRACE=hle 的 ENTER 行。hi 在前、lo 在后，拼起来就是存档目录名使用的 128 位 Uid。
-    rt_log("[HLE_INFO] nn::account::Initialize: local user uid=%016llx%016llx (offline, persisted)",
-           (unsigned long long)uid[1], (unsigned long long)uid[0]);
+    // 《健身环大冒险》适配：确认本地存档账号已经生成。hi 在前、lo 在后，拼起来就是
+    // 存档目录名使用的 128 位 Uid。现在这里还可能列出 users.json 里的多个用户。
+    rt_log("[HLE_INFO] nn::account::Initialize: %d local user(s), active uid=%016llx%016llx (offline, persisted)",
+           account_store_count(), (unsigned long long)uid[1], (unsigned long long)uid[0]);
 }
 
 // bool TryOpenPreselectedUser(UserHandle *out)
@@ -499,19 +509,24 @@ static void ov_open_user(Cpu *c) {
     plat_mutex_lock(&account_lock);
     load_uid();
     int ok = 0;
-    for (int i = 0; i < 64 && !ok; i++)
-        if (!tokens[i]) {
-            tokens[i] = next_token++;
-            *out = (UserHandle){local, tokens[i]};
-            ok = 1;
-        }
+    uint64_t a[2];
+    if (account_store_active(a))
+        for (int i = 0; i < 64 && !ok; i++)
+            if (!opens[i].token) {
+                opens[i].token = next_token++;
+                opens[i].uid = (Uid){a[0], a[1]};
+                *out = (UserHandle){opens[i].uid, opens[i].token};
+                ok = 1;
+            }
     plat_mutex_unlock(&account_lock);
     // 《健身环大冒险》适配：UserHandle 不是内核句柄，而是 {Uid, token} 结构。这里打印 token 与 Uid，
     // 便于确认游戏拿到的是有效用户；若游戏随后崩溃且 x0 为 0，至少能排除“这里返回了 false/空用户”。
-    if (ok)
+    if (ok) {
+        account_store_note_open(a, 1);
         rt_log("[HLE_INFO] nn::account::TryOpenPreselectedUser -> true (uid=%016llx%016llx, token=%llu)",
                (unsigned long long)out->uid.hi, (unsigned long long)out->uid.lo,
                (unsigned long long)out->token);
+    }
     ret_x(c, (uint64_t)ok);
 }
 
@@ -519,18 +534,22 @@ static void ov_open_user(Cpu *c) {
 static void ov_close_user(Cpu *c) {
     const UserHandle *h = arg_p(c, 0);
     plat_mutex_lock(&account_lock);
-    if (!valid_handle(h)) rt_fatal("nn::account::CloseUser: not an open user handle");
+    if (!valid_handle_locked(h)) rt_fatal("nn::account::CloseUser: not an open user handle");
     for (int i = 0; i < 64; i++)
-        if (tokens[i] == h->token) tokens[i] = 0;
+        if (opens[i].token == h->token) opens[i].token = 0;
+    Uid u = h->uid;
     plat_mutex_unlock(&account_lock);
+    uint64_t a[2] = {u.lo, u.hi};
+    account_store_note_open(a, -1);
 }
 
 // Result GetUserId(Uid *out, const UserHandle &)
 static void ov_user_id(Cpu *c) {
     Uid *out = arg_p(c, 0);
+    const UserHandle *h = arg_p(c, 1);
     plat_mutex_lock_shared(&account_lock);
-    int ok = out && valid_handle(arg_p(c, 1));
-    if (ok) *out = local;
+    int ok = out && valid_handle_locked(h);
+    if (ok) *out = h->uid;
     plat_mutex_unlock_shared(&account_lock);
     ret_x(c, ok ? 0 : ACCOUNT_R_INVALID);
 }
@@ -540,39 +559,46 @@ static void ov_user_existence(Cpu *c) {
     uint8_t *out = arg_p(c, 0);
     const Uid *u = arg_p(c, 1);
     if (!out || !u) { ret_x(c, ACCOUNT_R_INVALID); return; }
-    plat_mutex_lock(&account_lock);
-    load_uid();
-    *out = (uint8_t)same_uid(u);
-    plat_mutex_unlock(&account_lock);
+    *out = (uint8_t)user_known(u);
     ret_x(c, 0);
 }
 
 // ---- XC3: account calls XC3 never makes. The host has one local user and no network service account.
 #define ACCOUNT_R_NSA_UNAVAILABLE 0x2307cu   // module 124 (account), description 280: no network service account
 
-// Result OpenUser(UserHandle *out, const Uid &)
+// Result OpenUser(UserHandle *out, const Uid &)：游戏内选择用户后打开对应句柄，
+// 并把该用户设为“最后活跃”，后续 MountSaveData 会按这个 Uid 动态挂载存档目录。
 static void ov_open_user_uid(Cpu *c) {
     UserHandle *out = arg_p(c, 0);
     const Uid *u = arg_p(c, 1);
+    if (!out || !user_known(u)) { ret_x(c, ACCOUNT_R_INVALID); return; }
+    uint64_t a[2] = {u->lo, u->hi};
     plat_mutex_lock(&account_lock);
     load_uid();
     int ok = 0;
-    if (out && same_uid(u))
-        for (int i = 0; i < 64 && !ok; i++)
-            if (!tokens[i]) {
-                tokens[i] = next_token++;
-                *out = (UserHandle){local, tokens[i]};
-                ok = 1;
-            }
+    for (int i = 0; i < 64 && !ok; i++)
+        if (!opens[i].token) {
+            opens[i].token = next_token++;
+            opens[i].uid = *u;
+            *out = (UserHandle){*u, opens[i].token};
+            local = *u;
+            ok = 1;
+        }
     plat_mutex_unlock(&account_lock);
+    if (ok) {
+        account_store_set_active(a);
+        account_store_note_open(a, 1);
+        rt_log("[HLE_INFO] nn::account::OpenUser -> true (uid=%016llx%016llx, token=%llu)",
+               (unsigned long long)u->hi, (unsigned long long)u->lo, (unsigned long long)out->token);
+    }
     ret_x(c, ok ? 0 : ACCOUNT_R_INVALID);
 }
 
 // 《健身环大冒险》适配：用户列表接口的公共实现。
 //   ListAllUsers / ListOpenUsers / ListQualifiedUsers 的参数与语义完全一致：
 //     Result f(int *out_count, Uid *out_uids, int max_uids)
-//   离线运行时只有一个本地用户，因此三个接口都返回 1 个用户：
-//     - out_uids && max_uids > 0：out_uids[0] = 本地 Uid，其余槽位清零。
+//   现在列表来自 users.json（最多 ACCOUNT_MAX_USERS = 8 个本地用户）：
+//     - out_uids && max_uids > 0：按 users.json 顺序写入 Uid，未用槽位清零。
 //       Switch 一个账号最多保存 8 个用户，这里把 max 截到 8，防止调用方传入异常大的 max
 //       时对 guest 内存越界写；
 //     - *out_count 只在 out_count 非空时才写。玩家账号选择界面实际调用
@@ -590,18 +616,23 @@ static void list_users(Cpu *c, const char *name) {
     int32_t *count = arg_p(c, 0);
     Uid *out = arg_p(c, 1);
     int32_t max = (int32_t)arg_x(c, 2);
-    plat_mutex_lock(&account_lock);
-    load_uid();
+    uint64_t boot[2];
+    account_uid(boot);   // 确保首次启动的用户面板已经放行（非交互运行会自建用户）
+    AccountUser list[ACCOUNT_MAX_USERS];
+    int total = account_store_list(list, ACCOUNT_MAX_USERS);
+    int32_t written = 0;
     if (out && max > 0) {
-        int32_t n = max > 8 ? 8 : max;
-        out[0] = local;
-        for (int32_t i = 1; i < n; i++) memset(&out[i], 0, sizeof out[i]);
+        written = total < max ? total : max;
+        for (int32_t i = 0; i < written; i++) {
+            out[i].lo = list[i].lo;
+            out[i].hi = list[i].hi;
+        }
+        for (int32_t i = written; i < max && i < ACCOUNT_MAX_USERS; i++) memset(&out[i], 0, sizeof out[i]);
     }
-    if (count) *count = 1;
-    plat_mutex_unlock(&account_lock);
+    if (count) *count = out && max > 0 ? written : total;
     static volatile int32_t logs;   // 三个接口共用计数，玩家选择界面反复调用也不会刷屏
     if (plat_xadd32(&logs, 1) < 8)
-        rt_log("[HLE_INFO] nn::account::%s -> 1 user (out_uids=%p, max_uids=%d, out_count=%s)", name,
+        rt_log("[HLE_INFO] nn::account::%s -> %d user(s) (out_uids=%p, max_uids=%d, out_count=%s)", name, total,
                (void *)out, max, count ? "set" : "NULL");
     ret_x(c, 0);
 }
@@ -613,16 +644,16 @@ static void ov_list_qualified_users(Cpu *c) { list_users(c, "ListQualifiedUsers"
 // Result ListOpenUsers(int *count, Uid *out, int max)
 static void ov_list_open_users(Cpu *c) { list_users(c, "ListOpenUsers"); }
 
-// Result GetUserCount(int *out): 始终 1 个本地用户；out 判空。
+// Result GetUserCount(int *out): users.json 中的用户数；out 判空。
 static void ov_user_count(Cpu *c) {
     int32_t *out = arg_p(c, 0);
-    plat_mutex_lock(&account_lock);
-    load_uid();   // 与 Initialize 一样，确保本地账号已生成后再报数
-    plat_mutex_unlock(&account_lock);
-    if (out) *out = 1;
+    uint64_t boot[2];
+    account_uid(boot);   // 与 Initialize 一样，确保用户面板已经放行后再报数
+    int n = account_store_count();
+    if (out) *out = n;
     static volatile int32_t logs;
     if (plat_xadd32(&logs, 1) < 4)
-        rt_log("[HLE_INFO] nn::account::GetUserCount -> 1 (out=%p)", (void *)out);
+        rt_log("[HLE_INFO] nn::account::GetUserCount -> %d (out=%p)", n, (void *)out);
     ret_x(c, 0);
 }
 
@@ -704,26 +735,38 @@ static const unsigned char k_profile_jpeg[] = {
 };
 
 // Result LoadProfileImage(size_t *out_size, void *out, size_t size, const Uid &uid):
-//   - *out_size 总是写入真实图像大小（212），调用方可以先用 out = NULL、size = 0 查询；
-//   - out 非空且 size 足够时把上面的合法 JPEG 复制进调用方缓冲区（本作实测传入
-//     0x20000 字节的缓冲区，足够容纳）；
-//   - Uid 忽略：离线运行时只有一个本地用户；
+//   - *out_size 总是写入真实图像大小，调用方可以先用 out = NULL、size = 0 查询；
+//   - out 非空且 size 足够时复制该用户的 JPEG 头像（avatars/<uid>.png 由 WIC 转码；
+//     没有头像文件/转码失败时退回上面的合法灰色 JPEG）；
 //   - 打印调用方 Guest 返回地址（c->x[30]），下一轮日志可直接确认是哪段 UI 在取头像。
 static void ov_profile_image(Cpu *c) {
     size_t *out_size = arg_p(c, 0);
     void *out = arg_p(c, 1);
     size_t size = (size_t)arg_x(c, 2);
-    void *uid = arg_p(c, 3);
-    const size_t n = sizeof k_profile_jpeg;
+    const Uid *u = arg_p(c, 3);
+    const unsigned char *img = k_profile_jpeg;
+    size_t n = sizeof k_profile_jpeg;
+    uint8_t *owned = NULL;
+    // 每个用户有独立头像：avatars/<uid>.png 转成 JPEG 后直接给游戏的解码器。
+    // 没有自定义头像/转换失败时退回灰色 JPEG，保证 UI 的“头像就绪”状态机不会卡住。
+    if (u) {
+        uint64_t a[2] = {u->lo, u->hi};
+        size_t jn = 0;
+        if (account_store_avatar_jpeg(a, &owned, &jn) && owned && jn) {
+            img = owned;
+            n = jn;
+        }
+    }
     int copied = out && size >= n;
-    if (copied) memcpy(out, k_profile_jpeg, n);
+    if (copied) memcpy(out, img, n);
     if (out_size) *out_size = n;
+    free(owned);
     static volatile int32_t logs;
     if (plat_xadd32(&logs, 1) < 8) {
         char at[128];
-        rt_log("[HLE_INFO] nn::account::LoadProfileImage -> %llu bytes valid JPEG (copied=%d, out=%p, "
+        rt_log("[HLE_INFO] nn::account::LoadProfileImage -> %llu bytes JPEG (copied=%d, out=%p, "
                "size=%llu, out_size=%s, uid=%p, caller=%s)",
-               (unsigned long long)n, copied, out, (unsigned long long)size, out_size ? "set" : "NULL", uid,
+               (unsigned long long)n, copied, out, (unsigned long long)size, out_size ? "set" : "NULL", (void *)u,
                ldr_describe(c->x[30], at, sizeof at));
     }
     ret_x(c, 0);
@@ -779,15 +822,32 @@ static void ov_account_finalize(Cpu *c) {
     if (plat_xadd32(&once, 1) < 2) rt_log("[HLE_INFO] nn::account::Finalize (no-op)");
 }
 
-// Result GetLastOpenedUser(Uid *out)
+// Result GetLastOpenedUser(Uid *out)：users.json 的 last_user（并与 account.uid 同步）。
 static void ov_last_user(Cpu *c) {
     Uid *out = arg_p(c, 0);
     if (!out) { ret_x(c, ACCOUNT_R_INVALID); return; }
-    plat_mutex_lock(&account_lock);
-    load_uid();
-    *out = local;
-    plat_mutex_unlock(&account_lock);
+    uint64_t a[2];
+    if (!account_store_active(a)) { ret_x(c, ACCOUNT_R_INVALID); return; }
+    out->lo = a[0];
+    out->hi = a[1];
     ret_x(c, 0);
+}
+
+// Result ShowUserSelector(Uid *out)：没有系统账号选择 Applet，直接返回当前活跃用户。
+// 游戏真正的“选择以哪个用户游玩”用的是 ListQualifiedUsers/OpenUser；这个接口只作为
+// SDK 客户端调用时的安全兜底，避免它掉进需要内部服务对象的 SDK 实现而崩溃。
+static void ov_show_user_selector(Cpu *c) {
+    Uid *out = arg_p(c, 0);
+    uint64_t a[2];
+    int ok = account_store_active(a);
+    if (ok && out) {
+        out->lo = a[0];
+        out->hi = a[1];
+    }
+    static volatile int32_t logs;
+    if (plat_xadd32(&logs, 1) < 4)
+        rt_log("[HLE_INFO] nn::account::ShowUserSelector -> %s (out=%p)", ok ? "active user" : "no user", (void *)out);
+    ret_x(c, ok ? 0 : ACCOUNT_R_INVALID);
 }
 
 // EnsureNetworkServiceAccountAvailable, GetNetworkServiceAccountId, LoadNetworkServiceAccountIdTokenCache: offline.
@@ -824,13 +884,15 @@ static void ov_nsa_is_available(Cpu *c) {
 // Result GetNickname(Nickname *out, const Uid &): 33 bytes, NUL-terminated UTF-8
 static void ov_nickname(Cpu *c) {
     char *out = arg_p(c, 0);
-    plat_mutex_lock(&account_lock);
-    load_uid();
-    int ok = out && same_uid(arg_p(c, 1));
-    plat_mutex_unlock(&account_lock);
+    const Uid *u = arg_p(c, 1);
+    AccountUser au;
+    memset(&au, 0, sizeof au);
+    uint64_t a[2] = {u ? u->lo : 0, u ? u->hi : 0};
+    int ok = out && u && account_store_find(a, &au);
     if (ok) {
         memset(out, 0, 33);
-        memcpy(out, "Local", 5);
+        memcpy(out, au.name, ACCOUNT_NAME_BYTES);
+        out[ACCOUNT_NAME_BYTES] = 0;
     }
     ret_x(c, ok ? 0 : ACCOUNT_R_INVALID);
 }
@@ -1517,6 +1579,9 @@ HOST_OVERRIDE("_ZN2nn7account29LoadCachedNintendoAccountInfoEPNS0_25CachedNinten
               ov_cached_account_info);
 HOST_OVERRIDE("_ZN2nn7account44EnsureNetworkServiceAccountIdTokenCacheAsyncEPNS0_12AsyncContextERKNS0_10UserHandleE", ov_no_nsa);
 HOST_OVERRIDE("_ZN2nn7account17GetLastOpenedUserEPNS0_3UidE", ov_last_user);
+// 《健身环大冒险》适配：SDK 的系统账号选择 Applet 在本运行时不存在。返回活跃用户而不是
+// 落入需要内部 account 客户端对象的 SDK 实现。游戏自身的用户选择走 ListQualifiedUsers/OpenUser。
+HOST_OVERRIDE("_ZN2nn7account16ShowUserSelectorEPNS0_3UidE", ov_show_user_selector);
 HOST_OVERRIDE("_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE", ov_no_nsa);
 // 《健身环大冒险》适配：创建存档时游戏会查询“是否有网络服务账号”。必须由宿主接管，
 // 否则 SDK 实现会解引用 Initialize stub 从未创建的服务客户端对象（实机 reading 0x1 崩溃）。
