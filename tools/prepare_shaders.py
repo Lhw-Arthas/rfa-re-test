@@ -50,6 +50,12 @@ FMT = [None, 'R8Unorm', 'R8Snorm', 'R8Uint', 'R8Sint', 'R16Float', 'R16Unorm', '
        'R10G10B10A2Unorm', 'R10G10B10A2Uint', 'R11G11B10Float']   # gfx_shader.c fmt_names
 TYPES = {'float': 0, 'sint': 1, 'uint': 2}
 DEFAULT = {'tex': {str(slot): '2d' for slot in range(32)}}   # answers outside a shader's use mask are dropped
+EXTRA_PRESETS = [
+    {'tex': {str(slot): '2darray' for slot in range(32)}},
+    {'tex': {str(slot): 'cube' for slot in range(32)}},
+    {'tex': {str(slot): '3d' for slot in range(32)}},
+    {'tex': {str(slot): '2d_depth' for slot in range(32)}},
+]
 CONTROL = 0x880
 ANS_REC = 4 + 32 + 32 + 147 + 1
 PLAYED = Path('non_existent_played_file.bin.gz')
@@ -123,7 +129,10 @@ def main():
     t1 = time.monotonic()
     progs, recs, seen, skipped = {}, [], set(), {'not in this version': 0, 'stage': 0}
     listed = len(variants)
-    variants += [(key, DEFAULT) for key in sorted(shaders)]
+    for key in sorted(shaders):
+        variants.append((key, DEFAULT))
+        for preset in EXTRA_PRESETS:
+            variants.append((key, preset))
     for key, deps in variants:
         s = shaders.get(key)
         if not s:
