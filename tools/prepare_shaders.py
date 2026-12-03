@@ -52,7 +52,7 @@ TYPES = {'float': 0, 'sint': 1, 'uint': 2}
 DEFAULT = {'tex': {str(slot): '2d' for slot in range(32)}}   # answers outside a shader's use mask are dropped
 CONTROL = 0x880
 ANS_REC = 4 + 32 + 32 + 147 + 1
-PLAYED = ROOT / 'tools' / 'data' / 'shader-variants-xc3-2.2.1.bin.gz'
+PLAYED = Path('non_existent_played_file.bin.gz')
 
 
 def parse_list(text):
@@ -179,7 +179,7 @@ def main():
     if not r.returncode:
         (out / 'seed-programs.bin').unlink()
         (out / 'seed-answers.bin').unlink()
-        pipeline_list.install(out)   # the pipelines met in play, built by the first start's prewarm
+        # pipeline_list.install(out)   # the pipelines met in play, built by the first start's prewarm
     return r.returncode
 
 
