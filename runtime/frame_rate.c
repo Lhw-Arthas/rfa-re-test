@@ -133,6 +133,18 @@ static unsigned limit_seen;
 static int limit_read;
 static int limit_hz = -1;   // 0: display; -1 before the first read (declared above vsyncs_store)
 
+// Ring Fit Adventure: separate FPS limit config
+static int rfa_limit_parse(void) {
+    const char *e = cfg_get("XC3_RFA_FPS_LIMIT");
+    if (!e || !*e) return 60;
+    if (!strcmp(e, "0") || !strcmp(e, "unlimited") || !strcmp(e, "无限制") || !strcmp(e, "Ilimitado") || !strcmp(e, "无限制")) return 0;
+    char *end;
+    long n = strtol(e, &end, 10);
+    if (!*end && (n == 30 || n == 60 || n == 120)) return (int)n;
+    rt_log("frame rate: XC3_RFA_FPS_LIMIT=%s is not 30|60|120|0; 60", e);
+    return 60;
+}
+
 static int limit_parse(void) {
     const char *e = cfg_get("XC3_FPS_LIMIT"), *old = cfg_get("XC3_FPS60");
     if (!e || !*e) return old && !strcmp(old, "0") ? 30 : 60;
@@ -157,6 +169,18 @@ static void frame_limit_live(void) {
     else if (hz) rt_log("frame rate: limit %d fps", hz);
     else if (gfx_window_refresh_hz() > 0) rt_log("frame rate: limit at the monitor's refresh rate (%.3f Hz now)", gfx_window_refresh_hz());
     else rt_log("frame rate: limit at the monitor's refresh rate (60 until the window measures it)");
+
+    // Ring Fit Adventure: read RFA FPS limit if configured
+    int rfa_hz = rfa_limit_parse();
+    if (rfa_hz != 60) {
+        if (rfa_hz == 0) rt_log("[RFA] frame rate: limit unlimited (host pacer only)");
+        else rt_log("[RFA] frame rate: limit %d fps", rfa_hz);
+    }
+}
+
+// Ring Fit Adventure: get the RFA FPS limit in Hz (0 = unlimited)
+int frame_step_rfa_limit_hz(void) {
+    return rfa_limit_parse();
 }
 
 // Shown frames per drawn frame; the Vulkan back end's frame generation (vk_fg.c) overrides this.

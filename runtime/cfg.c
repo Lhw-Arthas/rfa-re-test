@@ -52,6 +52,8 @@ static const char *const known[] = {
     "SWKBD_TEST", "TEST_PREPARE_SHADERS", "TEX_ALIAS", "TEX_MEMO", "TIMER_1MS", "TOUR", "TOUR_COUNT", "TOUR_FROM", "TOUR_OUT", "TOUR_START", "TOUR_WAIT", "TRACE", "TUP_BYPASS", "TUP_DEBUG", "TUP_DEBUG_VIEW", "TUP_JITTER", "UBO_SNAPSHOT", "UI_FIT", "UPSCALER", "VK_DYN_A2C", "VK_DYN_VERTEX", "VK_NO_FLOAT64",
     "VK_PRESENT", "VK_RECORDER", "VRR", "VK_SSBO_ALIGN", "VK_SUBGROUP", "VK_SUBGROUP_PIN", "VK_VALIDATION", "VOLUME", "VRAM_HEADROOM", "VRAM_LIMIT", "VS_OUTS",
     "WINDOW_SIZE", "XLATE", "XLATE_ID", "XLATE_PROCS", "ZSTD_CHECK", "ZSTD_NATIVE",
+    // Ring Fit Adventure
+    "RFA_CUSTOM_RES", "RFA_FPS_LIMIT",
 };
 
 // The xc3.ini section a key cfg_set may write goes to when the file lacks it (xc3.ini.example's sections).
@@ -68,6 +70,8 @@ static const struct { const char *key, *section; } sections[] = {
     {"VOLUME", "audio"},
     {"MOTION", "input"}, {"RUMBLE_STRENGTH", "input"}, {"RUMBLE_CURVE", "input"}, {"RUMBLE_TRIGGERS", "input"},
     {"PAD_LAYOUT", "input"}, {"PROMPTS", "input"}, {"MOUSE_SENS", "input"}, {"INPUT_RECORD", "input"},
+    // Ring Fit Adventure
+    {"RFA_CUSTOM_RES", "display"}, {"RFA_FPS_LIMIT", "frame rate"},
     {"BIND_A", "input"}, {"BIND_B", "input"}, {"BIND_X", "input"}, {"BIND_Y", "input"}, {"BIND_LCLICK", "input"},
     {"BIND_RCLICK", "input"}, {"BIND_L", "input"}, {"BIND_R", "input"}, {"BIND_ZL", "input"}, {"BIND_ZR", "input"},
     {"BIND_PLUS", "input"}, {"BIND_MINUS", "input"}, {"BIND_LEFT", "input"}, {"BIND_UP", "input"},
@@ -106,6 +110,8 @@ static const CfgMeta metas[] = {
     {"HDR_SATURATION", "100", "0..200", LIVE}, {"HDR_GAMMA", "2.2", "srgb|2.2|2.4", LIVE},
     {"PICTURE_FIT", "keep", "keep|stretch", LIVE}, {"UI_FIT", "1", "0|1", RESTART},
     {"DEVICE_PROFILE", "auto", "auto|desktop|deck", RESTART},
+    // Ring Fit Adventure
+    {"RFA_CUSTOM_RES", "0", "0|1", RESTART}, {"RFA_FPS_LIMIT", "60", "30|60|120|0", LIVE},
     // Game
     {"FPS_LIMIT", "60", "30|40|45|60|90|120|144|165|240|360|display", LIVE}, {"FPS60", "1", "0|1", LIVE}, {"FRAME_QUEUE", "0", "0|1", LIVE},
     {"CUTSCENE_30", "1", "1|mixed|0", RESTART},

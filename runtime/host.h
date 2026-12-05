@@ -326,6 +326,7 @@ void frame_step_init(void);                                // after rt_patches_i
 int frame_step_realtime(void);                             // the real-time step is on: presents ignore the interval
 uint64_t frame_step_cap_ns(void);                          // with the real-time step: the shortest frame in ns
 double frame_step_limit_hz(void);                         // the frame rate the limit gives (overlay); 0 unknown
+int frame_step_rfa_limit_hz(void);                        // Ring Fit Adventure: RFA FPS limit (0 = unlimited)
 int gfx_frame_gen_factor(void);                            // shown frames per drawn frame: 2 while frame generation runs
 int64_t frame_step_world_us(void);                         // game time since the loaded save's first frame, -1 before
                                                            // (XC3_FPS_LIMIT, live)

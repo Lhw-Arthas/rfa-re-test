@@ -642,11 +642,50 @@ NVN_API(nvnWindowInitialize) {
 }
 // void nvnWindowFinalize(NVNwindow *w): nothing to release (MNG lists it in g_nops)
 NVN_API(nvnWindowFinalize) { (void)c; }
+// void nvnWindowSetPresentInterval(NVNwindow *w, int interval)
 NVN_API(nvnWindowSetPresentInterval) {
     win_t *o = WN(c);
     int v = (int)arg_x(c, 1);
+
+    // Ring Fit Adventure: override present interval based on RFA_FPS_LIMIT
+    // RFA_FPS_LIMIT: 30=2, 60=1, 120=1 (host pacer handles limiting), 0=unlimited (1)
+    static int rfa_logged = 0;
+    if (!rfa_logged) {
+        rfa_logged = 1;
+        int rfa_hz = frame_step_rfa_limit_hz();
+        if (rfa_hz == 30) {
+            v = 2;
+            rt_log("[RFA] nvnWindowSetPresentInterval: overridden to 2 (30 FPS)");
+        } else if (rfa_hz == 120 || rfa_hz == 0) {
+            v = 1;
+            rt_log("[RFA] nvnWindowSetPresentInterval: overridden to 1 (120 FPS / unlimited)");
+        }
+    }
+
     if (o->interval != v) NVN_LOG("present interval %d -> %d", o->interval, v);
     o->interval = v;
+}
+// NVNboolean nvnWindowBuilderSetPresentInterval(NVNwindowBuilder *b, int interval)
+NVN_API(nvnWindowBuilderSetPresentInterval) {
+    win_builder_t *b = WB(c);
+    int v = (int)arg_x(c, 1);
+
+    // Ring Fit Adventure: also override builder's present interval
+    static int rfa_builder_logged = 0;
+    if (!rfa_builder_logged) {
+        rfa_builder_logged = 1;
+        int rfa_hz = frame_step_rfa_limit_hz();
+        if (rfa_hz == 30) {
+            v = 2;
+            rt_log("[RFA] nvnWindowBuilderSetPresentInterval: overridden to 2 (30 FPS)");
+        } else if (rfa_hz == 120 || rfa_hz == 0) {
+            v = 1;
+            rt_log("[RFA] nvnWindowBuilderSetPresentInterval: overridden to 1 (120 FPS / unlimited)");
+        }
+    }
+
+    if (b->interval != v) NVN_LOG("builder present interval %d -> %d", b->interval, v);
+    b->interval = v;
 }
 // void nvnWindowSetCrop(NVNwindow *w, int x, int y, int w, int h)
 NVN_API(nvnWindowSetCrop) {
@@ -664,6 +703,13 @@ NVN_API(nvnWindowSetCrop) {
 #define VSYNC_HZ 60ull
 static uint64_t present_period(const win_t *o) {
     if (frame_step_realtime()) return frame_step_cap_ns();
+
+    // Ring Fit Adventure: use RFA FPS limit for present pacing
+    int rfa_hz = frame_step_rfa_limit_hz();
+    if (rfa_hz > 0) {
+        return 1000000000ull / (uint64_t)rfa_hz;
+    }
+
     return (o->interval > 0 ? (uint64_t)o->interval : 1ull) * 1000000000ull / VSYNC_HZ;
 }
 

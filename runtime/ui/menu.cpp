@@ -732,6 +732,12 @@ static void tab_screen(float scale) {
     static const UiTextId reflex[] = {UI_MENU_OFF, UI_MENU_ON, UI_MENU_REFLEX_BOOST};
     opt_choice("XC3_REFLEX", UI_MENU_REFLEX, reflex, 3, UI_MENU_REFLEX_DESC);
     row_hdr();
+    // Ring Fit Adventure: custom resolution & high FPS
+    opt_group(UI_MENU_GRAPHICS);
+    static const UiTextId rfa_res[] = {UI_MENU_OFF, UI_MENU_ON};
+    opt_choice("XC3_RFA_CUSTOM_RES", UI_MENU_RFA_CUSTOM_RES, rfa_res, 2, UI_MENU_RFA_CUSTOM_RES_DESC);
+    static const UiTextId rfa_fps[] = {UI_MENU_RFA_FPS_30, UI_MENU_RFA_FPS_60, UI_MENU_RFA_FPS_120, UI_MENU_RFA_FPS_UNLIMITED};
+    opt_choice("XC3_RFA_FPS_LIMIT", UI_MENU_RFA_FPS_LIMIT, rfa_fps, 4, UI_MENU_RFA_FPS_LIMIT_DESC);
     opt_end();
 }
 

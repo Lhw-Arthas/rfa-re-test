@@ -41,11 +41,20 @@ static struct {
     unsigned ow, oh;   // output (docked)
     int on;            // res_init wrote the table
     int scale;         // XC3_RENDER_SCALE in percent, 0 for the game's own
+    // Ring Fit Adventure
+    int rfa_custom_res;  // XC3_RFA_CUSTOM_RES enabled
+    unsigned rfa_ow, rfa_oh;  // custom resolution
 } R;
 
 static int parse(const char *s, unsigned *w, unsigned *h) {
     char tail;
     return s && sscanf(s, "%ux%u%c", w, h, &tail) == 2 && *w >= 640 && *h >= 360 && *w <= 7680 && *h <= 4320;
+}
+
+// Ring Fit Adventure: parse RFA_CUSTOM_RES (format: "1920x1080" or "0" for disabled)
+static int rfa_parse(const char *s, unsigned *w, unsigned *h) {
+    if (!s || !*s || !strcmp(s, "0") || !strcmp(s, "off") || !strcmp(s, "disabled")) return 0;
+    return parse(s, w, h);
 }
 
 static void decide(void) {
@@ -60,6 +69,16 @@ static void decide(void) {
         R.oh = h & ~1u;
     } else {
         rt_log("resolution: XC3_OUTPUT_RES=%s is not <width>x<height> in 640x360..7680x4320; 1920x1080", o);
+    }
+    // Ring Fit Adventure: check for custom resolution override
+    const char *rfa = cfg_value("XC3_RFA_CUSTOM_RES");
+    if (rfa_parse(rfa, &w, &h)) {
+        R.rfa_custom_res = 1;
+        R.rfa_ow = w & ~1u;
+        R.rfa_oh = h & ~1u;
+        rt_log("[RFA] resolution: custom resolution enabled: %ux%u", R.rfa_ow, R.rfa_oh);
+    } else {
+        R.rfa_custom_res = 0;
     }
     const char *s = cfg_value("XC3_RENDER_SCALE");
     int pct = s ? atoi(s) : 0;
@@ -144,20 +163,22 @@ void res_init(void) {
         R.ow = BASE_W;
         R.oh = BASE_H;
     }
-    // 显式清掉 XC3 的 3D 渲染缩放与“已改写分辨率表”标记，避免 xc3.ini 里残留的 XC3_RENDER_SCALE
+    // 显式清掉 XC3 的 3D 渲染缩放与"已改写分辨率表"标记，避免 xc3.ini 里残留的 XC3_RENDER_SCALE
     // 让 res_scene_on() 误判为启用缩放路径；R.on = 0 表示游戏保持自身分辨率。
     R.scale = 0;
     R.on = 0;
-    // 《健身环大冒险》适配：宿主窗口/上屏尺寸由 Swapchain 的 currentExtent 决定（日志中会打印
-    // “swapchain 1920x1080 …”）；这里只保证 res_sizes() 始终给出合法的宿主输出尺寸，
-    // 不读取、也不改写 Ring Fit 的 guest 分辨率表。R.on=0 不是错误，表示“未打 XC3 表补丁”。
-    rt_log("[HLE_INFO] resolution: host output %ux%u (guest resolution table patch disabled)", R.ow, R.oh);
+    // Ring Fit Adventure: custom resolution
+    if (R.rfa_custom_res) {
+        rt_log("[HLE_INFO] resolution: host output %ux%u (RFA custom resolution)", R.rfa_ow, R.rfa_oh);
+    } else {
+        rt_log("[HLE_INFO] resolution: host output %ux%u (guest resolution table patch disabled)", R.ow, R.oh);
+    }
     // 即使将来误把 XC3 补丁表重新接回构建，也在启动时强制关闭分辨率相关的补丁集。
     // rt_patch_switch 只改宿主侧开关；没有补丁表时 rt_patch_set 返回 -1，这里是安全的空操作。
     rt_patch_switch(rt_patch_set("scene"), 0);
     rt_patch_switch(rt_patch_set("uifit"), 0);
     rt_patch_switch(rt_patch_set("resbuf"), 0);
-    // 《健身环大冒险》适配：原逻辑会在 main+0x14dfd8c（2.2.1）/ main+0x119ec0c（1.0.0）搜索
+    // Ring Fit 适配：原逻辑会在 main+0x14dfd8c(2.2.1)/ main+0x119ec0c(1.0.0)搜索
     // {1920,1080,1280,720} 并改写游戏的分辨率表，还会写入 scene/canvas/uifit 补丁页。这些地址只对 XC3 成立，
     // Ring Fit 上可能写坏只读数据；因此整体停用，游戏保持自身分辨率，宿主窗口缩放与显示设置不受影响。
     rt_log("[HLE_WARN] XC3 resolution table patch disabled for Ring Fit.");
@@ -207,10 +228,16 @@ void res_init(void) {
 // truncated.
 void res_sizes(unsigned out[2], unsigned scene[2]) {
     decide();
-    // 《健身环大冒险》适配：R.on=0 只表示未改写 guest 分辨率表，并不意味着输出尺寸为 0。
-    // 始终返回已校验的宿主输出尺寸，保证上屏矩形、UI 目标尺寸和菜单叠加都不会拿到 0x0。
-    out[0] = R.ow ? R.ow : BASE_W;
-    out[1] = R.oh ? R.oh : BASE_H;
+    // Ring Fit Adventure: return custom resolution if enabled
+    if (R.rfa_custom_res) {
+        out[0] = R.rfa_ow;
+        out[1] = R.rfa_oh;
+    } else {
+        // R.on=0 only means the guest resolution table wasnt patched, not that output is 0.
+        // Always return validated host output sizes so the UI, swapchain, and menu overlay never get 0x0.
+        out[0] = R.ow ? R.ow : BASE_W;
+        out[1] = R.oh ? R.oh : BASE_H;
+    }
     float f = R.scale ? R.scale / 100.0f : 1.0f;
     scene[0] = (unsigned)(out[0] * f), scene[1] = (unsigned)(out[1] * f);
 }
