@@ -16,6 +16,7 @@ import os
 import queue
 import re
 import shutil
+import string
 import subprocess
 import sys
 import tempfile
@@ -198,6 +199,13 @@ class FormTest(unittest.TestCase):
         self.assertEqual(self.form(base=str(self.dir / 'no.nsp'), keys=str(self.dir / 'no.keys')).problems(),
                          ['ui.missing_base', 'ui.missing_keys'])
 
+    def test_firmware_validation_uses_localizable_message_ids(self):
+        missing = self.dir / 'missing-firmware'
+        self.assertIn('ui.missing_firmware', self.form(firmware=str(missing)).problems())
+        firmware_file = self.dir / 'firmware.nca'
+        firmware_file.write_bytes(b'x')
+        self.assertIn('ui.invalid_firmware', self.form(firmware=str(firmware_file)).problems())
+
     def test_unknown_language(self):
         self.assertEqual(self.form(lang='xx').problems(), ['ui.need_lang'])
 
@@ -234,12 +242,24 @@ class FormTest(unittest.TestCase):
 
 
 class CatalogTest(unittest.TestCase):
-    def test_russian_covers_english_with_the_same_placeholders(self):
-        en, ru = Catalog('en').english, Catalog('ru').texts
-        self.assertEqual(sorted(set(en) - set(ru)), [])
-        self.assertEqual(sorted(set(ru) - set(en)), [])
-        holes = [k for k in en if sorted(re.findall(r'\{\w+\}', en[k])) != sorted(re.findall(r'\{\w+\}', ru[k]))]
-        self.assertEqual(holes, [])
+    def test_every_catalog_covers_english_with_matching_placeholders(self):
+        from installer.guilogic import UI_LANGUAGES
+        english = Catalog('en').english
+        for lang in UI_LANGUAGES:
+            with self.subTest(lang=lang):
+                texts = Catalog(lang).texts
+                self.assertEqual(sorted(set(english) - set(texts)), [])
+                self.assertEqual(sorted(set(texts) - set(english)), [])
+                formatter = string.Formatter()
+                for key, original in english.items():
+                    with self.subTest(key=key):
+                        expected = sorted((field, spec, conversion) for _, field, spec, conversion in
+                                          formatter.parse(original) if field is not None)
+                        actual = sorted((field, spec, conversion) for _, field, spec, conversion in
+                                        formatter.parse(texts[key]) if field is not None)
+                        self.assertEqual(actual, expected)
+                        params = {field: 'value' for field, _, _ in expected}
+                        texts[key].format(**params)
 
     def test_every_id_the_window_uses_exists(self):
         cat = Catalog('en')
@@ -247,7 +267,9 @@ class CatalogTest(unittest.TestCase):
                                    'process_died', 'result_ok', 'result_failed', 'result_cancelled')]
         ids += [f'step.{s}' for s in ('check', 'extract', 'lift', 'compile', 'prepare', 'cleanup')]
         ids += ['ui.state_' + n for n in ('started', 'done', 'skipped', 'pending', 'running', 'failed')]
-        for lang in ('en', 'ru'):
+        from installer.guilogic import UI_LANGUAGES
+        for lang in UI_LANGUAGES:
+            self.assertTrue((ROOT / 'installer' / 'text' / f'{lang}.json').is_file(), lang)
             cat.set_language(lang)
             self.assertEqual([i for i in ids if not cat.has(i)], [])
 
@@ -268,8 +290,29 @@ class CatalogTest(unittest.TestCase):
         self.assertIn('36.4', cat('ui.log_space', need='36.4', free='1.0'))
         self.assertEqual(cat('no.such.id'), 'no.such.id')
         self.assertIn('a, b', cat('check.release_incomplete', paths=['a', 'b']))
-        cat.set_language('de')   # unknown language falls back to English
+        cat.set_language('xx')   # unknown language falls back to English
         self.assertEqual(cat.lang, 'en')
+
+    def test_regional_languages_map_to_game_and_ui_families(self):
+        from installer.guilogic import default_game_language, ui_language
+        codes = ('ja', 'en-US', 'en-GB', 'fr', 'fr-CA', 'de', 'it', 'es', 'es-419', 'nl', 'pt', 'pt-BR', 'ru',
+                 'ko', 'zh-CN', 'zh-TW', 'zh-Hans', 'zh-Hant')
+        expected = ('ja', 'en', 'en', 'fr', 'fr', 'de', 'it', 'es', 'es', 'nl', 'pt-BR', 'pt-BR', 'ru', 'ko',
+                    'zh-Hans', 'zh-Hant', 'zh-Hans', 'zh-Hant')
+        self.assertEqual([ui_language(code) for code in codes], list(expected))
+        self.assertEqual([default_game_language(lang) for lang in ('fr', 'zh-Hans', 'zh-Hant', 'pt-BR')],
+                         ['fr', 'zh-CN', 'zh-TW', 'pt-BR'])
+
+    def test_chinese_script_and_region_subtags(self):
+        from installer.guilogic import default_game_language, ui_language
+        for code in ('zh-Hant-TW', 'zh-Hant-HK', 'zh_Hant_MO', 'ZH-hANT-tw', 'zh-Hant-CN'):
+            with self.subTest(code=code):
+                self.assertEqual(ui_language(code), 'zh-Hant')
+                self.assertEqual(default_game_language(ui_language(code)), 'zh-TW')
+        for code in ('zh-Hans-CN', 'zh-Hans-SG', 'zh-Hans-TW'):
+            with self.subTest(code=code):
+                self.assertEqual(ui_language(code), 'zh-Hans')
+                self.assertEqual(default_game_language(ui_language(code)), 'zh-CN')
 
     def test_describe_and_amount(self):
         cat = Catalog('en')
@@ -281,7 +324,8 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(describe_event(cat, {'type': 'start'}), '')
 
     def test_windows_language_is_a_known_value(self):
-        self.assertIn(windows_ui_language(), ('en', 'ru'))
+        from installer.guilogic import UI_LANGUAGES
+        self.assertIn(windows_ui_language(), UI_LANGUAGES)
 
 
 BREAK_CHILD = 'import time\nprint("ready", flush=True)\ntime.sleep(60)\n'
@@ -305,7 +349,7 @@ class CancelTest(unittest.TestCase):
 
 
 class SmokeTest(unittest.TestCase):
-    def test_every_screen_in_both_languages(self):
+    def test_every_screen_in_all_supported_languages(self):
         try:
             import tkinter  # noqa: F401
         except ImportError:

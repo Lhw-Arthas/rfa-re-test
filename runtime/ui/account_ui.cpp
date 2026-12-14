@@ -25,6 +25,7 @@ extern "C" {
 // platform.h 是纯 C 头文件；从 C++ 包含时必须放在 extern "C" 里，否则
 // plat_* 会被当成 C++ 函数声明，和 platform/win32.c 的定义对不上（链接错误）。
 #include "platform/platform.h"
+#include "ui_text.h"
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void vk_queue_lock(void);
 void vk_queue_unlock(void);
@@ -50,7 +51,7 @@ static int g_draft_w, g_draft_h;
 static unsigned g_draft_ver;                // 表单头像纹理版本
 static int g_form_ready;
 static int g_focus_panel;   // 下一次绘制时把键盘/手柄导航焦点交给账号窗口
-static char g_error[256];
+static UiTextId g_error = UI_TEXT_COUNT;
 
 static int g_del_open;
 static int g_del_request;   // 本帧请求在账号窗口层打开删除确认（不能在卡片子窗口里 OpenPopup）
@@ -429,7 +430,7 @@ extern "C" void account_ui_open(void) {
     g_focus_panel = 1;
     g_mode = MODE_LIST;
     g_form_ready = 0;
-    g_error[0] = 0;
+    g_error = UI_TEXT_COUNT;
 }
 
 extern "C" void account_ui_close(void) {
@@ -447,7 +448,7 @@ extern "C" void account_ui_close(void) {
     g_draft_w = g_draft_h = 0;
     g_draft_ver++;
     tex_clear(2);
-    g_error[0] = 0;
+    g_error = UI_TEXT_COUNT;
 }
 
 // ---- 表单 ------------------------------------------------------------------
@@ -537,9 +538,9 @@ static void import_poll(void) {
         tex_clear(2);
         g_custom = 1;
         g_avatar_touched = 1;
-        g_error[0] = 0;
+        g_error = UI_TEXT_COUNT;
     } else if (state == IMPORT_FAILED) {
-        snprintf(g_error, sizeof g_error, "The image could not be read. Use a PNG or JPEG.");
+        g_error = UI_ACCOUNT_ERROR_IMAGE;
     }
 }
 
@@ -549,12 +550,12 @@ static void form_begin_create(void) {
     memset(g_edit_uid, 0, sizeof g_edit_uid);
     g_name[0] = 0;
     plat_system_user_name(g_name, sizeof g_name);
-    if (!g_name[0]) snprintf(g_name, sizeof g_name, "%s", "Player");
+    if (!g_name[0]) snprintf(g_name, sizeof g_name, "%s", menu_text(UI_ACCOUNT_PLAYER));
     note_font_name(g_name);
     g_preset = 0;
     g_custom = 0;
     g_avatar_touched = 0;
-    g_error[0] = 0;
+    g_error = UI_TEXT_COUNT;
     draft_clear();
 
     // 系统头像作为初始预填；读取失败时保持预设纯色头像。
@@ -588,7 +589,7 @@ static void form_begin_edit(const AccountUser &u) {
     g_preset = u.preset;
     g_custom = u.custom;
     g_avatar_touched = 0;
-    g_error[0] = 0;
+    g_error = UI_TEXT_COUNT;
     draft_clear();
     if (u.custom) {
         uint64_t uid[2] = {u.lo, u.hi};
@@ -608,7 +609,7 @@ static void form_leave(void) {
     g_form_ready = 0;
     g_edit = 0;
     draft_clear();
-    g_error[0] = 0;
+    g_error = UI_TEXT_COUNT;
 }
 
 static void blocking_finish(void) {
@@ -652,7 +653,7 @@ extern "C" int account_ui_show_creator(void) {
     g_focus_panel = 1;
     g_mode = MODE_LIST;
     g_form_ready = 0;
-    g_error[0] = 0;
+    g_error = UI_TEXT_COUNT;
     menu_account_open();
 
     plat_mutex_lock(&g_creator_lock);
@@ -687,14 +688,14 @@ static void form_save(void) {
         if (g_avatar_touched) mode = g_custom ? ACCOUNT_AVATAR_IMAGE : ACCOUNT_AVATAR_PRESET;
         if (!account_store_update(g_edit_uid, g_name, g_preset, mode, g_custom ? g_draft_rgba : NULL,
                                   g_draft_w, g_draft_h)) {
-            snprintf(g_error, sizeof g_error, "The user could not be updated.");
+            g_error = UI_ACCOUNT_ERROR_UPDATE;
             return;
         }
         form_leave();
     } else {
         uint64_t uid[2];
         if (!account_store_create(g_name, g_preset, g_custom ? g_draft_rgba : NULL, g_draft_w, g_draft_h, uid)) {
-            snprintf(g_error, sizeof g_error, "The user could not be created (8 users maximum).");
+            g_error = UI_ACCOUNT_ERROR_CREATE;
             return;
         }
         if (g_game_create.load(std::memory_order_acquire)) creator_finish(1);
@@ -715,10 +716,8 @@ static void draw_form(float scale, float footer) {
     }
 
     ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1), "%s",
-                       g_blocking.load() ? "Welcome to Ring Fit Adventure" : g_edit ? "Edit user" : "Create user");
-    ImGui::TextDisabled("%s", g_blocking.load()
-                                ? "No local user exists yet. Create one to start the game."
-                                : "Type the name with the keyboard. The game lists this user in its own selection.");
+                       menu_text(g_blocking.load() ? UI_ACCOUNT_WELCOME : g_edit ? UI_ACCOUNT_EDIT_USER : UI_ACCOUNT_CREATE_USER));
+    ImGui::TextDisabled("%s", menu_text(g_blocking.load() ? UI_ACCOUNT_INTRO_CREATE : UI_ACCOUNT_INTRO_EDIT));
     ImGui::Separator();
 
     float avail = ImGui::GetContentRegionAvail().y - footer;
@@ -730,15 +729,15 @@ static void draw_form(float scale, float footer) {
     draw_avatar(NULL, av, 2, g_preset, 0);
     ImGui::SameLine();
     ImGui::BeginGroup();
-    ImGui::TextDisabled("User name");
+    ImGui::TextDisabled("%s", menu_text(UI_ACCOUNT_NAME));
     ImGui::SetNextItemWidth(360 * scale);
     if (ImGui::InputText("##account_name", g_name, sizeof g_name, ImGuiInputTextFlags_CallbackAlways, name_cb)) {
         note_font_name(g_name);
-        g_error[0] = 0;
+        g_error = UI_TEXT_COUNT;
     }
-    ImGui::TextDisabled("Up to 32 bytes of UTF-8 (about 10 Chinese characters).");
+    ImGui::TextDisabled("%s", menu_text(UI_ACCOUNT_NAME_LIMIT));
     ImGui::Spacing();
-    ImGui::TextDisabled("Avatar");
+    ImGui::TextDisabled("%s", menu_text(UI_ACCOUNT_AVATAR));
     ImGui::Spacing();
     for (int i = 0; i < ACCOUNT_PRESET_COUNT; i++) {
         float c[4];
@@ -751,7 +750,7 @@ static void draw_form(float scale, float footer) {
             g_custom = 0;
             g_avatar_touched = 1;
             draft_clear();
-            g_error[0] = 0;
+            g_error = UI_TEXT_COUNT;
         }
         bool selected = !g_custom && g_preset == i;
         if (selected) {
@@ -760,7 +759,7 @@ static void draw_form(float scale, float footer) {
             dl->AddRect(ImVec2(a.x - 2, a.y - 2), ImVec2(b.x + 2, b.y + 2), IM_COL32(235, 245, 255, 255), 4, 0,
                         2.5f);
         }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Preset %d", i + 1);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip(menu_text(UI_ACCOUNT_PRESET_FMT), i + 1);
         ImGui::PopID();
         if (i % 4 != 3) ImGui::SameLine();
     }
@@ -771,40 +770,40 @@ static void draw_form(float scale, float footer) {
         plat_mutex_unlock(&g_import_lock);
         if (state == IMPORT_RUNNING) {
             ImGui::BeginDisabled();
-            ImGui::Button("Choosing an image...", ImVec2(0, 0));
+            ImGui::Button(menu_text(UI_ACCOUNT_CHOOSING_IMAGE), ImVec2(0, 0));
             ImGui::EndDisabled();
-        } else if (ImGui::Button("Import PNG or JPEG...", ImVec2(0, 0))) {
+        } else if (ImGui::Button(menu_text(UI_ACCOUNT_IMPORT_IMAGE), ImVec2(0, 0))) {
             import_start();
         }
     }
     if (g_custom) {
         ImGui::SameLine();
-        if (ImGui::Button("Use preset color")) {
+        if (ImGui::Button(menu_text(UI_ACCOUNT_USE_PRESET))) {
             g_custom = 0;
             g_avatar_touched = 1;
             draft_clear();
         }
-        ImGui::TextDisabled("A custom square image is shown on the user card.");
+        ImGui::TextDisabled("%s", menu_text(UI_ACCOUNT_CUSTOM_NOTE));
     }
     ImGui::EndGroup();
 
-    if (g_error[0]) {
+    if (g_error != UI_TEXT_COUNT) {
         ImGui::Spacing();
-        ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1), "%s", g_error);
+        ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1), "%s", menu_text(g_error));
     }
     ImGui::EndChild();
 
     ImGui::Separator();
-    if (ImGui::Button(g_edit ? "Save" : "Create user", ImVec2(170 * scale, 0))) form_save();
+    if (ImGui::Button(menu_text(g_edit ? UI_ACCOUNT_SAVE : UI_ACCOUNT_CREATE_USER), ImVec2(170 * scale, 0))) form_save();
     if (!g_blocking.load()) {
         ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(120 * scale, 0))) form_cancel();
+        if (ImGui::Button(menu_text(UI_ACCOUNT_CANCEL), ImVec2(120 * scale, 0))) form_cancel();
     }
     if (!g_blocking.load() && !ImGui::GetIO().WantTextInput &&
         (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))
         form_cancel();
     ImGui::SameLine();
-    ImGui::TextDisabled("D-pad + A selects; the keyboard types the name.");
+    ImGui::TextDisabled("%s", menu_text(UI_ACCOUNT_PAD_HINT));
 }
 
 static void draw_delete_popup(void) {
@@ -825,35 +824,34 @@ static void draw_delete_popup(void) {
     bool open = idx >= 0 && list[idx].open_count > 0;
     bool last = n <= 1;
 
-    ImGui::Text("Delete user \"%s\"?", g_del_name);
+    ImGui::Text(menu_text(UI_ACCOUNT_DELETE_CONFIRM), g_del_name);
     ImGui::Spacing();
     if (open || active || last) {
         ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.35f, 1), "%s",
-                           open || active ? "This user is open in the game. Select another user first."
-                                          : "The last user cannot be deleted.");
+                           menu_text(open || active ? UI_ACCOUNT_IN_USE : UI_ACCOUNT_LAST_USER));
     }
     if (account_store_save_exists(uid)) {
-        ImGui::Checkbox("Also delete this user's save data (profile/save/<uid>)", &g_del_save);
+        ImGui::Checkbox(menu_text(UI_ACCOUNT_DELETE_SAVE), &g_del_save);
     } else {
-        ImGui::TextDisabled("This user has no save data yet.");
+        ImGui::TextDisabled("%s", menu_text(UI_ACCOUNT_NO_SAVE));
         g_del_save = false;
     }
     ImGui::Spacing();
     bool can = !open && !active && !last;
     ImGui::BeginDisabled(!can);
-    if (ImGui::Button("Delete", ImVec2(140 * 1.0f, 0))) {
+    if (ImGui::Button(menu_text(UI_ACCOUNT_DELETE), ImVec2(140 * 1.0f, 0))) {
         if (account_store_delete(uid, g_del_save)) {
             g_del_open = 0;
             ImGui::CloseCurrentPopup();
         } else {
-            snprintf(g_error, sizeof g_error, "The user could not be deleted.");
+            g_error = UI_ACCOUNT_ERROR_DELETE;
             g_del_open = 0;
             ImGui::CloseCurrentPopup();
         }
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    if (ImGui::Button("Cancel", ImVec2(140, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+    if (ImGui::Button(menu_text(UI_ACCOUNT_CANCEL), ImVec2(140, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
         ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
         g_del_open = 0;
         ImGui::CloseCurrentPopup();
@@ -863,11 +861,10 @@ static void draw_delete_popup(void) {
 
 static void draw_list(float scale, float footer) {
     int n = account_store_count();
-    ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1), "Local users");
+    ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1), "%s", menu_text(UI_ACCOUNT_LOCAL_USERS));
     ImGui::SameLine();
     ImGui::TextDisabled("%d / %d", n, ACCOUNT_MAX_USERS);
-    ImGui::TextDisabled("Each user has its own save data under profile/save/<uid>. "
-                        "The game's own user selection lists these users.");
+    ImGui::TextDisabled("%s", menu_text(UI_ACCOUNT_LIST_NOTE));
     ImGui::Separator();
 
     unsigned avver = account_store_avatar_version();
@@ -887,20 +884,20 @@ static void draw_list(float scale, float footer) {
         draw_avatar(&u, 64 * scale, 1, u.preset, avver);
         ImGui::SameLine();
         ImGui::BeginGroup();
-        ImGui::TextUnformatted(u.name[0] ? u.name : "Player");
+        ImGui::TextUnformatted(u.name[0] ? u.name : menu_text(UI_ACCOUNT_PLAYER));
         char hex[33];
         uint64_t uid[2] = {u.lo, u.hi};
         account_store_uid_text(uid, hex, sizeof hex);
         ImGui::TextDisabled("UID %s", hex);
         if (have_active && act[0] == u.lo && act[1] == u.hi) {
             ImGui::SameLine();
-            ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1), "DEFAULT");
+            ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1), menu_text(UI_ACCOUNT_DEFAULT));
         }
         if (u.open_count > 0) {
             ImGui::SameLine();
-            ImGui::TextColored(ImVec4(0.55f, 0.90f, 0.50f, 1), "OPEN");
+            ImGui::TextColored(ImVec4(0.55f, 0.90f, 0.50f, 1), menu_text(UI_ACCOUNT_OPEN));
         }
-        ImGui::TextDisabled("%s", u.custom ? "Custom avatar" : "Preset avatar");
+        ImGui::TextDisabled("%s", menu_text(u.custom ? UI_ACCOUNT_CUSTOM_AVATAR : UI_ACCOUNT_PRESET_AVATAR));
         ImGui::EndGroup();
 
         float bw = 118 * scale, sp = ImGui::GetStyle().ItemSpacing.x;
@@ -909,12 +906,12 @@ static void draw_list(float scale, float footer) {
         ImGui::BeginGroup();
         bool is_active = have_active && act[0] == u.lo && act[1] == u.hi;
         ImGui::BeginDisabled(is_active);
-        if (ImGui::Button(is_active ? "Default" : "Set default", ImVec2(bw, 0))) {
-            if (!account_store_set_active(uid)) snprintf(g_error, sizeof g_error, "Could not set the default user.");
+        if (ImGui::Button(menu_text(is_active ? UI_ACCOUNT_ACTIVE_DEFAULT : UI_ACCOUNT_SET_DEFAULT), ImVec2(bw, 0))) {
+            if (!account_store_set_active(uid)) g_error = UI_ACCOUNT_ERROR_DEFAULT;
         }
         ImGui::EndDisabled();
-        if (ImGui::Button("Edit", ImVec2(bw, 0))) form_begin_edit(u);
-        if (ImGui::Button("Delete", ImVec2(bw, 0))) {
+        if (ImGui::Button(menu_text(UI_ACCOUNT_EDIT), ImVec2(bw, 0))) form_begin_edit(u);
+        if (ImGui::Button(menu_text(UI_ACCOUNT_DELETE), ImVec2(bw, 0))) {
             g_del_uid[0] = u.lo;
             g_del_uid[1] = u.hi;
             snprintf(g_del_name, sizeof g_del_name, "%s", u.name);
@@ -927,19 +924,19 @@ static void draw_list(float scale, float footer) {
         ImGui::PopID();
     }
     if (!got)
-        ImGui::TextDisabled("No local users. Create one to give the game a profile.");
+        ImGui::TextDisabled("%s", menu_text(UI_ACCOUNT_EMPTY));
     ImGui::EndChild();
 
-    if (g_error[0]) {
-        ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1), "%s", g_error);
-        g_error[0] = 0;
+    if (g_error != UI_TEXT_COUNT) {
+        ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1), "%s", menu_text(g_error));
+        g_error = UI_TEXT_COUNT;
     }
     ImGui::Separator();
     ImGui::BeginDisabled(n >= ACCOUNT_MAX_USERS);
-    if (ImGui::Button("Create new user", ImVec2(220 * scale, 0))) form_begin_create();
+    if (ImGui::Button(menu_text(UI_ACCOUNT_CREATE_NEW), ImVec2(220 * scale, 0))) form_begin_create();
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::TextDisabled("Changes are saved to profile/users.json immediately.");
+    ImGui::TextDisabled("%s", menu_text(UI_ACCOUNT_SAVED_NOTE));
     if (g_del_request) {
         g_del_request = 0;
         ImGui::OpenPopup("##account_delete");
@@ -984,11 +981,11 @@ extern "C" void account_ui_layout(uint32_t w, uint32_t h, float scale, const Men
 
     bool blocking = g_blocking.load(std::memory_order_acquire);
     ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1), "%s",
-                       blocking ? "Ring Fit Adventure - First start" : "Ring Fit Adventure - Account management");
+                       menu_text(blocking ? UI_ACCOUNT_FIRST_START : UI_ACCOUNT_TITLE));
     if (!blocking) {
         float bw = 110 * scale;
         ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - bw);
-        if (ImGui::Button("Close", ImVec2(bw, 0))) account_ui_close();
+        if (ImGui::Button(menu_text(UI_ACCOUNT_CLOSE), ImVec2(bw, 0))) account_ui_close();
     }
     ImGui::Separator();
 

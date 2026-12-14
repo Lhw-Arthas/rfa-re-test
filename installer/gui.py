@@ -2,10 +2,10 @@
 
 A front end over the CLI (docs/installer.md): it collects the game files, the keys file path, the game language and the
 install folder, runs `python -m installer ...` as a subprocess and shows its JSON events. Decisions live in guilogic.py;
-this file only draws. The window text is in installer/text/<en|ru>.json under "ui.*" and "launcher.*" ids.
+this file only draws. The window text is in installer/text/<language>.json under "ui.*" and "launcher.*" ids, with English fallback.
 
-    --selftest [--shots DIR]   build every screen in both languages and close by itself (PNG per screen with --shots)
-    --lang en|ru               window language (default: the Windows display language)
+    --selftest [--shots DIR]   build every screen in each supported UI language and close by itself
+    --lang en|ja|fr|de|it|es|nl|pt-BR|ru|ko|zh-Hans|zh-Hant
 """
 import argparse
 import json
@@ -24,7 +24,7 @@ except ImportError:
 from . import ini
 from . import layout as layouts
 from .guilogic import (DONE, FAILED, PENDING, RUNNING, SKIPPED, UI_LANGUAGES, Catalog, Form, Model, Process,
-                       amount, default_game_language, describe_event, parse_line, windows_ui_language)
+                       amount, default_game_language, describe_event, parse_line, windows_ui_language, UI_LANGUAGE_NAMES)
 
 POLL_MS = 100
 GLYPH = {PENDING: '\u25cb', RUNNING: '\u25b6', DONE: '\u2714', SKIPPED: '\u2013', FAILED: '\u2716'}
@@ -82,10 +82,11 @@ class App:
         version.pack(side='left', padx=(10, 0), pady=(6, 0))
         sw = ttk.Frame(top)
         sw.pack(side='right')
-        self.ui_var = tk.StringVar(value=self.cat.lang)
-        for code in UI_LANGUAGES:
-            ttk.Radiobutton(sw, text=code.upper(), value=code, variable=self.ui_var, style='Toolbutton',
-                            command=self.switch_language).pack(side='left', padx=1)
+        self.ui_var = tk.StringVar(value=UI_LANGUAGE_NAMES[self.cat.lang])
+        self.ui_box = ttk.Combobox(sw, textvariable=self.ui_var, state='readonly', width=18,
+                                   values=[UI_LANGUAGE_NAMES[code] for code in UI_LANGUAGES])
+        self.ui_box.pack(side='left')
+        self.ui_box.bind('<<ComboboxSelected>>', self.switch_language)
         self.body = ttk.Frame(root, padding=PAD)
         self.body.pack(fill='both', expand=True)
         self.frames = {'form': self.build_form(), 'run': self.build_run(), 'finish': self.build_finish()}
@@ -114,13 +115,15 @@ class App:
         for widget, option, id, params in self.bound:
             widget.configure(**{option: self.cat(id, **params)})
         self.fill_languages()
+        self.ui_box.configure(values=[UI_LANGUAGE_NAMES[code] for code in UI_LANGUAGES])
+        self.ui_var.set(UI_LANGUAGE_NAMES[self.cat.lang])
         self.refresh_form()
         self.refresh_run()
         self.refresh_finish()
         self.render_log()
 
-    def switch_language(self):
-        self.cat.set_language(self.ui_var.get())
+    def switch_language(self, _event=None):
+        self.cat.set_language(next(code for code, name in UI_LANGUAGE_NAMES.items() if name == self.ui_var.get()))
         code = self.selected_lang()
         self.retext()
         self.vars['lang'].set(self.lang_label(code))
@@ -188,7 +191,7 @@ class App:
         # firmware 行使用字面文本：它是《健身环大冒险》新增的可选项，未进旧版 en/ru 文本表。
         rows = (('base', 'ui.base', 'ui.pick_game'), ('update', 'ui.update', 'ui.pick_update'),
                 ('dlc', 'ui.dlc', 'ui.pick_dlc'), ('keys', 'ui.keys', 'ui.pick_keys'),
-                ('firmware', 'Firmware (optional)', 'Choose Switch firmware folder or .zip'))
+                ('firmware', 'ui.firmware', 'ui.pick_firmware'))
         self.form_rows = {}
         for i, (name, label_id, pick_id) in enumerate(rows):
             lab = self.label(grid, label_id)
@@ -291,7 +294,7 @@ class App:
             title = self.cat(pick_id) if self.cat.has(pick_id) else pick_id
             path = filedialog.askdirectory(title=title, mustexist=True)
             if not path:
-                ztypes = [('Firmware .zip', '*.zip'), (self.cat('ui.type_all'), '*.*')]
+                ztypes = [(self.cat('ui.type_firmware'), '*.zip'), (self.cat('ui.type_all'), '*.*')]
                 path = filedialog.askopenfilename(title=title, filetypes=ztypes)
             if path:
                 self.vars[name].set(os.path.normpath(path))
@@ -557,7 +560,7 @@ def grab(root, path):
 
 
 def selftest(layout, shots=None):
-    """Every screen in both languages; the window closes itself. Returns 0 when nothing raised."""
+    """Every screen in each supported UI language; the window closes itself. Returns 0 when nothing raised."""
     fix_tcl_paths()
     root = tk.Tk()
     root.geometry('+60+40')
@@ -572,7 +575,7 @@ def selftest(layout, shots=None):
 
     def run_all():
         for lang in UI_LANGUAGES:
-            app.ui_var.set(lang)
+            app.ui_var.set(UI_LANGUAGE_NAMES[lang])
             app.switch_language()
             tag = lang
             app.vars['dest'].set('Z:/selftest/XC3')
@@ -594,11 +597,11 @@ def selftest(layout, shots=None):
             app.refresh_run()
             shot(f'run-{tag}')
             if lang == 'en':   # the log follows the window language: no English line may remain after the switch
-                app.ui_var.set('ru')
+                app.ui_var.set(UI_LANGUAGE_NAMES['ru'])
                 app.switch_language()
                 text = app.log.get('1.0', 'end')
                 mixed.append('Checking' in text or 'Extracting' not in text and 'Распаковка' not in text)
-                app.ui_var.set('en')
+                app.ui_var.set(UI_LANGUAGE_NAMES['en'])
                 app.switch_language()
             app.model = Model()
             for e in SAMPLE_OK:

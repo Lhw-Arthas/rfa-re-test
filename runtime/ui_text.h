@@ -11,7 +11,7 @@ typedef enum {
     UI_SWKBD_CANCEL,
     UI_SWKBD_PAD_HINT,       // how a controller answers
 
-    // Menu: window, tabs, bottom row. UI_MENU_FIRST..UI_MENU_LAST_ID carry English and Russian texts.
+    // Menu: window, tabs, bottom row, and performance overlay. All supported menu catalogs are populated.
     UI_MENU_FIRST,
     UI_MENU_TITLE = UI_MENU_FIRST,
     UI_MENU_TAB_SCREEN, UI_MENU_TAB_GAME, UI_MENU_TAB_SOUND, UI_MENU_TAB_CONTROLS, UI_MENU_TAB_MENU,
@@ -174,19 +174,44 @@ typedef enum {
     UI_MENU_OV_FMT_FSR,       // "AMD FSR 1, sharpness %d%%"
     UI_MENU_OV_SCALE_NONE, UI_MENU_OV_SCALE_BILINEAR,
     UI_MENU_LAST_ID = UI_MENU_OV_SCALE_BILINEAR,
+
+    // Ring Fit Adventure's host-rendered personal menu.
+    UI_RFA_TITLE, UI_RFA_SUBTITLE, UI_RFA_DESCRIPTION,
+    UI_RFA_SOUND, UI_RFA_BGM, UI_RFA_VOICE_VOLUME, UI_RFA_EFFECTS_VOLUME,
+    UI_RFA_CONTROLLERS, UI_RFA_RING_VIBRATION, UI_RFA_LEG_VIBRATION, UI_RFA_LEG_MODE,
+    UI_RFA_PROFILE, UI_RFA_EXERCISE_LOAD, UI_RFA_AGE, UI_RFA_AGE_NOT_SET, UI_RFA_WEIGHT, UI_RFA_FIT_BATTLE,
+    UI_RFA_OFF, UI_RFA_MODE_1, UI_RFA_MODE_2,
+    UI_RFA_VOICE, UI_RFA_VOICE_GUIDANCE, UI_RFA_VOICE_LANGUAGE_INDEX, UI_RFA_INDEX_FMT, UI_RFA_VOICE_STATE_FMT,
+    UI_RFA_SUPPORT, UI_RFA_SHOULDER, UI_RFA_STOMACH, UI_RFA_WAIST, UI_RFA_KNEE,
+    UI_RFA_READ_ONLY, UI_RFA_READ_ONLY_FMT, UI_RFA_READ_ONLY_NOTE, UI_RFA_WAITING,
+    UI_RFA_SAVE_CLOSE, UI_RFA_DISCARD_CLOSE, UI_RFA_GAMEPAD_HINT,
+
+    // 本地账号面板：错误保存为 ID，在绘制时按当前菜单语言取文案。
+    UI_ACCOUNT_TITLE, UI_ACCOUNT_FIRST_START, UI_ACCOUNT_WELCOME, UI_ACCOUNT_EDIT_USER, UI_ACCOUNT_CREATE_USER,
+    UI_ACCOUNT_INTRO_CREATE, UI_ACCOUNT_INTRO_EDIT, UI_ACCOUNT_NAME, UI_ACCOUNT_NAME_LIMIT, UI_ACCOUNT_AVATAR,
+    UI_ACCOUNT_PRESET_FMT, UI_ACCOUNT_CHOOSING_IMAGE, UI_ACCOUNT_IMPORT_IMAGE, UI_ACCOUNT_USE_PRESET,
+    UI_ACCOUNT_CUSTOM_NOTE, UI_ACCOUNT_SAVE, UI_ACCOUNT_CANCEL, UI_ACCOUNT_PAD_HINT, UI_ACCOUNT_DELETE_CONFIRM,
+    UI_ACCOUNT_IN_USE, UI_ACCOUNT_LAST_USER, UI_ACCOUNT_DELETE_SAVE, UI_ACCOUNT_NO_SAVE, UI_ACCOUNT_DELETE,
+    UI_ACCOUNT_LOCAL_USERS, UI_ACCOUNT_LIST_NOTE, UI_ACCOUNT_PLAYER, UI_ACCOUNT_DEFAULT, UI_ACCOUNT_ACTIVE_DEFAULT, UI_ACCOUNT_OPEN,
+    UI_ACCOUNT_CUSTOM_AVATAR, UI_ACCOUNT_PRESET_AVATAR, UI_ACCOUNT_SET_DEFAULT, UI_ACCOUNT_EDIT, UI_ACCOUNT_EMPTY,
+    UI_ACCOUNT_CREATE_NEW, UI_ACCOUNT_SAVED_NOTE, UI_ACCOUNT_CLOSE, UI_ACCOUNT_ERROR_IMAGE, UI_ACCOUNT_ERROR_UPDATE,
+    UI_ACCOUNT_ERROR_CREATE, UI_ACCOUNT_ERROR_DELETE, UI_ACCOUNT_ERROR_DEFAULT,
     UI_TEXT_COUNT
 } UiTextId;
 
 // UTF-8 text for id in the language of ov_language(); English when the catalog has no row for that language.
 const char *ui_text(UiTextId id);
-// The same for an explicit catalog language ("en", "ja", "fr", "de", "it", "es", "nl", "pt", "ru", "zh-Hans",
-// "zh-Hant", "ko"); an empty entry gives the English text.
+// The same for an explicit catalog language ("en", "ja", "fr", "de", "it", "es", "nl", "pt", "pt-BR", "ru",
+// "zh-Hans", "zh-Hant", "ko"); an empty entry gives the English text.
 const char *ui_text_in(const char *lang, UiTextId id);
 // 1 when the row of lang has its own text for id (no fallback to English), for the probe.
 int ui_text_defined(const char *lang, UiTextId id);
 // The catalog language for a Switch language code ("en-GB" -> "en", "zh-CN" -> "zh-Hans", ...).
 const char *ui_text_lang(const char *switch_code);
 
-// Menu text: ui_text_in(menu language, id). The menu language is XC3_MENU_LANG ("en" / "ru"); unset, Russian when the
-// system UI language is Russian, else English. Follows a live change of the setting.
+// Menu text: ui_text_in(menu language, id). XC3_MENU_LANG accepts every catalog language; unset follows the system UI
+// language when it has a catalog and otherwise falls back to English. Follows live changes to the setting.
+const char *menu_language_code(void);
+// 字体图集报告可用脚本；缺少对应系统字体时仅显示英文，不覆盖用户保存的语言选择。
+void menu_set_font_available(const char *lang, int available);
 const char *menu_text(UiTextId id);

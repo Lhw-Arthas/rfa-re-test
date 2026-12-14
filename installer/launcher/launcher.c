@@ -9,14 +9,48 @@
 
 #include "launcher_text.h"
 
-#define LANGID_RUSSIAN 0x19
 #define PATH_CHARS (MAX_PATH * 2)
+
+static const wchar_t *title_for_language(WORD langid)
+{
+    switch (langid & 0x3ff) {
+    case 0x11: return LAUNCHER_TITLE_JA;
+    case 0x0c: return LAUNCHER_TITLE_FR;
+    case 0x07: return LAUNCHER_TITLE_DE;
+    case 0x10: return LAUNCHER_TITLE_IT;
+    case 0x0a: return LAUNCHER_TITLE_ES;
+    case 0x13: return LAUNCHER_TITLE_NL;
+    case 0x16: return LAUNCHER_TITLE_PT_BR;
+    case 0x19: return LAUNCHER_TITLE_RU;
+    case 0x12: return LAUNCHER_TITLE_KO;
+    case 0x04: return ((langid >> 10) == 1 || (langid >> 10) == 3 || (langid >> 10) == 5)
+                        ? LAUNCHER_TITLE_ZH_HANT : LAUNCHER_TITLE_ZH_HANS;
+    default: return LAUNCHER_TITLE_EN;
+    }
+}
+
+static const wchar_t *missing_python_for_language(WORD langid)
+{
+    switch (langid & 0x3ff) {
+    case 0x11: return LAUNCHER_PYTHON_MISSING_JA;
+    case 0x0c: return LAUNCHER_PYTHON_MISSING_FR;
+    case 0x07: return LAUNCHER_PYTHON_MISSING_DE;
+    case 0x10: return LAUNCHER_PYTHON_MISSING_IT;
+    case 0x0a: return LAUNCHER_PYTHON_MISSING_ES;
+    case 0x13: return LAUNCHER_PYTHON_MISSING_NL;
+    case 0x16: return LAUNCHER_PYTHON_MISSING_PT_BR;
+    case 0x19: return LAUNCHER_PYTHON_MISSING_RU;
+    case 0x12: return LAUNCHER_PYTHON_MISSING_KO;
+    case 0x04: return ((langid >> 10) == 1 || (langid >> 10) == 3 || (langid >> 10) == 5)
+                        ? LAUNCHER_PYTHON_MISSING_ZH_HANT : LAUNCHER_PYTHON_MISSING_ZH_HANS;
+    default: return LAUNCHER_PYTHON_MISSING_EN;
+    }
+}
 
 static void fail(void)
 {
-    int russian = (GetUserDefaultUILanguage() & 0x3ff) == LANGID_RUSSIAN;
-    MessageBoxW(NULL, russian ? LAUNCHER_PYTHON_MISSING_RU : LAUNCHER_PYTHON_MISSING_EN,
-                russian ? LAUNCHER_TITLE_RU : LAUNCHER_TITLE_EN, MB_OK | MB_ICONERROR);
+    WORD langid = GetUserDefaultUILanguage();
+    MessageBoxW(NULL, missing_python_for_language(langid), title_for_language(langid), MB_OK | MB_ICONERROR);
 }
 
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, int show)

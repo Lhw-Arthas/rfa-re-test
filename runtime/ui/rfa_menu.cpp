@@ -13,8 +13,8 @@
 //   原版的 1 是 State::cFinish 返回标题，不能用于关闭菜单）。游戏读到 ExitReason 后
 //   ov_web.c 立即 signaling 退出事件并撤掉菜单，游戏随后走 WaitForExit/Finalize。
 //
-// 注意：这里只使用 ASCII 标签。运行时的 ImGui 字体只合并了 CJK 字体的少量
-// 语言名字形，直接写中文会显示成方块；英文标签在任何宿主字体下都可读。
+// All visible text comes from ui_text.c through the runtime menu language. The menu font atlas merges the glyphs required
+// by its selected catalog, so non-Latin labels remain readable when a translation is present.
 #include <atomic>
 #include <stdio.h>
 #include <string.h>
@@ -22,6 +22,10 @@
 #include "imgui.h"
 #include "imgui_internal.h"   // ImMin / ImMax
 #include "rfa_menu.h"
+
+extern "C" {
+#include "ui_text.h"
+}
 
 static RfaMenuValues g_init;      // Start 时 URL 里的原始值（用于“不保存”恢复）
 static RfaMenuValues g_cur;       // 当前控件值（控件只在 Present 线程修改）
@@ -124,12 +128,10 @@ extern "C" void rfa_menu_layout(uint32_t w, uint32_t h, float scale) {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoSavedSettings);
 
-    ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1), "Ring Fit Adventure - Personal Menu");
+    ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1), "%s", menu_text(UI_RFA_TITLE));
     ImGui::SameLine();
-    ImGui::TextDisabled("(host-rendered, replaces ToolMenu.htdocs)");
-    ImGui::TextDisabled("Changes are sent to the game as you edit them. "
-                        "\"Save & Close\" keeps them; \"Discard & Close\" restores the values "
-                        "the menu opened with.");
+    ImGui::TextDisabled("%s", menu_text(UI_RFA_SUBTITLE));
+    ImGui::TextDisabled("%s", menu_text(UI_RFA_DESCRIPTION));
     ImGui::Separator();
 
     // 底部按钮先预留高度，滚动区占满剩余空间。
@@ -142,37 +144,37 @@ extern "C" void rfa_menu_layout(uint32_t w, uint32_t h, float scale) {
         // 已经按下“保存/不保存”后不再接受编辑；退出消息已经排队，
         // 此时再改控件只会改本地值而不会送达游戏。
         ImGui::BeginDisabled(g_done);
-        if (ImGui::CollapsingHeader("Sound", ImGuiTreeNodeFlags_DefaultOpen)) {
-            slider("BGM volume", &g_cur.bgm, 0, 100, "BgmVolume");
-            slider("Voice volume", &g_cur.voice, 0, 100, "VoiceVolume");
-            slider("Sound effects volume", &g_cur.se, 0, 100, "SeVolume");
+        if (ImGui::CollapsingHeader(menu_text(UI_RFA_SOUND), ImGuiTreeNodeFlags_DefaultOpen)) {
+            slider(menu_text(UI_RFA_BGM), &g_cur.bgm, 0, 100, "BgmVolume");
+            slider(menu_text(UI_RFA_VOICE_VOLUME), &g_cur.voice, 0, 100, "VoiceVolume");
+            slider(menu_text(UI_RFA_EFFECTS_VOLUME), &g_cur.se, 0, 100, "SeVolume");
         }
 
-        if (ImGui::CollapsingHeader("Controllers", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (ImGui::CollapsingHeader(menu_text(UI_RFA_CONTROLLERS), ImGuiTreeNodeFlags_DefaultOpen)) {
             int vib_hi = ImMax(3, ImMax(g_cur.ring_vib, g_cur.leg_vib));
-            slider("Ring-Con vibration", &g_cur.ring_vib, 0, vib_hi, "RingVibrationLevel");
-            slider("Leg strap vibration", &g_cur.leg_vib, 0, vib_hi, "LegVibrationLevel");
-            toggle("Leg strap mode", &g_cur.leg_mode, "LegModeChange");
+            slider(menu_text(UI_RFA_RING_VIBRATION), &g_cur.ring_vib, 0, vib_hi, "RingVibrationLevel");
+            slider(menu_text(UI_RFA_LEG_VIBRATION), &g_cur.leg_vib, 0, vib_hi, "LegVibrationLevel");
+            toggle(menu_text(UI_RFA_LEG_MODE), &g_cur.leg_mode, "LegModeChange");
         }
 
-        if (ImGui::CollapsingHeader("Profile and exercise", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (ImGui::CollapsingHeader(menu_text(UI_RFA_PROFILE), ImGuiTreeNodeFlags_DefaultOpen)) {
             // 运动强度：游戏/存档是 0 基（0..29），原版个人菜单显示 +1 后的 1..30。
             // 用户存档显示 2 时 URL data[3] 是 1。界面显示 1 基，回传仍用 0 基，
             // 因为游戏的 SetExerciseLoad 处理函数把消息里的数值直接存进存档字段。
             int load_ui = g_cur.exercise_load + 1;
-            if (ImGui::SliderInt("Exercise load", &load_ui, 1, 30)) {
+            if (ImGui::SliderInt(menu_text(UI_RFA_EXERCISE_LOAD), &load_ui, 1, 30)) {
                 g_cur.exercise_load = load_ui - 1;
                 send_int("SetExerciseLoad", g_cur.exercise_load);
             }
             int age_hi = ImMax(120, g_cur.age);
-            if (ImGui::SliderInt("Age (0 = not set)", &g_cur.age, 0, age_hi))
+            if (ImGui::SliderInt(menu_text(UI_RFA_AGE_NOT_SET), &g_cur.age, 0, age_hi))
                 send_int("Age", g_cur.age);
             const char *unit = g_cur.weight_unit == 1 ? "lb" : g_cur.weight_unit == 2 ? "unit" : "kg";
             int weight = weight_of(g_cur);
             int weight_hi = g_cur.weight_unit == 1 ? 440 : 220;
             weight_hi = ImMax(weight_hi, weight);
             char label[64];
-            snprintf(label, sizeof label, "Weight (%s)", unit);
+            snprintf(label, sizeof label, menu_text(UI_RFA_WEIGHT), unit);
             // 游戏用两条独立的 setter 更新公制/英制字段；原版网页只发一个数值，
             // 游戏会根据当前单位选择对应字段，所以这里也只需要发一个 Weight 命令。
             if (ImGui::SliderInt(label, &weight, 1, weight_hi)) {
@@ -182,38 +184,39 @@ extern "C" void rfa_menu_layout(uint32_t w, uint32_t h, float scale) {
                     g_cur.weight_a = weight;
                 send_int("Weight", weight);
             }
-            if (ImGui::Combo("Fit Battle", &g_cur.fit_battle, "Off\0Mode 1\0Mode 2\0"))
+            char modes[96];
+            snprintf(modes, sizeof modes, "%s%c%s%c%s%c", menu_text(UI_RFA_OFF), 0, menu_text(UI_RFA_MODE_1), 0,
+                     menu_text(UI_RFA_MODE_2), 0);
+            if (ImGui::Combo(menu_text(UI_RFA_FIT_BATTLE), &g_cur.fit_battle, modes))
                 send_int("FitBattle", g_cur.fit_battle);
         }
 
-        if (ImGui::CollapsingHeader("Voice", ImGuiTreeNodeFlags_DefaultOpen)) {
-            toggle("Voice guidance", &g_cur.voice_on, "VoiceMode");
+        if (ImGui::CollapsingHeader(menu_text(UI_RFA_VOICE), ImGuiTreeNodeFlags_DefaultOpen)) {
+            toggle(menu_text(UI_RFA_VOICE_GUIDANCE), &g_cur.voice_on, "VoiceMode");
             if (g_cur.voice_lang_count > 0 || g_cur.voice_language > 0) {
                 // 原版 URL 的 [35] 是“可选语音语言状态”：0 表示没有可选语言，
                 // 1/2/3 表示可用数量。不要把它当成上界开放，否则会多给出一档
                 // 可能越界的索引；同时保证当前的存档值仍在滑条范围内。
                 int hi = ImMax(g_cur.voice_language,
                                g_cur.voice_lang_count > 0 ? g_cur.voice_lang_count - 1 : 0);
-                if (ImGui::SliderInt("Voice language index", &g_cur.voice_language, 0, hi,
-                                     "Index %d"))
+                if (ImGui::SliderInt(menu_text(UI_RFA_VOICE_LANGUAGE_INDEX), &g_cur.voice_language, 0, hi,
+                                     menu_text(UI_RFA_INDEX_FMT)))
                     send_int("VoiceLanguage", g_cur.voice_language);
-                ImGui::TextDisabled("The game reports voice-language state %d.",
-                                    g_cur.voice_lang_count);
+                ImGui::TextDisabled(menu_text(UI_RFA_VOICE_STATE_FMT), g_cur.voice_lang_count);
             }
         }
 
-        if (ImGui::CollapsingHeader("Support (avoid strain)", ImGuiTreeNodeFlags_DefaultOpen)) {
-            support_toggle("Shoulder support", 1, "Shoulder");
-            support_toggle("Stomach support", 2, "Stomach");
-            support_toggle("Waist support", 4, "Waist");
-            support_toggle("Knee support", 8, "Knee");
+        if (ImGui::CollapsingHeader(menu_text(UI_RFA_SUPPORT), ImGuiTreeNodeFlags_DefaultOpen)) {
+            support_toggle(menu_text(UI_RFA_SHOULDER), 1, "Shoulder");
+            support_toggle(menu_text(UI_RFA_STOMACH), 2, "Stomach");
+            support_toggle(menu_text(UI_RFA_WAIST), 4, "Waist");
+            support_toggle(menu_text(UI_RFA_KNEE), 8, "Knee");
         }
 
-        if (ImGui::CollapsingHeader("Read-only values")) {
-            ImGui::TextDisabled("OutGame=%d  language=%d  HighSettingSlider=%d  data.valid=%d",
-                                g_cur.outgame, g_cur.language, g_cur.high_setting, g_cur.valid);
-            ImGui::TextDisabled("Ring Fit Adventure 1.2.0 - the original menu is an offline web page; "
-                                "this page mirrors the settings it edits.");
+        if (ImGui::CollapsingHeader(menu_text(UI_RFA_READ_ONLY))) {
+            ImGui::TextDisabled(menu_text(UI_RFA_READ_ONLY_FMT), g_cur.outgame, g_cur.language, g_cur.high_setting,
+                                g_cur.valid);
+            ImGui::TextDisabled("%s", menu_text(UI_RFA_READ_ONLY_NOTE));
         }
         ImGui::EndDisabled();
     }
@@ -221,10 +224,10 @@ extern "C" void rfa_menu_layout(uint32_t w, uint32_t h, float scale) {
 
     ImGui::Separator();
     if (g_done) {
-        ImGui::TextDisabled("Waiting for the game to close the menu...");
+        ImGui::TextDisabled("%s", menu_text(UI_RFA_WAITING));
     } else {
         float bw = 190.0f * scale;
-        if (ImGui::Button("Save & Close", ImVec2(bw, 0))) {
+        if (ImGui::Button(menu_text(UI_RFA_SAVE_CLOSE), ImVec2(bw, 0))) {
             apply_all(g_cur);   // 完整最终快照，保证每一项都送达游戏
             g_done = true;
             // ExitReason 1 在原版里是“结束/返回标题”（State::cFinish）；普通
@@ -232,13 +235,13 @@ extern "C" void rfa_menu_layout(uint32_t w, uint32_t h, float scale) {
             rfa_web_finish(0);
         }
         ImGui::SameLine();
-        if (ImGui::Button("Discard & Close", ImVec2(bw, 0))) {
+        if (ImGui::Button(menu_text(UI_RFA_DISCARD_CLOSE), ImVec2(bw, 0))) {
             apply_all(g_init);   // 完整恢复打开菜单时的快照
             g_done = true;
             rfa_web_finish(0);
         }
         ImGui::SameLine();
-        ImGui::TextDisabled("Use the gamepad to select a button");
+        ImGui::TextDisabled("%s", menu_text(UI_RFA_GAMEPAD_HINT));
         // 不把 B / Esc 直接映射成“不保存关闭”：ImGui 自己用它们取消下拉框/导航，
         // 同一帧的按键状态会同时触发这里，导致误关整个菜单。底部两个按钮已经
         // 可以用 D-pad + A 完整操作。

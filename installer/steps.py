@@ -855,8 +855,7 @@ def ensure_shared_fonts(ctx):
     fonts = ctx.dest / 'fonts'
     if not firmware:
         if not fonts_ready(fonts):
-            rep.warning('字体: 未选择 Switch 固件目录/固件 zip，已跳过系统共享字体提取；需要系统字体的文字可能不显示。'
-                        '可重新运行安装器并在固件一栏选择固件来补齐。')
+            rep.warning('warn.fonts_no_firmware')
         return
     firmware = Path(firmware)
     if fonts_ready(fonts, firmware):
@@ -864,7 +863,7 @@ def ensure_shared_fonts(ctx):
         return
     keys = getattr(ctx.options, 'keys', None)
     if not keys:
-        rep.warning('字体: 已选择固件但未提供 prod.keys，已跳过系统共享字体提取。')
+        rep.warning('warn.fonts_no_keys')
         return
     rep.log(f'fonts: extracting from {firmware} with hactool')
     try:
@@ -881,8 +880,7 @@ def ensure_shared_fonts(ctx):
                 shutil.copytree(work / 'logs', kept, dirs_exist_ok=True)
         except OSError as copy_error:
             rep.log(f'fonts: could not keep the hactool logs: {copy_error}')
-        rep.warning(f'字体: 从固件提取共享字体失败，已跳过：{e}。游戏仍可启动；缺字体时中文/韩文文字可能显示空白。'
-                    f'修正固件或 prod.keys 后重新运行安装器即可。详细日志（若已生成）：{kept}')
+        rep.warning('warn.fonts_extract_failed', error=str(e), log_path=str(kept))
         remove(work)
 
 

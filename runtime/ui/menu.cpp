@@ -296,19 +296,30 @@ static int vk_up(const MenuTarget *t) {
 // Roboto Medium (Latin, Cyrillic, dashes and quotes) at 26 px per 1080 lines, with the glyphs of the Japanese, Korean
 // and Chinese language names merged in from a system font when there is one (each language is named in its own script).
 // Made again when the window height changes; the old texture goes after the queue is idle (CreateFontsTexture).
-static const ImWchar kRanges[] = {0x0020, 0x00FF, 0x0400, 0x052F, 0x2010, 0x2027, 0};
+static const ImWchar kRanges[] = {0x0020, 0x00FF, 0x0152, 0x0153, 0x0400, 0x052F, 0x2010, 0x2027, 0};
 static const struct { const char *lang; UiTextId name; } kCjk[] = {
     {"ja", UI_MENU_LANGNAME_JA}, {"ko", UI_MENU_LANGNAME_KO}, {"zh-Hans", UI_MENU_LANGNAME_ZH_HANS},
     {"zh-Hant", UI_MENU_LANGNAME_ZH_HANT},
 };
 
-// 只把非拉丁码点交给 CJK 字体；ASCII 仍由 Roboto 提供，避免合并字体覆盖原有字形。
-static void add_cjk_codepoints(ImFontGlyphRangesBuilder &b, const char *s) {
+// 账号名称的不同脚本分别合并到匹配字体；ASCII 仍由 Roboto 提供，避免覆盖原有字形。
+static int account_codepoint_class(uint32_t cp) {
+    if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) ||
+        (cp >= 0xF900 && cp <= 0xFAFF)) return 1;
+    if (cp >= 0x3000 && cp <= 0x30FF) return 2;
+    if ((cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0x1100 && cp <= 0x11FF) ||
+        (cp >= 0x3130 && cp <= 0x318F) || (cp >= 0xA960 && cp <= 0xA97F) ||
+        (cp >= 0xD7B0 && cp <= 0xD7FF)) return 4;
+    return 0;
+}
+
+static int account_script_mask(const char *s) {
+    int mask = 0;
     for (const unsigned char *p = (const unsigned char *)s; p && *p;) {
         uint32_t cp;
         int n;
         if (*p < 0x80) { p++; continue; }
-        else if ((*p & 0xE0) == 0xC0) { cp = *p & 0x1F; n = 2; }
+        if ((*p & 0xE0) == 0xC0) { cp = *p & 0x1F; n = 2; }
         else if ((*p & 0xF0) == 0xE0) { cp = *p & 0x0F; n = 3; }
         else if ((*p & 0xF8) == 0xF0) { cp = *p & 0x07; n = 4; }
         else { p++; continue; }
@@ -319,19 +330,17 @@ static void add_cjk_codepoints(ImFontGlyphRangesBuilder &b, const char *s) {
             cp = (cp << 6) | (*q & 0x3F);
         }
         p = bad ? p + 1 : q;
-        if (!bad && cp >= 0x1100 && cp <= 0xFFFF) b.AddChar((ImWchar)cp);
+        if (!bad) mask |= account_codepoint_class(cp);
     }
+    return mask;
 }
 
-// 账号面板的用户名可能是中文/日文/韩文：在系统 CJK 字体里合并这些字符的字形，
-// 否则 InputText 与用户卡片只会显示方块。
-static const char *cjk_lang_for_text(const char *s) {
-    int kana = 0, han = 0, hangul = 0;
+static void add_account_codepoints(ImFontGlyphRangesBuilder &b, const char *s, int mask, int han_font) {
     for (const unsigned char *p = (const unsigned char *)s; p && *p;) {
         uint32_t cp;
         int n;
-        if (*p < 0x80) { cp = *p; n = 1; }
-        else if ((*p & 0xE0) == 0xC0) { cp = *p & 0x1F; n = 2; }
+        if (*p < 0x80) { p++; continue; }
+        if ((*p & 0xE0) == 0xC0) { cp = *p & 0x1F; n = 2; }
         else if ((*p & 0xF0) == 0xE0) { cp = *p & 0x0F; n = 3; }
         else if ((*p & 0xF8) == 0xF0) { cp = *p & 0x07; n = 4; }
         else { p++; continue; }
@@ -342,18 +351,20 @@ static const char *cjk_lang_for_text(const char *s) {
             cp = (cp << 6) | (*q & 0x3F);
         }
         p = bad ? p + 1 : q;
-        if (cp >= 0x3040 && cp <= 0x30FF) kana = 1;
-        else if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0xF900 && cp <= 0xFAFF))
-            han = 1;
-        else if ((cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0x1100 && cp <= 0x11FF)) hangul = 1;
+        int kind = bad ? 0 : account_codepoint_class(cp);
+        if (kind && ((kind == 1 && han_font) || (kind != 1 && (mask & kind)))) b.AddChar((ImWchar)cp);
     }
-    if (hangul) return "ko";
-    if (kana) return "ja";
-    return han ? "zh-Hans" : nullptr;
+}
+
+static const char *account_han_font(int mask, const char *menu_lang) {
+    if (mask & 4) return "ko";
+    if (mask & 2) return "ja";
+    return !strcmp(menu_lang, "zh-Hant") ? "zh-Hant" : "zh-Hans";
 }
 
 static int g_account_font_rev = -1;   // account_ui_font_revision() at the last font build
 static uint64_t g_font_rev_ns;
+static char g_menu_font_lang[16];
 
 static int fonts_up(float scale) {
     enum { N = sizeof kCjk / sizeof *kCjk };
@@ -365,9 +376,11 @@ static int fonts_up(float scale) {
     uint8_t *data[N] = {};
     uint64_t data_size[N] = {};
     ImVector<ImWchar> ranges[N];
-    int merged = 0, added_account = 0;
+    int merged = 0, selected_font = 0, account_loaded_mask = 0;
     const char *extra = account_ui_font_names();
-    const char *extra_lang = cjk_lang_for_text(extra);
+    int account_mask = account_script_mask(extra);
+    const char *menu_lang = menu_language_code();
+    const char *han_lang = account_han_font(account_mask, menu_lang);
     for (int i = 0; i < N; i++) {
         char path[512];
         uint64_t size = 0;
@@ -376,24 +389,34 @@ static int fonts_up(float scale) {
         merged++;
         ImFontGlyphRangesBuilder b;
         b.AddText(ui_text_in("en", kCjk[i].name));
-        if (extra_lang && !strcmp(kCjk[i].lang, extra_lang)) {
-            add_cjk_codepoints(b, extra);
-            added_account = 1;
+        if (!strcmp(menu_lang, kCjk[i].lang)) {
+            for (int id = UI_MENU_FIRST; id <= UI_MENU_LAST_ID; id++) b.AddText(ui_text_in(menu_lang, (UiTextId)id));
+            for (int id = UI_RFA_TITLE; id <= UI_RFA_GAMEPAD_HINT; id++) b.AddText(ui_text_in(menu_lang, (UiTextId)id));
+            for (int id = UI_ACCOUNT_TITLE; id <= UI_ACCOUNT_ERROR_DEFAULT; id++) b.AddText(ui_text_in(menu_lang, (UiTextId)id));
         }
+        int include_han = !strcmp(kCjk[i].lang, han_lang);
+        if (extra && extra[0] && account_mask)
+            add_account_codepoints(b, extra, account_mask, include_han);
         b.BuildRanges(&ranges[i]);
         ImFontConfig mc;
         mc.MergeMode = true;
         mc.FontDataOwnedByAtlas = false;
-        fa->AddFontFromMemoryTTF(data[i], (int)size, 26.0f * scale, &mc, ranges[i].Data);
+        ImFont *font = fa->AddFontFromMemoryTTF(data[i], (int)size, 26.0f * scale, &mc, ranges[i].Data);
+        if (font && !strcmp(menu_lang, kCjk[i].lang)) selected_font = 1;
+        if (font && account_mask) {
+            if (include_han && (account_mask & 1)) account_loaded_mask |= 1;
+            if (!strcmp(kCjk[i].lang, "ja")) account_loaded_mask |= account_mask & 2;
+            if (!strcmp(kCjk[i].lang, "ko")) account_loaded_mask |= account_mask & 4;
+        }
     }
-    // 系统没有首选语言的字体时，退而用第一个可用的 CJK 字体补上用户名字形。
-    if (extra && extra[0] && extra_lang && !added_account && merged) {
+    int missing_account = account_mask & ~account_loaded_mask;
+    if (extra && extra[0] && missing_account && merged) {
         int pick = -1;
         for (int i = 0; i < N; i++)
             if (data[i]) { pick = i; break; }
         if (pick >= 0) {
             ImFontGlyphRangesBuilder eb;
-            add_cjk_codepoints(eb, extra);
+            add_account_codepoints(eb, extra, missing_account, (missing_account & 1) != 0);
             ImVector<ImWchar> er;
             eb.BuildRanges(&er);
             ImFontConfig mc;
@@ -402,14 +425,19 @@ static int fonts_up(float scale) {
             fa->AddFontFromMemoryTTF(data[pick], (int)data_size[pick], 26.0f * scale, &mc, er.Data);
         }
     }
+    // 保存的语言不变；所选脚本缺少字体时让菜单、个人菜单和账号面板统一退回英文。
+    menu_set_font_available(menu_lang, selected_font);
+    if (!selected_font && (!strcmp(menu_lang, "ja") || !strcmp(menu_lang, "ko") ||
+                           !strcmp(menu_lang, "zh-Hans") || !strcmp(menu_lang, "zh-Hant")))
+        rt_log("menu: no system font for %s; displaying English", menu_lang);
     vk_queue_lock();   // the upload submits on the queue and waits for it
     int ok = ImGui_ImplVulkan_CreateFontsTexture();
     vk_queue_unlock();
     fa->ClearInputData();   // the glyphs are in the texture: the font files and the pixels are not needed again
     fa->ClearTexData();
     for (uint8_t *d : data) free(d);
-    rt_log("menu: font atlas at %.1f px, language names from %d of %d system fonts, user-name glyphs %s",
-           26.0f * scale, merged, (int)N, extra_lang ? extra_lang : "none");
+    rt_log("menu: font atlas at %.1f px, language names from %d of %d system fonts, user-name glyph scripts 0x%x",
+           26.0f * scale, merged, (int)N, account_mask);
     g_font_scale = ok ? scale : 0;
     return ok;
 }
@@ -702,9 +730,17 @@ static void tab_controls(float scale) {
 
 static void tab_menu(float scale) {
     opt_begin("##menu", scale);
-    static const UiTextId langs[] = {UI_MENU_MENU_LANG_AUTO, UI_MENU_LANGNAME_EN, UI_MENU_LANGNAME_RU,
-                                     UI_MENU_LANGNAME_PT_BR};
-    opt_choice("XC3_MENU_LANG", UI_MENU_MENU_LANG, langs, 4, UI_MENU_MENU_LANG_DESC);
+    static const char *const lang_values[] = {"", "en", "ja", "fr", "de", "it", "es", "nl", "pt-BR", "ru", "ko",
+                                               "zh-Hans", "zh-Hant"};
+    static const UiTextId lang_names[] = {UI_MENU_MENU_LANG_AUTO, UI_MENU_LANGNAME_EN, UI_MENU_LANGNAME_JA,
+                                          UI_MENU_LANGNAME_FR, UI_MENU_LANGNAME_DE, UI_MENU_LANGNAME_IT,
+                                          UI_MENU_LANGNAME_ES, UI_MENU_LANGNAME_NL, UI_MENU_LANGNAME_PT_BR,
+                                          UI_MENU_LANGNAME_RU, UI_MENU_LANGNAME_KO, UI_MENU_LANGNAME_ZH_HANS,
+                                          UI_MENU_LANGNAME_ZH_HANT};
+    const char *names[sizeof lang_values / sizeof *lang_values];
+    for (int i = 0; i < (int)(sizeof lang_values / sizeof *lang_values); i++) names[i] = menu_text(lang_names[i]);
+    opt_choice_list("XC3_MENU_LANG", UI_MENU_MENU_LANG, lang_values, names,
+                    sizeof lang_values / sizeof *lang_values, UI_MENU_MENU_LANG_DESC);
     // 《健身环大冒险》多用户：设置页只放一个入口，真正的账号管理是独立窗口。
     if (opt_button("##account_manage", UI_MENU_ACCOUNT, UI_MENU_ACCOUNT_DESC)) account_ui_open();
     opt_end();
@@ -1241,7 +1277,8 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     int account_rev = account_ui_font_revision();
     int font_scale_due = g_font_scale != scale;
     int font_name_due = account_rev != g_account_font_rev;
-    if (font_scale_due || font_name_due) {
+    int font_lang_due = strcmp(g_menu_font_lang, menu_language_code()) != 0;
+    if (font_scale_due || font_name_due || font_lang_due) {
         uint64_t now = plat_now_ns();
         if (font_scale_due || !g_font_rev_ns || now - g_font_rev_ns >= 350000000ull) {
             if (!fonts_up(scale)) {
@@ -1251,6 +1288,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
                 return 0;
             }
             g_account_font_rev = account_rev;
+            snprintf(g_menu_font_lang, sizeof g_menu_font_lang, "%s", menu_language_code());
             g_font_rev_ns = now;
         }
     }

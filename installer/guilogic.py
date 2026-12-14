@@ -24,11 +24,29 @@ from . import state as statefile
 from .events import render
 
 TEXT = Path(__file__).resolve().parent / 'text'
-UI_LANGUAGES = ('en', 'ru')
+UI_LANGUAGES = ('en', 'ja', 'fr', 'de', 'it', 'es', 'nl', 'pt-BR', 'ru', 'ko', 'zh-Hans', 'zh-Hant')
+UI_LANGUAGE_NAMES = {'en': 'English', 'ja': '日本語', 'fr': 'Français', 'de': 'Deutsch', 'it': 'Italiano',
+                     'es': 'Español', 'nl': 'Nederlands', 'pt-BR': 'Português (Brasil)', 'ru': 'Русский',
+                     'ko': '한국어', 'zh-Hans': '简体中文', 'zh-Hant': '繁體中文'}
 STEP_ORDER = ('check', 'extract', 'dlc', 'lift', 'compile', 'prepare', 'cleanup')
 # message parameter -> catalog id prefix of the names that replace its raw values
 PARAM_NAMES = {'lang': 'lang.', 'known': 'lang.', 'step': 'step.', 'input': 'param.input.'}
-LANG_RU = 0x19   # primary language id of Russian in a Windows LANGID
+
+
+def ui_language(code):
+    """The UI catalog for a game language or system locale, with regional variants mapped to their language family."""
+    code = (code or '').replace('_', '-').lower()
+    primary = code.split('-', 1)[0]
+    if primary == 'zh':
+        subtags = code.split('-')[1:]
+        if 'hant' in subtags:
+            return 'zh-Hant'
+        if 'hans' in subtags:
+            return 'zh-Hans'
+        return 'zh-Hant' if any(tag in ('tw', 'hk', 'mo') for tag in subtags) else 'zh-Hans'
+    if primary == 'pt':
+        return 'pt-BR'
+    return primary if primary in UI_LANGUAGES else 'en'
 
 
 def load_texts(lang):
@@ -76,19 +94,24 @@ def flat(value):
 
 
 def windows_ui_language():
-    """'ru' when the display language (Windows; elsewhere LC_ALL, LC_MESSAGES or LANG) is Russian, else 'en'."""
+    """UI language of Windows, or the process locale on other systems."""
     if os.name != 'nt':
         loc = os.environ.get('LC_ALL') or os.environ.get('LC_MESSAGES') or os.environ.get('LANG') or ''
-        return 'ru' if loc.lower().startswith('ru') else 'en'
+        return ui_language(loc.split('.', 1)[0].split('@', 1)[0])
     try:
         langid = ctypes.windll.kernel32.GetUserDefaultUILanguage()
     except (AttributeError, OSError):
         return 'en'
-    return 'ru' if langid & 0x3ff == LANG_RU else 'en'
+    primary = langid & 0x3ff
+    if primary == 0x04:
+        return 'zh-Hant' if (langid >> 10) in (1, 3, 5) else 'zh-Hans'
+    return ui_language({0x09: 'en', 0x11: 'ja', 0x0c: 'fr', 0x07: 'de', 0x10: 'it', 0x0a: 'es',
+                        0x13: 'nl', 0x16: 'pt', 0x19: 'ru', 0x12: 'ko'}.get(primary, 'en'))
 
 
 def default_game_language(ui):
-    return 'ru' if ui == 'ru' else 'en-US'
+    return {'ru': 'ru', 'ja': 'ja', 'fr': 'fr', 'de': 'de', 'it': 'it', 'es': 'es', 'nl': 'nl',
+            'pt-BR': 'pt-BR', 'ko': 'ko', 'zh-Hans': 'zh-CN', 'zh-Hant': 'zh-TW'}.get(ui, 'en-US')
 
 
 def gib(n):
@@ -132,9 +155,8 @@ class Form:
         return self.installed_state() is not None
 
     def problems(self):
-        """Ids of the entries that are missing or wrong, in screen order (the optional firmware messages are literal
-        Chinese). A folder with xc3-install.json needs only itself; the CLI asks for the game files when it must
-        extract again."""
+        """Ids of missing or invalid entries, in screen order. A folder with xc3-install.json needs only itself; the CLI
+        asks for the game files when extraction has to run again."""
         found = []
         update = self.update_mode()
         if not self.dest.strip():
@@ -159,9 +181,9 @@ class Form:
         if self.firmware.strip():
             path = Path(self.firmware.strip())
             if not path.exists():
-                found.append('固件路径不存在（可留空跳过字体提取）')
+                found.append('ui.missing_firmware')
             elif path.is_file() and path.suffix.lower() != '.zip':
-                found.append('固件必须是目录或 .zip 文件（可留空跳过字体提取）')
+                found.append('ui.invalid_firmware')
         return found
 
     def command(self, python, root=None, temp=None, verify=False):

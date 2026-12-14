@@ -829,9 +829,18 @@ static void probe_fonts(void) {
            (unsigned long long)size, path);
 }
 
-// The host catalog (ui_text.c): every menu id has its own English, Russian and Brazilian Portuguese text, the software keyboard keeps its
-// game-language rows, and menu_text follows XC3_MENU_LANG.
+// The host catalog (ui_text.c): menu, RFA and account text use each supported menu language. menu_text follows XC3_MENU_LANG and system language.
 static void probe_menu_text(void) {
+    CHECK(!strcmp(ui_text_lang("zh-Hant-TW"), "zh-Hant") &&
+              !strcmp(ui_text_lang("zh-Hant-HK"), "zh-Hant") &&
+              !strcmp(ui_text_lang("zh_Hant_MO"), "zh-Hant") &&
+              !strcmp(ui_text_lang("zh-hANT-tw"), "zh-Hant") &&
+              !strcmp(ui_text_lang("zh-Hant-CN"), "zh-Hant") &&
+              !strcmp(ui_text_lang("zh-Hans-CN"), "zh-Hans") &&
+              !strcmp(ui_text_lang("zh-Hans-TW"), "zh-Hans") &&
+              !strcmp(ui_text_lang("zh_TW"), "zh-Hant") &&
+              !strcmp(ui_text_lang("zh"), "zh-Hans"),
+          "Chinese script-qualified locales must select the matching catalog");
     static const char *const langs[] = {"en", "ja", "fr", "de", "it", "es", "nl", "pt", "pt-BR", "ru", "zh-Hans", "zh-Hant",
                                         "ko"};
     for (int id = UI_MENU_FIRST; id <= UI_MENU_LAST_ID; id++) {
@@ -841,9 +850,21 @@ static void probe_menu_text(void) {
         CHECK(*ui_text_in("en", (UiTextId)id) && *ui_text_in("ru", (UiTextId)id) && *ui_text_in("pt-BR", (UiTextId)id),
               "menu text id %d is empty", id);
     }
+    static const char *const menu_catalogs[] = {"en", "ja", "fr", "de", "it", "es", "nl", "pt-BR", "ru", "ko",
+                                                 "zh-Hans", "zh-Hant"};
+    for (size_t i = 0; i < sizeof menu_catalogs / sizeof *menu_catalogs; i++) {
+        for (int id = UI_MENU_FIRST; id <= UI_MENU_LAST_ID; id++)
+            CHECK(ui_text_defined(menu_catalogs[i], (UiTextId)id) && *ui_text_in(menu_catalogs[i], (UiTextId)id),
+                  "settings menu text id %d is missing in %s", id, menu_catalogs[i]);
+        CHECK(strstr(ui_text_in(menu_catalogs[i], UI_MENU_VERSION), "%s") &&
+                  strstr(ui_text_in(menu_catalogs[i], UI_MENU_RENDER_SCALE_MODE), "%d") &&
+                  strstr(ui_text_in(menu_catalogs[i], UI_MENU_PRESENT_IN_USE), "%s") &&
+                  strstr(ui_text_in(menu_catalogs[i], UI_MENU_FPS_DISPLAY_HZ), "%.0f"),
+              "settings menu format lost its conversion in %s", menu_catalogs[i]);
+    }
+    CHECK(strcmp(ui_text_in("ja", UI_MENU_CONTINUE), ui_text_in("en", UI_MENU_CONTINUE)) != 0,
+          "Japanese settings menu is not translated");
     CHECK(!ui_text_defined("en", UI_TEXT_COUNT) && !*ui_text_in("ru", UI_TEXT_COUNT), "an id past the catalog gives text");
-    // other languages fall back to English for the menu, and keep their own keyboard texts
-    CHECK(!strcmp(ui_text_in("ja", UI_MENU_CONTINUE), ui_text_in("en", UI_MENU_CONTINUE)), "ja menu text is not English");
     CHECK(!strcmp(ui_text_in("ru", UI_SWKBD_OK), "ОК") && !strcmp(ui_text_in("de", UI_SWKBD_CANCEL), "Abbrechen") &&
           !strcmp(ui_text_in("en", UI_SWKBD_OK), "OK"), "keyboard texts changed");
     // language names: the same string in every row
@@ -854,17 +875,60 @@ static void probe_menu_text(void) {
     // the overlay formats keep their conversions
     CHECK(strstr(ui_text_in("ru", UI_MENU_OV_GAME_PCT), "%.0f%%") && strstr(ui_text_in("ru", UI_MENU_OV_MAX_MS), "%.1f"),
           "overlay format lost its conversion");
-    // menu_text follows the setting live
-    cfg_set("XC3_MENU_LANG", "ru");
-    CHECK(menu_text(UI_MENU_CONTINUE) == ui_text_in("ru", UI_MENU_CONTINUE), "menu_text ignores MENU_LANG=ru");
-    cfg_set("XC3_MENU_LANG", "pt-BR");
-    CHECK(menu_text(UI_MENU_CONTINUE) == ui_text_in("pt-BR", UI_MENU_CONTINUE), "menu_text ignores MENU_LANG=pt-BR");
-    cfg_set("XC3_MENU_LANG", "en");
-    CHECK(menu_text(UI_MENU_CONTINUE) == ui_text_in("en", UI_MENU_CONTINUE), "menu_text did not follow MENU_LANG=en");
+    static const char *const rfa_langs[] = {"en", "ja", "fr", "de", "it", "es", "nl", "pt-BR", "ru", "ko",
+                                             "zh-Hans", "zh-Hant"};
+    for (size_t i = 0; i < sizeof rfa_langs / sizeof *rfa_langs; i++)
+        for (int id = UI_RFA_TITLE; id <= UI_RFA_GAMEPAD_HINT; id++)
+            CHECK(ui_text_defined(rfa_langs[i], (UiTextId)id) && *ui_text_in(rfa_langs[i], (UiTextId)id),
+                  "RFA menu text id %d is missing in %s", id, rfa_langs[i]);
+    CHECK(strcmp(ui_text_in("ru", UI_RFA_TITLE), ui_text_in("en", UI_RFA_TITLE)) != 0 &&
+              strcmp(ui_text_in("pt-BR", UI_RFA_TITLE), ui_text_in("en", UI_RFA_TITLE)) != 0,
+          "personal menu title is untranslated in a supported menu catalog");
+    for (size_t i = 0; i < sizeof rfa_langs / sizeof *rfa_langs; i++)
+        for (int id = UI_ACCOUNT_TITLE; id <= UI_ACCOUNT_ERROR_DEFAULT; id++)
+            CHECK(ui_text_defined(rfa_langs[i], (UiTextId)id) && *ui_text_in(rfa_langs[i], (UiTextId)id),
+                  "account menu text id %d is missing in %s", id, rfa_langs[i]);
+    for (size_t i = 0; i < sizeof rfa_langs / sizeof *rfa_langs; i++) {
+        CHECK(strstr(ui_text_in(rfa_langs[i], UI_ACCOUNT_DELETE_CONFIRM), "%s") &&
+                  strstr(ui_text_in(rfa_langs[i], UI_ACCOUNT_PRESET_FMT), "%d"),
+              "account menu format lost its conversion in %s", rfa_langs[i]);
+        CHECK(strstr(ui_text_in(rfa_langs[i], UI_ACCOUNT_DELETE_SAVE), "profile/save/<uid>") &&
+                  strstr(ui_text_in(rfa_langs[i], UI_ACCOUNT_SAVED_NOTE), "profile/users.json"),
+              "account menu path changed in %s", rfa_langs[i]);
+    }
+    // menu_text follows the setting live, including every language family exposed by the menu.
+    static const char *const menu_langs[] = {"en", "ja", "fr", "de", "it", "es", "nl", "pt-BR", "ru", "ko",
+                                              "zh-Hans", "zh-Hant"};
+    for (size_t i = 0; i < sizeof menu_langs / sizeof *menu_langs; i++) {
+        cfg_set("XC3_MENU_LANG", menu_langs[i]);
+        CHECK(!strcmp(menu_language_code(), menu_langs[i]), "menu language selector did not accept %s", menu_langs[i]);
+    }
+    cfg_set("XC3_MENU_LANG", "zh-Hans");
+    menu_set_font_available("zh-Hans", 0);
+    CHECK(!strcmp(menu_language_code(), "zh-Hans") && !strcmp(menu_text(UI_ACCOUNT_TITLE), ui_text_in("en", UI_ACCOUNT_TITLE)),
+          "missing CJK font must use readable English without changing the saved language");
+    menu_set_font_available("zh-Hans", 1);
+    CHECK(!strcmp(menu_text(UI_ACCOUNT_TITLE), ui_text_in("zh-Hans", UI_ACCOUNT_TITLE)),
+          "restored CJK font did not restore translated menu text");
+    menu_set_font_available("fr", 0);
+    cfg_set("XC3_MENU_LANG", "fr");
+    CHECK(!strcmp(menu_text(UI_ACCOUNT_TITLE), ui_text_in("fr", UI_ACCOUNT_TITLE)),
+          "Latin menu text must not require a CJK system font");
     cfg_set("XC3_MENU_LANG", "");
     const char *sys = plat_ui_language();
-    const char *want = !strncmp(sys, "ru", 2) ? "ru" : !strncmp(sys, "pt", 2) ? "pt-BR" : "en";
-    CHECK(menu_text(UI_MENU_CONTINUE) == ui_text_in(want, UI_MENU_CONTINUE), "menu_text auto ignores the system language");
+    const char *want = !strncmp(sys, "pt", 2) ? "pt-BR" : ui_text_lang(sys);
+    int known = 0;
+    for (size_t i = 0; i < sizeof menu_langs / sizeof *menu_langs; i++) known |= !strcmp(want, menu_langs[i]);
+    if (!known && strlen(sys) >= 2) {
+        for (size_t i = 0; i < sizeof menu_langs / sizeof *menu_langs; i++)
+            if (strlen(menu_langs[i]) == 2 && !strncmp(sys, menu_langs[i], 2)) {
+                want = menu_langs[i];
+                known = 1;
+                break;
+            }
+    }
+    if (!known) want = "en";
+    CHECK(!strcmp(menu_language_code(), want), "menu language auto-selection ignores the system language");
 }
 
 static void probe_main(Cpu *c) {
