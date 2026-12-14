@@ -501,86 +501,32 @@ static void list_gpus(VkInstance inst) {
     g_gpu_n = (int)n;
 }
 
-// The sizes of the two resolution rows. Window sizes fit the monitor, but for the 1920x1080 default; the game resolution
-// has no such limit. 1280x720 is the Steam Deck's (letterboxed in its 1280x800 screen, XC3_PICTURE_FIT). Sizes of another
-// shape are listed only for a monitor of that shape, the monitor's own size and the current value always.
-static const int kWindowSizes[][2] = {{1280, 720}, {1366, 768}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3200, 1800},
-                                      {3840, 2160}};
-static const int kOutputSizes[][2] = {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3200, 1800}, {3840, 2160}};
-static const int kWideSizes[][2] = {{2560, 1080}, {3440, 1440}, {3840, 1080}, {5120, 1440}, {5160, 2160}};
-enum { MAX_SIZES = sizeof kWindowSizes / sizeof *kWindowSizes + sizeof kWideSizes / sizeof *kWideSizes + 2 };
+// 仅提供 16:9 的常用宿主窗口与输出分辨率，避免显示器自定义尺寸或宽屏档位改变画面比例。
+static const int kSupportedSizes[][2] = {{1920, 1080}, {2560, 1440}, {3840, 2160}};
 
-// Within 2%: 2560x1080 and 3440x1440 are both sold as 21:9.
-static bool same_shape(int w, int h, int mw, int mh) {
-    long long a = (long long)w * mh, b = (long long)h * mw;
-    return llabs(a - b) * 50 <= b;
-}
+enum { SUPPORTED_SIZE_COUNT = sizeof kSupportedSizes / sizeof *kSupportedSizes };
 
-// Adds a size where its area puts it, once.
-static int size_add(int (*sz)[2], int n, int w, int h) {
-    for (int i = 0; i < n; i++)
-        if (sz[i][0] == w && sz[i][1] == h) return n;
-    int at = n;
-    while (at > 0 && (long long)sz[at - 1][0] * sz[at - 1][1] > (long long)w * h) at--;
-    memmove(sz[at + 1], sz[at], sizeof sz[0] * (n - at));
-    sz[at][0] = w, sz[at][1] = h;
-    return n + 1;
-}
-
-static void row_sizes(const char *key, UiTextId label, UiTextId desc, const int (*sizes)[2], int count, bool fit) {
-    int sz[MAX_SIZES][2], n = 0, mw = 0, mh = 0, cw = 0, ch = 0;
-    int have = gfx_window_monitor_size(&mw, &mh);
-    for (int i = 0; i < count; i++) {
-        int w = sizes[i][0], h = sizes[i][1];
-        if (fit && have && (w > mw || h > mh) && !(w == 1920 && h == 1080)) continue;
-        n = size_add(sz, n, w, h);
-    }
-    for (size_t i = 0; have && i < sizeof kWideSizes / sizeof *kWideSizes; i++) {
-        int w = kWideSizes[i][0], h = kWideSizes[i][1];
-        if (!same_shape(w, h, mw, mh) || (fit && (w > mw || h > mh))) continue;
-        n = size_add(sz, n, w, h);
-    }
-    if (have && mw <= 7680 && mh <= 4320) n = size_add(sz, n, mw, mh);   // resolution.c's limit
-    if (sscanf(cfg_value(key), "%dx%d", &cw, &ch) == 2) n = size_add(sz, n, cw, ch);
-    char vals[MAX_SIZES][24], shown[MAX_SIZES][32];
-    const char *pv[MAX_SIZES], *pn[MAX_SIZES];
-    for (int i = 0; i < n; i++) {
-        snprintf(vals[i], sizeof vals[i], "%dx%d", sz[i][0], sz[i][1]);
-        snprintf(shown[i], sizeof shown[i], "%d × %d", sz[i][0], sz[i][1]);   // U+00D7, the multiplication sign
+static void row_sizes(const char *key, UiTextId label, UiTextId desc) {
+    char vals[SUPPORTED_SIZE_COUNT][24], shown[SUPPORTED_SIZE_COUNT][32];
+    const char *pv[SUPPORTED_SIZE_COUNT], *pn[SUPPORTED_SIZE_COUNT];
+    int cur = 0;
+    for (int i = 0; i < SUPPORTED_SIZE_COUNT; i++) {
+        snprintf(vals[i], sizeof vals[i], "%dx%d", kSupportedSizes[i][0], kSupportedSizes[i][1]);
+        snprintf(shown[i], sizeof shown[i], "%d × %d", kSupportedSizes[i][0], kSupportedSizes[i][1]);
         pv[i] = vals[i];
         pn[i] = shown[i];
+        if (!strcmp(cfg_value(key), vals[i])) cur = i;
     }
-    opt_choice_list(key, label, pv, pn, n, desc);
+    opt_choice_list(key, label, pv, pn, SUPPORTED_SIZE_COUNT, desc, cur);
 }
 
 static void row_window_size(void) {
-    row_sizes("XC3_WINDOW_SIZE", UI_MENU_WINDOW_SIZE, UI_MENU_WINDOW_SIZE_DESC, kWindowSizes,
-              sizeof kWindowSizes / sizeof *kWindowSizes, true);
+    row_sizes("XC3_WINDOW_SIZE", UI_MENU_WINDOW_SIZE, UI_MENU_WINDOW_SIZE_DESC);
 }
 
-// The game resolution (resolution.c).
+// 游戏输出目标分辨率由 resolution.c 的宿主尺寸路径使用。
 static void row_output_res(void) {
-    row_sizes("XC3_OUTPUT_RES", UI_MENU_OUTPUT_RES, UI_MENU_OUTPUT_RES_DESC, kOutputSizes,
-              sizeof kOutputSizes / sizeof *kOutputSizes, false);
-}
-
-// The render scale, with the shares DLSS names shown by their mode (vk_sl.cpp vk_sl_evaluate picks the mode by share).
-static void row_render_scale(void) {
-    static const char *const vals[] = {"game", "33", "50", "58", "67", "75", "100"};
-    static const UiTextId modes[] = {UI_TEXT_COUNT, UI_MENU_MODE_ULTRA_PERF, UI_MENU_MODE_PERF, UI_MENU_MODE_BALANCED,
-                                     UI_MENU_MODE_QUALITY, UI_TEXT_COUNT, UI_TEXT_COUNT};
-    enum { N = sizeof vals / sizeof *vals };
-    char shown[N][64];
-    const char *names[N];
-    names[0] = menu_text(UI_MENU_RENDER_SCALE_GAME);
-    for (int i = 1; i < N; i++) {
-        if (modes[i] != UI_TEXT_COUNT)
-            snprintf(shown[i], sizeof shown[i], menu_text(UI_MENU_RENDER_SCALE_MODE), menu_text(modes[i]), atoi(vals[i]));
-        else
-            snprintf(shown[i], sizeof shown[i], "%s %%", vals[i]);
-        names[i] = shown[i];
-    }
-    opt_choice_list("XC3_RENDER_SCALE", UI_MENU_RENDER_SCALE, vals, names, N, UI_MENU_RENDER_SCALE_DESC);
+    row_sizes("XC3_OUTPUT_RES", UI_MENU_OUTPUT_RES, UI_MENU_OUTPUT_RES_DESC);
 }
 
 // HDR output (vk_hdr.c); its levels only while it is on.
@@ -648,25 +594,11 @@ static void row_game_lang(void) {
     opt_choice_list("XC3_LANG", UI_MENU_GAME_LANG, vals, names, n, UI_MENU_GAME_LANG_DESC, cur);
 }
 
-// The frame limit (frame_rate.c): unset, the older fps60 = 0 still means 30. The monitor choice shows the rate it gives.
-static void row_fps_limit() {
-    // 40 and 45: the Steam Deck's screen runs at 40 to 60 Hz (the OLED to 90); 40 divides 40 and 120 Hz evenly
-    static const char *const vals[] = {"30", "40", "45", "60", "90", "120", "144", "165", "240", "360", "display"};
-    static const UiTextId ids[] = {UI_MENU_FPS_30, UI_MENU_FPS_40,  UI_MENU_FPS_45,  UI_MENU_FPS_60,
-                                   UI_MENU_FPS_90, UI_MENU_FPS_120, UI_MENU_FPS_144, UI_MENU_FPS_165,
-                                   UI_MENU_FPS_240, UI_MENU_FPS_360, UI_MENU_FPS_DISPLAY};
-    enum { N = sizeof vals / sizeof *vals };
-    const char *names[N];
-    for (int i = 0; i < N; i++) names[i] = menu_text(ids[i]);
-    static char display[64];
-    double hz = gfx_window_refresh_hz();
-    if (hz > 0) {
-        snprintf(display, sizeof display, menu_text(UI_MENU_FPS_DISPLAY_HZ), hz);
-        names[N - 1] = display;
-    }
-    const char *set = cfg_get("XC3_FPS_LIMIT"), *old = cfg_get("XC3_FPS60");
-    int cur = (!set || !*set) && old && !strcmp(old, "0") ? 0 : -1;
-    opt_choice_list("XC3_FPS_LIMIT", UI_MENU_FPS_LIMIT, vals, names, N, UI_MENU_FPS_LIMIT_DESC, cur);
+// 固定帧率设置仅展示 60 FPS，不提供其他档位。
+static void row_fps_limit(void) {
+    static const char *const vals[] = {"60"};
+    const char *names[] = {menu_text(UI_MENU_FPS_60)};
+    opt_choice_list("XC3_FPS_LIMIT", UI_MENU_FPS_LIMIT, vals, names, 1, UI_MENU_FPS_LIMIT_DESC, 0);
 }
 
 // The menu's name of a XC3_VK_PRESENT mode (gfx_window_present_mode); NULL for another.
@@ -704,7 +636,6 @@ static void tab_screen(float scale) {
     opt_begin("##screen", scale);
     opt_toggle("XC3_FULLSCREEN", UI_MENU_FULLSCREEN, UI_MENU_FULLSCREEN_DESC);
     row_window_size();
-    opt_toggle("XC3_VRR", UI_MENU_VRR, UI_MENU_VRR_DESC);
     static const UiTextId present[] = {UI_MENU_PRESENT_MAILBOX, UI_MENU_PRESENT_VSYNC, UI_MENU_PRESENT_IMMEDIATE};
     opt_choice("XC3_VK_PRESENT", UI_MENU_PRESENT, present, 3, UI_MENU_PRESENT_DESC, present_note());
     row_gpu();
@@ -712,21 +643,9 @@ static void tab_screen(float scale) {
     opt_choice("XC3_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf, 3, UI_MENU_PERF_OVERLAY_DESC);
     opt_group(UI_MENU_GRAPHICS);
     row_output_res();
-    row_render_scale();
-    static const UiTextId dyn[] = {UI_MENU_OFF, UI_MENU_ON};
-    opt_choice("XC3_DYNAMIC_RES", UI_MENU_DYNAMIC_RES, dyn, 2, UI_MENU_DYNAMIC_RES_DESC);
     static const UiTextId up[] = {UI_MENU_UPSCALER_FSR, UI_MENU_UPSCALER_BILINEAR, UI_MENU_UPSCALER_FSR3,
                                   UI_MENU_UPSCALER_DLSS, UI_MENU_UPSCALER_DLAA};
     opt_choice("XC3_UPSCALER", UI_MENU_UPSCALER, up, 5, UI_MENU_UPSCALER_DESC, upscaler_note());
-    static const UiTextId fg[] = {UI_MENU_FRAME_GEN_OFF, UI_MENU_FRAME_GEN_DLSS, UI_MENU_FRAME_GEN_FSR};
-    opt_choice("XC3_FRAME_GEN", UI_MENU_FRAME_GEN, fg, 3, UI_MENU_FRAME_GEN_DESC);
-    if (!strcmp(cfg_value("XC3_FRAME_GEN"), "dlss")) {   // vk_sl.cpp vk_sl_fg_present
-        static const char *const mv[] = {"2", "3", "4", "5", "6"};
-        static const char *const mn[] = {"2x", "3x", "4x", "5x", "6x"};
-        opt_choice_list("XC3_FRAME_GEN_MULTI", UI_MENU_FRAME_GEN_MULTI, mv, mn, 5, UI_MENU_FRAME_GEN_MULTI_DESC);
-    }
-    static const UiTextId fit[] = {UI_MENU_PICTURE_FIT_KEEP, UI_MENU_PICTURE_FIT_STRETCH};
-    opt_choice("XC3_PICTURE_FIT", UI_MENU_PICTURE_FIT, fit, 2, UI_MENU_PICTURE_FIT_DESC);
     opt_slider("XC3_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
     row_dlss_preset();
     static const UiTextId reflex[] = {UI_MENU_OFF, UI_MENU_ON, UI_MENU_REFLEX_BOOST};

@@ -107,7 +107,7 @@ static const CfgMeta metas[] = {
     {"PICTURE_FIT", "keep", "keep|stretch", LIVE}, {"UI_FIT", "1", "0|1", RESTART},
     {"DEVICE_PROFILE", "auto", "auto|desktop|deck", RESTART},
     // Game
-    {"FPS_LIMIT", "60", "30|40|45|60|90|120|144|165|240|360|display", LIVE}, {"FPS60", "1", "0|1", LIVE}, {"FRAME_QUEUE", "0", "0|1", LIVE},
+    {"FPS_LIMIT", "60", "60", LIVE}, {"FPS60", "1", "0|1", LIVE}, {"FRAME_QUEUE", "0", "0|1", LIVE},
     {"CUTSCENE_30", "1", "1|mixed|0", RESTART},
     {"REALTIME", "1", "0|1", RESTART}, {"CLOTH_REALTIME", "1", "0|1", RESTART},
     {"HIGHFPS_FIX", "1", "0|1", RESTART},
@@ -221,14 +221,11 @@ int cfg_load(const char *path) {
 // key the player sets wins and resetting a key in the menu returns to the profile's value. XC3_DEVICE_PROFILE = auto
 // (default: the Steam Deck when the firmware says so), desktop (none) or deck.
 //
-// The Steam Deck (LCD Jupiter, OLED Galileo; 1280x800, 16:10, 4 Zen 2 cores, RDNA 2 with 8 CUs sharing 16 GB): the game
-// at 1280x720 with its own 5/6 scene, letterboxed in the 16:10 screen (XC3_PICTURE_FIT) until the game draws 16:10
-// itself; fullscreen and vsync, as gamescope composes Game Mode; 30 fps, as the console runs: the game steps whole 60 Hz
-// vsyncs (frame_rate.c vsyncs_store), so a limit between 30 and 60 would also run at 30.
+// Steam Deck 的默认输出固定为 1920x1080 与 60 FPS；16:10 面板由宿主按比例显示 16:9 画面。
 // Starting points to replace with measured ones (docs/tester-guide.md, Steam Deck).
 static const struct { const char *key, *value; } DECK[] = {
-    {"FULLSCREEN", "1"}, {"WINDOW_SIZE", "1280x800"}, {"OUTPUT_RES", "1280x720"}, {"RENDER_SCALE", "game"},
-    {"VK_PRESENT", "fifo"}, {"FPS_LIMIT", "30"},
+    {"FULLSCREEN", "1"}, {"WINDOW_SIZE", "1920x1080"}, {"OUTPUT_RES", "1920x1080"}, {"RENDER_SCALE", "game"},
+    {"VK_PRESENT", "fifo"}, {"FPS_LIMIT", "60"},
 };
 static int profile = -1;   // 0 none, 1 Steam Deck
 

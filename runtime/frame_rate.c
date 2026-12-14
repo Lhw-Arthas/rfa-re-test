@@ -124,9 +124,7 @@ void frame_step_init(void) {
 
 int frame_step_realtime(void) { return step_word != NULL; }
 
-// The frame limit (menu, XC3_FPS_LIMIT, live): 30 to 360 in the menu's steps, any whole rate from 30 to 360, or display (the
-// refresh rate of the window's monitor). Unset, the older XC3_FPS60=0 still means 30. Without the real-time step the
-// limit stops at 60.
+// Ring Fit keeps a fixed 60 Hz host frame limit; the XC3_FPS_LIMIT setting is not consulted by this build.
 #define LIMIT_MIN_HZ 30
 #define LIMIT_MAX_HZ 360
 static unsigned limit_seen;
@@ -134,13 +132,7 @@ static int limit_read;
 static int limit_hz = -1;   // 0: display; -1 before the first read (declared above vsyncs_store)
 
 static int limit_parse(void) {
-    const char *e = cfg_get("XC3_FPS_LIMIT"), *old = cfg_get("XC3_FPS60");
-    if (!e || !*e) return old && !strcmp(old, "0") ? 30 : 60;
-    if (!strcmp(e, "display")) return 0;
-    char *end;
-    long n = strtol(e, &end, 10);
-    if (!*end && n >= LIMIT_MIN_HZ && n <= LIMIT_MAX_HZ) return (int)n;
-    rt_log("frame rate: XC3_FPS_LIMIT=%s is not 30..360 or display; 60", e);
+    // Ring Fit 的此构建固定使用 60 FPS，不接受 XC3 配置中的其他帧率。
     return 60;
 }
 
@@ -162,14 +154,9 @@ static void frame_limit_live(void) {
 // Shown frames per drawn frame; the Vulkan back end's frame generation (vk_fg.c) overrides this.
 __attribute__((weak)) int gfx_frame_gen_factor(void) { return 1; }
 
-// With a variable refresh rate (XC3_VRR=1) the limit stays a little under the monitor's refresh rate, so frames never
-// reach its top, where vsync would hold them a whole refresh: refresh - refresh^2 / 3600 (NVIDIA Reflex's cap, 116 at
-// 120 Hz, 138 at 144 Hz).
+// 固定 60 FPS 时不应用 VRR 预留帧时间，避免 60 Hz 屏幕被压到 59 FPS。
 static double vrr_cap(double hz) {
-    double r = gfx_window_refresh_hz();
-    if (r < LIMIT_MIN_HZ || strcmp(cfg_value("XC3_VRR"), "1")) return hz;
-    double top = r - r * r / 3600;
-    return hz > top ? top : hz;
+    return hz;
 }
 
 uint64_t frame_step_cap_ns(void) {

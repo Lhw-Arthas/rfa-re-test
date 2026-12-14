@@ -73,8 +73,10 @@ int gfx_cfg_fullscreen(void) { return cfg_bool("XC3_FULLSCREEN"); }
 
 void gfx_cfg_window_size(int *w, int *h) {
     int x = 0, y = 0;
-    if (sscanf(cfg_value("XC3_WINDOW_SIZE"), "%dx%d", &x, &y) != 2 || x < 640 || y < 360 || x > 7680 || y > 4320)
-        sscanf(cfg_meta("WINDOW_SIZE")->def, "%dx%d", &x, &y);   // unparsable or out of range: the default
+    // 窗口配置同样只接受三种 16:9 档位，旧配置中的非标准尺寸回落到默认值。
+    if (sscanf(cfg_value("XC3_WINDOW_SIZE"), "%dx%d", &x, &y) != 2 ||
+        !((x == 1920 && y == 1080) || (x == 2560 && y == 1440) || (x == 3840 && y == 2160)))
+        sscanf(cfg_meta("WINDOW_SIZE")->def, "%dx%d", &x, &y);
     *w = x;
     *h = y;
 }
@@ -639,12 +641,10 @@ static void save_capture(const char *path) {
     rt_log("gfx: menu test shot %s (%dx%d)", path, g_cap_w, g_cap_h);
 }
 
-// The rectangle {x, y, w, h} of a dw x dh swapchain image the cw x ch picture goes into: the whole image with
-// XC3_PICTURE_FIT=stretch, else the largest one of the picture's own aspect ratio, centred (a 16:9 picture on the Steam
-// Deck's 1280x800 screen gets bars of 40 rows above and below; a wider window, bars at the sides).
+// 窗口和显示器比例与 16:9 不同时始终等比缩放并居中，不拉伸游戏画面。
 void gfx_fit_rect(int cw, int ch, int dw, int dh, int out[4]) {
     out[0] = out[1] = 0, out[2] = dw, out[3] = dh;
-    if (cw <= 0 || ch <= 0 || !strcmp(cfg_value("XC3_PICTURE_FIT"), "stretch")) return;
+    if (cw <= 0 || ch <= 0) return;
     if ((int64_t)dw * ch > (int64_t)dh * cw) out[2] = (int)(((int64_t)dh * cw + ch / 2) / ch);   // window wider: pillarbox
     else out[3] = (int)(((int64_t)dw * ch + cw / 2) / cw);                                        // taller: letterbox
     out[2] += out[2] & 1, out[3] += out[3] & 1;   // even sizes keep the bars equal
