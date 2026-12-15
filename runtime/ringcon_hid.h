@@ -53,6 +53,8 @@ typedef struct {
 void ringcon_hid_status(RingconHidStatus *out);
 // 调整实时量程和灵敏度。范围限制由驱动再次校验；灵敏度以千分比传入。
 void ringcon_hid_set_config(int squeeze_range, int pull_range, int sensitivity);
+// 执行 F6 的静止归零：将当前真实压力样本设为零点；没有 Ring-Con 样本时返回 0。
+int ringcon_hid_calibrate_idle(void);
 
 // 启动后台枚举/读取线程。幂等；重复调用只会在第一次真正创建线程。
 // 由 ipc_hid.c 在 HID 共享内存映射完成后调用，ipc_hidbus.c 也会在第一次启用

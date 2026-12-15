@@ -135,6 +135,9 @@
 // 重新握手最多每 RINGCON_REINIT_COOLDOWN_NS（3 秒）一次，避免持续假死时刷屏/刷握手。
 #define RINGCON_FROZEN_FRAMES       120              // 60 Hz 下约 2 秒
 #define RINGCON_REINIT_COOLDOWN_NS  3000000000ull    // 自动重初始化限流：3 秒
+#define RINGCON_FORCE_STALE_NS     1000000000ull    // 超过 1 秒无有效压力样本，禁止读数/归零
+#define RINGCON_REPORT_STALL_NS    2000000000ull    // 超过 2 秒无压力报告，触发总线重初始化
+#define RINGCON_IR_WAIT_RIGHT_TIMEOUT_NS 30000000000ull // 等待右 Joy-Con 最多 30 秒，避免游戏无限等相机
 
 // 《健身环大冒险》适配：Ring-Con 静止零点（idle）的锁定窗口（2026-12-02 实机反馈）。
 // 实机多份日志测得物理 Ring-Con 的静止零点稳定在 2788..2868 左右。
@@ -310,6 +313,7 @@ typedef struct {
     int16_t gyro_off[3], gyro_scale[3];
 
     int ring_enabled;               // 右手柄：Ring-Con 外部设备轮询已成功配置
+    uint64_t ring_poll_started_ns;   // 最近一次成功配置的起点，覆盖从未收到首帧压力的停流情况
     uint64_t next_ring_try_ns;      // 还没检测到 Ring-Con 时的下一次重试时间
 
     // 《健身环大冒险》适配：Ring-Con MCU 会话状态（详见 ring_setup 的说明）。
@@ -320,6 +324,15 @@ typedef struct {
     //   other_reply_logs：等待目标子命令回复期间收到的“其它 0x21 echo”诊断次数。
     int mcu_ready;
     int ring_fail_run;
+    // 设备线程私有：累计完整握手失败（不仅是 0x59），用于滑轨拔插后的冷重连兜底。
+    // seen_active 与冷却截止时间跨 HID 会话保留：从未接过环时不自动关闭手柄，
+    // 而环一直未插回时，自动冷重连最多每 30 秒一次，避免频繁中断按键/六轴。
+    int ring_seen_active;
+    int ring_setup_failures;
+    // 握手虽成功、压力却连续冻结的恢复次数；真正收到变化样本才清零。
+    // 这样“永远为 0、永远锁不了零点”也能升级为右侧冷重连。
+    int ring_stall_recoveries;
+    uint64_t ring_cold_retry_ns;
     uint64_t noise_seed;
     int noise_logged;
     int other_reply_logs;
@@ -338,6 +351,7 @@ typedef struct {
     // ---- 《健身环大冒险》适配：红外相机会话（只有右手柄设备线程访问这些字段） ----
     int ir_comm;                    // 1 = 已切到 0x31/IR 模式，0x31 数据片需要 ACK
     int ir_session;                 // 1 = 红外会话已建立（MCU 在 IR 模式，正在收 0x31）
+    uint32_t ir_request_seq;         // 本次初始化绑定的 IR 请求序号，防止取消/切换后沿用旧配置
     int ir_stream_ready;            // 1 = 寄存器配置完成，0x31 数据片可以转发给游戏
     unsigned ir_host_mode;          // 游戏请求的 TeraPlugin 模式（5/6/7/0xA）
     unsigned ir_cam_mode;           // 实际下发的 MCU IR 模式（8/9/10）
@@ -411,6 +425,9 @@ typedef struct {
 // 红外会话的跨线程请求/状态（ipc_irs 服务线程登记请求，右手柄线程执行）。
 // 只用原子读写，不需要 g_lock：这些值都是单个 32 位字，且没有复合不变量。
 static volatile int32_t g_ir_want;          // 1 = 请求进入红外数据流
+static volatile uint32_t g_ir_request_seq;  // 每次开始/取消都递增，拒绝过期初始化结果
+static PlatMutex g_ir_request_lock = PLAT_MUTEX_INIT; // 串行化新请求与旧会话失败提交
+static uint64_t g_ir_wait_right_deadline_ns; // 请求排队等右 Joy-Con 的截止时间，受 g_ir_request_lock 保护
 static volatile int32_t g_ir_right_connected; // 右侧 Joy-Con 是否在线（publish_* 维护）
 static volatile int32_t g_ir_state;         // 0=idle 1=setup 2=stream 3=failed
 static volatile int32_t g_ir_host_mode;     // 游戏请求的 TeraPlugin 模式
@@ -428,6 +445,7 @@ typedef struct {
     int ring_valid;                 // 右手柄：Ring-Con 零点已确认，可以发布力度
     int ring_ready;                 // 右手柄：Ring-Con 轮询配置成功
     int16_t ring_raw;               // 最近一次原始压力值
+    uint64_t ring_sample_ns;         // 最近一次真实压力样本时间，用于拒绝陈旧读数/F6 归零
     int16_t ring_idle;              // 稳定静止窗口的均值（归一化零点）
     // 《健身环大冒险》适配：固定标准行程（归一化的分母），不再是历史峰值的 min/max。
     //   squeeze_range：推压（force > idle）从 0 到满格所需的原始增量，默认 1500；
@@ -554,6 +572,9 @@ static int ringcon_hotkey_down(HWND w, int vk) {
     return (GetAsyncKeyState(vk) & 0x8000) != 0;   // bit 15：当前是否按下
 }
 
+// 右设备线程可能在定义之前调用；调用时须持有 g_lock。
+static int ringcon_calibrate_idle_locked(int16_t *idle_out);
+
 // F5/F6/F7/F9 热键轮询：只在右手柄的设备线程里调用（handle_report 每收到一帧 0x30
 // 报告调用一次，约 60 Hz），因此不需要额外的线程。
 //
@@ -607,19 +628,7 @@ static void ringcon_hotkeys_poll(JoyDev *d) {
 
     plat_mutex_lock(&g_lock);
     SideState *st = &g_side[RINGCON_SIDE_RIGHT];
-    if (e_idle) {
-        if (st->ring_raw_seen) {
-            st->ring_idle = st->ring_raw;
-            st->ring_valid = 1;             // 立即生效，不再等 2 帧自动锁定
-            st->ring_cal_n = 0;             // 清空自动锁定窗口状态
-            st->ring_cal_pos = 0;
-            st->ring_cal_logs = 0;
-            st->ring_calpeak_active = 0;    // 零点变了，正在进行的推压标定作废
-            idle_zero = st->ring_raw;
-        } else {
-            warn_no_raw = 1;
-        }
-    }
+    if (e_idle && !ringcon_calibrate_idle_locked(&idle_zero)) warn_no_raw = 1;
     if (e_sq) {
         if (!st->ring_raw_seen)
             warn_no_raw = 1;
@@ -1136,7 +1145,7 @@ static uint8_t mcu_crc8(const uint8_t *data, unsigned n) {
 // 实机日志证明 MCU 刚开启时不会立即应答：0x22 与 0x21 之后各等待 70 ms
 // （用户要求的 60–80 ms 区间），给 MCU 固件足够时间进入 Standby 并准备外部总线，
 // 然后再用 0x59 查询设备 ID；否则 0x59 全部超时，游戏提示“Ring-Con 未应答”。
-static int ring_setup(JoyDev *d) {
+static int ring_setup_attempt(JoyDev *d) {
     uint8_t rep[0x30];
     // 《健身环大冒险》适配：MCU 会话只在“第一次”建立（0x22 打开 + 0x21 配置
     // Standby）。之后每 1 秒的重试只做 0x59 查询，理由（三份实机日志对比）：
@@ -1261,9 +1270,41 @@ static int ring_setup(JoyDev *d) {
     return 1;
 }
 
-// Ring-Con 外部轮询从未连接/重连转为成功时，只重置一次本轮力度校准状态。
-// 这样不会沿用上一次设备会话的零点、冻结计数或 F7 峰值；真实力度在后续报告中
-// 重新采到 4 帧静止值后才开放给游戏，避免把连接瞬间的握持/推压误当作零点。
+// 撤销当前压力会话：握手/红外切换期间不能把旧样本交给菜单、F6 或游戏。
+// 只清力度与校准状态，不影响 Joy-Con 按键、六轴和用户行程设置。
+static void ringcon_force_invalidate(void) {
+    plat_mutex_lock(&g_lock);
+    SideState *st = &g_side[RINGCON_SIDE_RIGHT];
+    st->ring_ready = 0;
+    st->ring_valid = 0;
+    st->ring_raw_seen = 0;
+    st->ring_sample_ns = 0;
+    st->ring_cal_n = 0;
+    st->ring_cal_pos = 0;
+    st->ring_calpeak_active = 0;
+    st->ring_frozen_run = 0;
+    plat_mutex_unlock(&g_lock);
+}
+
+// 完整握手的统一入口：无论失败发生在 MCU 配置、0x59、0x5C 还是 0x5A，
+// 都计入连续失败次数。旧 ring_fail_run 仅统计 0x59，无法覆盖其它阶段卡住的情况。
+static int ring_setup(JoyDev *d) {
+    ringcon_force_invalidate();
+    int ok = ring_setup_attempt(d);
+    if (ok) {
+        d->ring_seen_active = 1;
+        d->ring_setup_failures = 0;
+        d->ring_poll_started_ns = kern_now_ns();
+    } else if (!ringcon_reconnect_pending(d)) {
+        // F5 中断握手不算硬件故障；饱和计数避免长时间拔环时整数溢出。
+        if (d->ring_setup_failures < 3) d->ring_setup_failures++;
+    }
+    return ok;
+}
+
+// Ring-Con 外部轮询从未连接/重连转为成功时，只重置本轮力度零点和 F7 校准状态。
+// 冻结计数的比较基准 ring_frozen_last 则保留：连续恢复失败时，只有新压力值真正变化
+// 才能清空设备线程的冷重连升级计数，避免握手成功后首帧把“仍冻结”误判为恢复。
 static void ringcon_force_reset_on_attach(void) {
     plat_mutex_lock(&g_lock);
     SideState *st = &g_side[RINGCON_SIDE_RIGHT];
@@ -1272,13 +1313,13 @@ static void ringcon_force_reset_on_attach(void) {
     st->ring_raw = 0;
     st->ring_idle = 0;
     st->ring_raw_seen = 0;
+    st->ring_sample_ns = 0;
     st->ring_cal_n = 0;
     st->ring_cal_pos = 0;
     st->ring_cal_logs = 0;
     st->ring_calpeak_active = 0;
     st->ring_calpeak_rise = 0;
     st->ring_frozen_run = 0;
-    st->ring_frozen_last = 0;
     if (st->squeeze_range <= 0) st->squeeze_range = g_default_squeeze;
     if (st->pull_range <= 0) st->pull_range = g_default_pull;
     plat_mutex_unlock(&g_lock);
@@ -1762,6 +1803,7 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
     st->reports++;
     if (ring_now) {
         st->ring_raw_seen = 1;   // 热键校准的前提：至少收到过一帧真实压力值
+        st->ring_sample_ns = now;
         if (!st->ring_valid) {
             // 《健身环大冒险》适配：idle 零点防误锁（常量说明见文件顶部的 RINGCON_IDLE_*）。
             // 只要最近 4 帧原始压力值都落在 RINGCON_IDLE_MIN..RINGCON_IDLE_MAX、且极差
@@ -1823,12 +1865,17 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
         }
         // ---- 外部总线假死看门狗（《健身环大冒险》适配，2026-12-02 实机反馈） ----
         // 真实 Ring-Con 即使平放静止，应变片 ADC 每秒也有 ±1..4 的自然热噪声跳动；
-        // ring_valid 之后若连续 RINGCON_FROZEN_FRAMES（120）帧原始 force 一比特未变
+        // 轮询开启后若连续 RINGCON_FROZEN_FRAMES（120）帧原始 force 一比特未变
         // （完全卡在同一整数，或 0），说明 MCU 外部轮询已断流（假死）。此时作废零点
         // 并置位重新握手请求；真正的 ring_setup 由 device_thread 在安全点执行
         // （不能在本函数里调用：handle_report 可能正被 ring_setup 的等待窗口调用，
         // 递归重入会破坏 MCU 会话状态）。
-        if (st->ring_valid) {
+        // 不依赖 ring_valid：握手后恒为 0 的样本无法锁零点，但同样必须被看门狗检测。
+        // 真实变化样本才清除连续冻结恢复计数；仅握手成功不能证明压力通道已恢复。
+        {
+            // 压力值相对上次观测发生变化即证明通道恢复；不能依赖 frozen_run>0，
+            // 因为触发重握手时 frozen_run 会先清零。
+            if (force != st->ring_frozen_last) d->ring_stall_recoveries = 0;
             if (st->ring_frozen_run > 0 && force == st->ring_frozen_last) {
                 if (st->ring_frozen_run < 1000000) st->ring_frozen_run++;
             } else {
@@ -1840,15 +1887,15 @@ static void handle_report(JoyDev *d, const uint8_t *buf, int n) {
                 now >= st->ring_reinit_last_ns + RINGCON_REINIT_COOLDOWN_NS) {
                 st->ring_reinit_last_ns = now;
                 st->ring_frozen_run = 0;
-                st->ring_valid = 0;             // 作废零点，重新走 2 帧自动锁定
+                st->ring_valid = 0;             // 作废零点，重新走 4 帧自动锁定
+                st->ring_raw_seen = 0;          // F6 不得在恢复前使用冻结样本
                 st->ring_calpeak_active = 0;    // 冻结期间的推压标定同样作废
+                if (d->ring_stall_recoveries < 3) d->ring_stall_recoveries++;
+                d->ring_enabled = 0;           // 安全点重握手前暂停压力解析/发布
                 frozen_trigger = 1;
                 frozen_force = (int)force;
                 d->ring_watchdog_reinit = 1;    // 右线程：稍后在 device_thread 重新握手
             }
-        } else {
-            st->ring_frozen_last = force;
-            st->ring_frozen_run = 0;
         }
         st->ring_raw = force;
         idle = st->ring_idle;
@@ -2428,32 +2475,100 @@ static void ir_restore_after_ir(JoyDev *d, int hard) {
     d->ring_enabled = 0;
     d->next_ring_try_ns = kern_now_ns();           // 外循环立即重试 Ring-Con
     // 失败状态（3）保留给服务端读取；正常停止回到 idle（0）。
-    if (__atomic_load_n(&g_ir_state, __ATOMIC_RELAXED) != 3)
+    plat_mutex_lock(&g_ir_request_lock);
+    if (__atomic_load_n(&g_ir_state, __ATOMIC_RELAXED) != 3 &&
+        !__atomic_load_n(&g_ir_want, __ATOMIC_ACQUIRE))
         __atomic_store_n(&g_ir_state, 0, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&g_ir_request_lock);
+}
+
+// 声明位于失败出口之前：过期会话的失败不能清除/覆盖更新的 IR 请求。
+static int ir_cancelled(JoyDev *d);
+static int ir_request_is_current(const JoyDev *d);
+
+// 检查序号与提交失败必须在同一临界区，不能在检查之后被 begin/end 插入。
+// 此锁不覆盖 HID 命令/等待，避免设备线程长时间阻塞服务端登记请求。
+static int ir_commit_failure(JoyDev *d) {
+    plat_mutex_lock(&g_ir_request_lock);
+    int current = ir_request_is_current(d);
+    if (current) {
+        __atomic_store_n(&g_ir_want, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_ir_state, 3, __ATOMIC_RELEASE);
+        g_ir_wait_right_deadline_ns = 0;
+        irs_hle_tera_fail();
+    }
+    plat_mutex_unlock(&g_ir_request_lock);
+    return current;
+}
+
+static int ir_expire_waiting_request(void) {
+    uint64_t now = kern_now_ns();
+    int expired = 0;
+    plat_mutex_lock(&g_ir_request_lock);
+    uint64_t deadline = g_ir_wait_right_deadline_ns;
+    if (__atomic_load_n(&g_ir_want, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&g_ir_right_connected, __ATOMIC_ACQUIRE) && deadline && now >= deadline) {
+        __atomic_store_n(&g_ir_want, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_ir_state, 3, __ATOMIC_RELEASE);
+        g_ir_wait_right_deadline_ns = 0;
+        irs_hle_tera_fail();
+        expired = 1;
+    }
+    plat_mutex_unlock(&g_ir_request_lock);
+    if (expired)
+        rt_log("[HLE_WARN] ringcon-hid: IR request expired after 30 s waiting for the right Joy-Con; "
+               "camera marked unavailable");
+    return expired;
 }
 
 static void ir_fail_session(JoyDev *d, const char *why) {
+    if (!ir_commit_failure(d)) {
+        ir_cancelled(d);
+        return;
+    }
     rt_log("[HLE_WARN] ringcon-hid: IR session failed (%s); host mode=%u cam mode=%u; "
            "camera marked unavailable so the game can fall back", why, d->ir_host_mode, d->ir_cam_mode);
-    __atomic_store_n(&g_ir_want, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_ir_state, 3, __ATOMIC_RELEASE);   // 3 = failed
-    irs_hle_tera_fail();
     ir_restore_after_ir(d, 0);
 }
 
 // 读错误导致的失败：HID 句柄已经不可用，不再尝试发恢复命令（hard=1）。
 static void ir_hard_fail(JoyDev *d, const char *why) {
+    if (!ir_commit_failure(d)) {
+        ir_restore_after_ir(d, 1);   // 句柄已坏，即使请求过期也不能尝试软恢复命令
+        return;
+    }
     rt_log("[HLE_WARN] ringcon-hid: IR session aborted (%s, GetLastError=%lu); "
            "camera marked unavailable", why, d->last_error);
-    __atomic_store_n(&g_ir_want, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_ir_state, 3, __ATOMIC_RELEASE);
-    irs_hle_tera_fail();
     ir_restore_after_ir(d, 1);
+}
+
+// 初始化/流循环只允许当前仍有效的请求继续；序号变化代表停止或新模式请求已取代它。
+static int ir_request_is_current(const JoyDev *d) {
+    return __atomic_load_n(&g_ir_want, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&g_ir_request_seq, __ATOMIC_ACQUIRE) == d->ir_request_seq;
+}
+
+// 取消旧初始化而不把相机标记为硬件故障，也不覆盖更新请求的 setup 状态。
+static int ir_cancelled(JoyDev *d) {
+    if (ir_request_is_current(d)) return 0;
+    rt_log("[HLE_INFO] ringcon-hid: IR setup cancelled or superseded; discarding stale request");
+    d->ir_session = 0;
+    d->ir_stream_ready = 0;
+    ir_restore_after_ir(d, 0);
+    return 1;
 }
 
 // 打开红外会话：完整的 MCU 握手 + 寄存器配置。成功返回 1 并开始 0x31 数据流。
 // 失败返回 0（内部已调用 ir_fail_session 做清理）。
 static int ir_start_session(JoyDev *d) {
+    d->ir_request_seq = __atomic_load_n(&g_ir_request_seq, __ATOMIC_ACQUIRE);
+    if (ir_cancelled(d)) return 0;
+    // IR 独占 MCU，0x31 报告不含有效压力。先停用压力解析，再撤销旧样本，
+    // 防止初始化等待窗口收到残留 0x30 报告时重新发布旧力度。
+    d->ring_enabled = 0;
+    d->ring_watchdog_reinit = 0;
+    ringcon_force_invalidate();
+    rt_log("[HLE_INFO] ringcon-hid: IR setup suspends Ring-Con force; fresh polling/calibration required after IR");
     d->ir_host_mode = (unsigned)__atomic_load_n(&g_ir_host_mode, __ATOMIC_ACQUIRE);
     d->ir_cam_mode = ir_cam_mode_for_host(d->ir_host_mode);
     // 游戏要求的 IR MCU 版本（SDK RunHandAnalysis = 8.27）。为 0 时退回
@@ -2579,6 +2694,7 @@ static int ir_start_session(JoyDev *d) {
     int off_ok = send_sub(d, 0x22, &off, 1, rep, sizeof rep);
     rt_log("[RingCon] right: IR setup: MCU disable (0x22=0) -> %s", off_ok ? "acked" : "no ack (continuing)");
     pump_reports(d, 40000000ull);
+    if (ir_cancelled(d)) return 0;
     uint8_t on = 1;
     if (!send_sub(d, 0x22, &on, 1, rep, sizeof rep)) {
         ir_fail_session(d, "ENABLE_MCU");
@@ -2586,13 +2702,16 @@ static int ir_start_session(JoyDev *d) {
     }
     rt_log("[RingCon] right: IR setup: MCU enable (0x22=1) -> acked");
     pump_reports(d, 70000000ull);
+    if (ir_cancelled(d)) return 0;
     // jctool step2：使能后先等 MCU 状态报告进入 Standby（模式 1），再下发模式配置。
     // 某些固件在 MCU 刚上电时会丢弃紧接着的 0x21 配置包。
     if (ir_wait_mcu_mode(d, 0x01, 800000000ull) <= 0)
         rt_log("[HLE_WARN] ringcon-hid: MCU did not report Standby within 800 ms; continuing with the IR "
                "mode request anyway");
+    if (ir_cancelled(d)) return 0;
     // 给 MCU/IR 相机 100 ms 稳定时间（期间照常收键/六轴报告）。
     pump_reports(d, 100000000ull);
+    if (ir_cancelled(d)) return 0;
     // 注意：不再额外发送一遍 Standby 配置。jctool 在 0x22 复位后直接等待状态
     // 报告进入 Standby，然后下发 SetMCUMode(IR)；多发的 0x21 配置包在实机上
     // 可能让 MCU 忙于回包，导致紧随其后的 IR 模式命令被丢弃。
@@ -2629,6 +2748,7 @@ static int ir_start_session(JoyDev *d) {
         ir_fail_session(d, "MCU did not enter IR mode 5");
         return 0;
     }
+    if (ir_cancelled(d)) return 0;
 
     // 3.5) 传输诊断探针（可选）：用图像传输模式 0x07 + 4 片（jctool/yuzu 在实机
     //      上验证过的配置）先试一帧。它能明确区分两种失败：
@@ -2680,6 +2800,7 @@ static int ir_start_session(JoyDev *d) {
         ir_fail_session(d, "ConfigureIR (mode not acknowledged)");
         return 0;
     }
+    if (ir_cancelled(d)) return 0;
 
     // 5) 寄存器（分辨率/曝光/LED/增益/外部光滤波/白像素阈值 + LED 强度/降噪/
     //    finalize + hand analysis 专用寄存器）。
@@ -2687,8 +2808,16 @@ static int ir_start_session(JoyDev *d) {
         ir_fail_session(d, "IR register configuration");
         return 0;
     }
+    if (ir_cancelled(d)) return 0;
 
-    // 8) 一切就绪：开始把 300 字节数据片转发给 irs 共享内存。
+    // 成功发布、状态置为 streaming 与首个 ACK 和 begin/end 使用同一把锁。
+    // 这样 stop/new request 不会插入最后一次序号检查与成功发布之间。
+    plat_mutex_lock(&g_ir_request_lock);
+    if (!ir_request_is_current(d)) {
+        plat_mutex_unlock(&g_ir_request_lock);
+        ir_cancelled(d);
+        return 0;
+    }
     d->ir_session = 1;
     d->ir_stream_ready = 1;
     d->ir_last_frag_ns = kern_now_ns();
@@ -2702,6 +2831,7 @@ static int ir_start_session(JoyDev *d) {
     // 主动请求第 0 片，避免某些固件要等第一个 ACK 才开始输出。请求失败也无妨：
     // 流循环每 200 ms 会重发一次，直到相机开始回数据。
     if (ir_ack_frag(d, 0)) d->ir_last_req_ns = d->ir_last_frag_ns;
+    plat_mutex_unlock(&g_ir_request_lock);
     rt_log("[HLE_INFO] ringcon-hid: IR camera streaming (MCU IR mode 0x%02x, %u-byte plugin packets); "
            "place the right thumb on the Joy-Con IR window", d->ir_cam_mode,
            (unsigned)RINGCON_IR_FRAG_BYTES);
@@ -2711,9 +2841,8 @@ static int ir_start_session(JoyDev *d) {
 // 流式循环：只在右手柄设备线程里跑。返回时 d->ir_session 已被清理。
 static void ir_stream_loop(JoyDev *d) {
     while (d->ir_session) {
-        if (!__atomic_load_n(&g_ir_want, __ATOMIC_ACQUIRE)) {
-            rt_log("[HLE_INFO] ringcon-hid: IR stop requested; leaving IR mode (blobs=%u, frag_errors=%u)",
-                   d->ir_blobs, d->ir_frag_errors);
+        if (!ir_request_is_current(d)) {
+            rt_log("[HLE_INFO] ringcon-hid: IR stream request cancelled or superseded");
             ir_restore_after_ir(d, 0);
             return;
         }
@@ -3009,7 +3138,12 @@ static void ir_note_report(JoyDev *d, const uint8_t *r, int n) {
                d->ir_last_has_ffs, d->ir_last_intensity, p[0], p[1], p[2], p[3], p[4], p[5],
                p[6], p[7]);
     }
-    irs_hle_tera_push(p, RINGCON_IR_FRAG_BYTES);
+    // 停止/替换 IR 请求后，不把旧流包写入新会话的 Lifo。
+    // 与 ringcon_hid_ir_end()/begin 共用请求锁，确保取消返回后旧包不能再提交。
+    plat_mutex_lock(&g_ir_request_lock);
+    if (d->ir_stream_ready && ir_request_is_current(d))
+        irs_hle_tera_push(p, RINGCON_IR_FRAG_BYTES);
+    plat_mutex_unlock(&g_ir_request_lock);
 }
 
 // ---- 连接状态发布 ----------------------------------------------------------------------
@@ -3020,7 +3154,13 @@ static void publish_disconnected(int side) {
     int left = g_side[RINGCON_SIDE_LEFT].connected;
     int right = g_side[RINGCON_SIDE_RIGHT].connected;
     plat_mutex_unlock(&g_lock);
-    if (side == RINGCON_SIDE_RIGHT) __atomic_store_n(&g_ir_right_connected, 0, __ATOMIC_RELEASE);
+    if (side == RINGCON_SIDE_RIGHT) {
+        plat_mutex_lock(&g_ir_request_lock);
+        __atomic_store_n(&g_ir_right_connected, 0, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&g_ir_want, __ATOMIC_ACQUIRE) && !g_ir_wait_right_deadline_ns)
+            g_ir_wait_right_deadline_ns = kern_now_ns() + RINGCON_IR_WAIT_RIGHT_TIMEOUT_NS;
+        plat_mutex_unlock(&g_ir_request_lock);
+    }
     rt_log("[HLE_WARN] ringcon-hid: native Joy-Con %s disconnected (L=%d R=%d)", side_name(side), left, right);
     // 重新插拔后允许再次打印“左右都连上”的汇总行。
     if (!left || !right) {
@@ -3039,7 +3179,12 @@ static void publish_connected(int side, int ring_ready) {
     int right = g_side[RINGCON_SIDE_RIGHT].connected;
     int ring = g_side[RINGCON_SIDE_RIGHT].ring_ready;
     plat_mutex_unlock(&g_lock);
-    if (side == RINGCON_SIDE_RIGHT) __atomic_store_n(&g_ir_right_connected, 1, __ATOMIC_RELEASE);
+    if (side == RINGCON_SIDE_RIGHT) {
+        plat_mutex_lock(&g_ir_request_lock);
+        __atomic_store_n(&g_ir_right_connected, 1, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&g_ir_want, __ATOMIC_ACQUIRE)) g_ir_wait_right_deadline_ns = 0;
+        plat_mutex_unlock(&g_ir_request_lock);
+    }
     rt_log("[HLE_INFO] ringcon-hid: connected native Joy-Con %s (PID %#x)", side_name(side),
            (unsigned)side_pid(side));
     if (left && right && ring && !plat_xchg32(&g_logged_pair_ring, 1)) {
@@ -3057,7 +3202,11 @@ static void publish_connected(int side, int ring_ready) {
 static void reset_session_state(JoyDev *d) {
     d->mcu_ready = 0;
     d->ring_enabled = 0;
+    d->ring_poll_started_ns = 0;
     d->ring_fail_run = 0;
+    d->ring_setup_failures = 0;
+    d->ring_stall_recoveries = 0;
+    // ring_seen_active / ring_cold_retry_ns 有意保留，冷重连不能重置自身的限流状态。
     d->other_reply_logs = 0;
     d->noise_seed = 0;
     d->noise_logged = 0;
@@ -3070,6 +3219,34 @@ static void reset_session_state(JoyDev *d) {
     d->ring_watchdog_reinit = 0;
 }
 
+static void ringcon_check_report_silence(JoyDev *d) {
+    if (d->side != RINGCON_SIDE_RIGHT || !d->ring_enabled || d->ir_session ||
+        __atomic_load_n(&g_ir_want, __ATOMIC_ACQUIRE))
+        return;
+    uint64_t now = kern_now_ns();
+    int stalled = 0;
+    plat_mutex_lock(&g_lock);
+    SideState *st = &g_side[RINGCON_SIDE_RIGHT];
+    uint64_t sample_ns = st->ring_sample_ns ? st->ring_sample_ns : d->ring_poll_started_ns;
+    if (sample_ns && now >= sample_ns && now - sample_ns >= RINGCON_REPORT_STALL_NS) {
+        st->ring_valid = 0;
+        st->ring_ready = 0;
+        st->ring_raw_seen = 0;
+        st->ring_sample_ns = 0;
+        st->ring_frozen_run = 0;
+        st->ring_cal_n = 0;
+        st->ring_calpeak_active = 0;
+        stalled = 1;
+    }
+    plat_mutex_unlock(&g_lock);
+    if (stalled) {
+        d->ring_enabled = 0;
+        d->ring_watchdog_reinit = 1;
+        if (d->ring_stall_recoveries < 3) d->ring_stall_recoveries++;
+        rt_log("[HLE_WARN] ringcon-hid: no Ring-Con force report for 2 s; suspending stale input and reinitializing polling");
+    }
+}
+
 // ---- 后台线程 --------------------------------------------------------------------------
 // 每侧一个线程。打开失败时静默等 1 s 再枚举（没有手柄时不刷日志）；
 // 读报告出错视为断开，写回 disconnected 后重新进入枚举循环。
@@ -3080,6 +3257,9 @@ static void device_thread(void *arg) {
     d->side = side;
 
     for (;;) {
+        // 右 Joy-Con 尚未就绪的 IR 排队请求限时 30 秒；超时通知 IRS 降级，
+        // 避免游戏因一直没有相机硬件而无限等待。手柄就绪后截止时间会清零。
+        if (side == RINGCON_SIDE_RIGHT) ir_expire_waiting_request();
         // 《健身环大冒险》适配：F5 一键冷重连（热键检测见 ringcon_hotkeys_poll）。
         // 左右两个设备线程各自比较全局序号；命中后关闭自己的 HID 句柄、清空会话
         // 状态并立即重新枚举/打开（下一轮 if (!d->h) 分支会重走 joy_init 和完整
@@ -3152,6 +3332,26 @@ static void device_thread(void *arg) {
             }
         }
 
+        // 滑轨拔插后，握手失败或握手成功但压力反复冻结，都可能需要 F5 式冷重连。
+        // 在重握手前检查冻结升级请求，避免握手成功立刻掩盖第三次冻结。
+        // 只关闭本线程的右侧句柄；不递增全局 F5 序号，左侧绑腿不受影响。
+        // IR 请求/会话期间不关闭句柄；30 秒冷却跨会话保留，防止重连风暴。
+        if (side == RINGCON_SIDE_RIGHT && !d->ring_enabled && d->ring_seen_active &&
+            (d->ring_setup_failures >= 3 || d->ring_stall_recoveries >= 3) && !d->ir_session &&
+            !__atomic_load_n(&g_ir_want, __ATOMIC_ACQUIRE) && !ringcon_reconnect_pending(d)) {
+            uint64_t now = kern_now_ns();
+            if (now >= d->ring_cold_retry_ns) {
+                d->ring_cold_retry_ns = now + 30000000000ull;
+                rt_log("[HLE_WARN] ringcon-hid: Ring-Con recovery escalation (handshake failures=%d, freezes=%d); "
+                       "automatically cold-reconnecting the right Joy-Con only (30 s cooldown)",
+                       d->ring_setup_failures, d->ring_stall_recoveries);
+                publish_disconnected(side);
+                close_dev(d);
+                reset_session_state(d);
+                continue;
+            }
+        }
+
         // 《健身环大冒险》适配：外部总线假死看门狗（handle_report 在 g_lock 内置位）。
         // 这里在设备线程的安全点重新执行完整 MCU 初始化，避免在报告解析内部递归
         // 调用 ring_setup。只有右手柄（Ring-Con 所在侧）需要。
@@ -3199,12 +3399,16 @@ static void device_thread(void *arg) {
             }
         }
 
+
         int got = dev_read(d, d->in_buf, d->in_len, 250);
         if (got < 0) {
             rt_log("[HLE_WARN] ringcon-hid: Joy-Con %s read failed (GetLastError=%lu): disconnected",
                    side_name(side), d->last_error);
             publish_disconnected(side);
             d->ring_enabled = 0;
+            d->ring_poll_started_ns = 0;
+            d->ring_setup_failures = 0;
+            d->ring_stall_recoveries = 0;
             // MCU/传感器会话随连接一起失效：重连后必须重新 0x22 -> 0x21，
             // 噪声底也要用新传感器的种子重新播种。
             d->mcu_ready = 0;
@@ -3227,7 +3431,10 @@ static void device_thread(void *arg) {
         // 《健身环大冒险》适配：设备静默（0x30 不再到来但句柄未报错）时也轮询一次
         // 热键。F5 因此可以在“MCU 假死且报告停流”的情况下强制关闭/重开 HID 句柄；
         // F6/F7 会按“还没有压力样本”给出警告，F9 仍可重置校准状态。
-        else if (side == RINGCON_SIDE_RIGHT) ringcon_hotkeys_poll(d);
+        else if (side == RINGCON_SIDE_RIGHT) {
+            ringcon_check_report_silence(d);
+            ringcon_hotkeys_poll(d);
+        }
         // 《健身环大冒险》适配：在每个 0x30 报告之后发送 HD 震动。设备线程通常
         // 60 Hz 循环一次，正好与 Joy-Con 的震动刷新节奏一致；跨线程只传 SideState
         // 里的 4 字节块和截止时间，HID 写永远由本线程完成。
@@ -3274,39 +3481,34 @@ int ringcon_hid_side(int side, RingconHidSide *out) {
     return out->connected != 0;
 }
 
+// 统一计算 UI 与游戏实际使用的力度，先施加灵敏度再做最终钳位，避免两个读数口径不一致。
+static float ringcon_normalize_force(int16_t raw, int16_t idle, int squeeze_range, int pull_range, int sensitivity) {
+    int32_t delta = (int32_t)raw - (int32_t)idle;
+    int32_t range = delta >= 0 ? squeeze_range : pull_range;
+    // 调用者持有 g_lock；未单独校准时仍使用菜单/配置指定的行程，而非直接跳回编译期值。
+    if (range <= 0) range = delta >= 0 ? g_default_squeeze : g_default_pull;
+    if (range <= 0) range = delta >= 0 ? RINGCON_SQUEEZE_RANGE_DEFAULT : RINGCON_PULL_RANGE_DEFAULT;
+    float value = (float)delta / (float)range;
+    value *= (float)sensitivity / 1000.0f;
+    if (value > 1.0f) value = 1.0f;
+    if (value < -1.0f) value = -1.0f;
+    return value;
+}
+
 int ringcon_hid_force(int16_t *raw, float *normalized) {
     int ok = 0;
+    uint64_t now = kern_now_ns();
     ringcon_hid_start();
     plat_mutex_lock(&g_lock);
     SideState *st = &g_side[RINGCON_SIDE_RIGHT];
-    if (st->connected && st->ring_valid && st->ring_ready) {
+    int fresh = st->ring_sample_ns && now >= st->ring_sample_ns &&
+                now - st->ring_sample_ns <= RINGCON_FORCE_STALE_NS;
+    if (st->connected && st->ring_valid && st->ring_ready && fresh) {
         ok = 1;
         if (raw) *raw = st->ring_raw;
         if (normalized) {
-            // 《健身环大冒险》适配：固定标准行程归一化（不再使用历史峰值量程）。
-            //   v > 0（推压）：除以 squeeze_range（默认 1500，或 F7 校准值）
-            //   v < 0（拉伸）：除以 pull_range（默认 1800）
-            // 结果严格钳位到 [-1, 1]；行程为 0/未初始化时回退到编译期默认值，
-            // 杜绝除零，也杜绝“用力挤过一次后正常推压只剩 0.1”的旧问题。
-            int32_t v = (int32_t)st->ring_raw - (int32_t)st->ring_idle;
-            float f = 0.0f;
-            if (v > 0) {
-                int32_t range = st->squeeze_range > 0 ? st->squeeze_range
-                                                      : (g_default_squeeze > 0 ? g_default_squeeze
-                                                                               : RINGCON_SQUEEZE_RANGE_DEFAULT);
-                f = (float)v / (float)range;
-            } else if (v < 0) {
-                int32_t range = st->pull_range > 0 ? st->pull_range
-                                                   : (g_default_pull > 0 ? g_default_pull
-                                                                         : RINGCON_PULL_RANGE_DEFAULT);
-                f = (float)v / (float)range;
-            }
-            if (f > 1.0f) f = 1.0f;
-            if (f < -1.0f) f = -1.0f;
-            f *= (float)g_sensitivity / 1000.0f;
-            if (f > 1.0f) f = 1.0f;
-            if (f < -1.0f) f = -1.0f;
-            *normalized = f;
+            *normalized = ringcon_normalize_force(st->ring_raw, st->ring_idle, st->squeeze_range, st->pull_range,
+                                                  g_sensitivity);
         }
     }
     plat_mutex_unlock(&g_lock);
@@ -3342,6 +3544,7 @@ int ringcon_hid_any_connected(void) {
 void ringcon_hid_status(RingconHidStatus *out) {
     if (!out) return;
     memset(out, 0, sizeof *out);
+    uint64_t now = kern_now_ns();
     ringcon_hid_start();
     plat_mutex_lock(&g_lock);
     SideState *left = &g_side[RINGCON_SIDE_LEFT];
@@ -3349,18 +3552,17 @@ void ringcon_hid_status(RingconHidStatus *out) {
     out->left_connected = (uint8_t)left->connected;
     out->right_connected = (uint8_t)right->connected;
     out->ring_ready = (uint8_t)right->ring_ready;
-    out->force_valid = (uint8_t)(right->connected && right->ring_ready && right->ring_valid);
+    int fresh = right->ring_sample_ns && now >= right->ring_sample_ns &&
+                now - right->ring_sample_ns <= RINGCON_FORCE_STALE_NS;
+    out->force_valid = (uint8_t)(right->connected && right->ring_ready && right->ring_valid && fresh);
     out->raw = right->ring_raw;
     out->idle = right->ring_idle;
     out->squeeze_range = right->squeeze_range > 0 ? right->squeeze_range : g_default_squeeze;
     out->pull_range = right->pull_range > 0 ? right->pull_range : g_default_pull;
     out->sensitivity = g_sensitivity;
     if (out->force_valid) {
-        int32_t delta = (int32_t)right->ring_raw - right->ring_idle;
-        int32_t range = delta >= 0 ? out->squeeze_range : out->pull_range;
-        float value = range > 0 ? (float)delta / (float)range : 0.0f;
-        value *= (float)g_sensitivity / 1000.0f;
-        out->normalized = value > 1.0f ? 1.0f : value < -1.0f ? -1.0f : value;
+        out->normalized = ringcon_normalize_force(right->ring_raw, right->ring_idle, out->squeeze_range,
+                                                  out->pull_range, g_sensitivity);
     }
     plat_mutex_unlock(&g_lock);
 }
@@ -3383,27 +3585,75 @@ void ringcon_hid_set_config(int squeeze_range, int pull_range, int sensitivity) 
     plat_mutex_unlock(&g_lock);
 }
 
+// F6 的共用实现：将最新真实压力样本作为新的中性点，并清掉旧自动校准候选。
+// 调用者必须已经持有 g_lock；这样设备线程的热键路径不会发生重复加锁。
+static int ringcon_calibrate_idle_locked(int16_t *idle_out) {
+    SideState *st = &g_side[RINGCON_SIDE_RIGHT];
+    uint64_t now = kern_now_ns();
+    if (!st->connected || !st->ring_ready || !st->ring_raw_seen || !st->ring_sample_ns ||
+        now < st->ring_sample_ns || now - st->ring_sample_ns > RINGCON_FORCE_STALE_NS)
+        return 0;
+    int16_t idle = st->ring_raw;
+    st->ring_idle = idle;
+    st->ring_valid = 1;
+    st->ring_cal_n = 0;
+    st->ring_cal_pos = 0;
+    st->ring_cal_logs = 0;
+    st->ring_calpeak_active = 0;
+    if (idle_out) *idle_out = idle;
+    return 1;
+}
+
+// F6 的公开入口：UI 按钮和其它线程调用时由这里负责加锁。
+int ringcon_hid_calibrate_idle(void) {
+    int16_t idle = 0;
+    ringcon_hid_start();
+    plat_mutex_lock(&g_lock);
+    int ok = ringcon_calibrate_idle_locked(&idle);
+    plat_mutex_unlock(&g_lock);
+    if (ok)
+        rt_log("[HLE_INFO] ringcon-hid: idle zero recalibrated from the Ring-Con menu/F6: %d", (int)idle);
+    else
+        rt_log("[HLE_WARN] ringcon-hid: idle-zero calibration ignored: no live Ring-Con force sample is available");
+    return ok;
+}
+
 // ---- 红外相机对外接口（Windows） --------------------------------------------------------
 int ringcon_hid_ir_begin(unsigned tera_mode, unsigned mcu_major, unsigned mcu_minor) {
     ringcon_hid_start();
-    if (!__atomic_load_n(&g_ir_right_connected, __ATOMIC_ACQUIRE)) {
-        rt_log("[HLE_WARN] ringcon-hid: IR request ignored: right Joy-Con is not connected");
-        return 0;
-    }
+    // 将 IR 请求先记录下来，即使右侧 Joy-Con 仍在枚举/初始化中也不丢弃。
+    // 设备线程会在右侧 HID 句柄完成 joy_init 后读取 g_ir_want 并启动 IR 会话；
+    // 拒绝早到请求会让 irs 将相机永久标为 Unconnected，游戏不会自动重试。
+    plat_mutex_lock(&g_ir_request_lock);
+    int right_ready = __atomic_load_n(&g_ir_right_connected, __ATOMIC_ACQUIRE);
     __atomic_store_n(&g_ir_host_mode, (int32_t)tera_mode, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ir_mcu_major, mcu_major, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ir_mcu_minor, mcu_minor, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ir_blobs, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ir_frag_errors, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_ir_state, 1, __ATOMIC_RELEASE);   // 1 = setup
+    __atomic_store_n(&g_ir_state, 1, __ATOMIC_RELEASE);   // 1 = setup / waiting for right Joy-Con
+    __atomic_add_fetch(&g_ir_request_seq, 1, __ATOMIC_RELEASE);
+    g_ir_wait_right_deadline_ns = right_ready ? 0 : kern_now_ns() + RINGCON_IR_WAIT_RIGHT_TIMEOUT_NS;
     __atomic_store_n(&g_ir_want, 1, __ATOMIC_RELEASE);
-    rt_log("[HLE_INFO] ringcon-hid: IR session requested by irs (TeraPlugin mode=%u, required MCU %u.%u)",
-           tera_mode, mcu_major, mcu_minor);
+    plat_mutex_unlock(&g_ir_request_lock);
+    if (right_ready)
+        rt_log("[HLE_INFO] ringcon-hid: IR session requested by irs (TeraPlugin mode=%u, required MCU %u.%u)",
+               tera_mode, mcu_major, mcu_minor);
+    else
+        rt_log("[HLE_INFO] ringcon-hid: IR request queued until the right Joy-Con is ready "
+               "(TeraPlugin mode=%u, required MCU %u.%u)", tera_mode, mcu_major, mcu_minor);
     return 1;
 }
 
 void ringcon_hid_ir_end(void) {
+    // 递增序号立即使初始化中的旧请求失效；未被设备线程消费的排队请求也回到 idle。
+    plat_mutex_lock(&g_ir_request_lock);
+    __atomic_add_fetch(&g_ir_request_seq, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ir_want, 0, __ATOMIC_RELEASE);
+    g_ir_wait_right_deadline_ns = 0;
+    if (__atomic_load_n(&g_ir_state, __ATOMIC_ACQUIRE) == 1)
+        __atomic_store_n(&g_ir_state, 0, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&g_ir_request_lock);
 }
 
 int ringcon_hid_ir_status(RingconIrStatus *out) {
@@ -3427,6 +3677,8 @@ int ringcon_hid_ir_status(RingconIrStatus *out) {
 
 #include "host.h"
 #include "ringcon_hid.h"
+// 空实现的启动日志同样依赖平台层原子操作，不能仅在 Windows 分支包含声明。
+#include "platform/platform.h"
 
 void ringcon_hid_start(void) {
     static int32_t logged;
@@ -3461,6 +3713,7 @@ void ringcon_hid_status(RingconHidStatus *out) { if (out) memset(out, 0, sizeof 
 void ringcon_hid_set_config(int squeeze_range, int pull_range, int sensitivity) {
     (void)squeeze_range; (void)pull_range; (void)sensitivity;
 }
+int ringcon_hid_calibrate_idle(void) { return 0; }
 
 // 非 Windows：没有原生红外相机通道；irs 服务继续走“相机不可用”的降级分支。
 int ringcon_hid_ir_begin(unsigned tera_mode, unsigned mcu_major, unsigned mcu_minor) {

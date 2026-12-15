@@ -543,6 +543,9 @@ void irs_server_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
         uint32_t major = (uint32_t)cfg[0] | ((uint32_t)cfg[1] << 8);
         uint32_t minor = (uint32_t)cfg[2] | ((uint32_t)cfg[3] << 8);
         uint8_t *d = irs_shared() + idx * IRS_DEVICE_SIZE;
+        // 新 RunTera 会话会取代旧 IR 请求。先使旧设备线程请求序号失效，
+        // 避免旧初始化失败回调在新 Tera Lifo 登记后把新会话标成 Unconnected。
+        ringcon_hid_ir_end();
         // 先把 DeviceFormat/Lifo 准备好，再通知驱动启动相机。顺序很重要：如果
         // 先 begin、后登记 g_tera_dev，驱动在极短的窗口内初始化失败时
         // irs_hle_tera_fail() 会看到 active=0 而不把相机标成 Unconnected。

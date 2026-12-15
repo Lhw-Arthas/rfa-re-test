@@ -46,6 +46,8 @@ static const char *const known[] = {
     "PREWARM_XLATE", "PROBE_MOVIE", "PROBE_MOVIE_SHOT", "PROFILE", "PROFILE_CHAINS", "PROFILE_DIR", "PROFILE_FRAMES",
     "PROFILE_MAIN", "PROFILE_RENDER", "PROFILE_SLOW", "PROFILE_SLOW_FROM", "PROMPTS", "PUSH_SKIP", "PUSH_STAGE", "RDOC", "RDOC_DIR", "RDOC_DLL", "REALTIME", "REC_END", "REEXEC",
     "REFLEX", "RELAX_WORKER_MASK", "RENDER_SCALE", "REPLAY_ASYNC", "RES_BUFFER",
+    // 健身环菜单可保存的行程/灵敏度键，避免重启读取时被误报为未知配置。
+    "RINGCON_SQUEEZE_RANGE", "RINGCON_PULL_RANGE", "RINGCON_SENSITIVITY",
     "REPLAY_CHECK", "RESOLVE_CHECK", "ROMFS", "ROMFS_INDEX", "ROMFS_MMAP", "ROMFS_MODS", "ROMFS_PATCHES",
     "ROMFS_PROOF_DIR", "ROMFS_VERIFY", "RUMBLE", "RUMBLE_CURVE", "RUMBLE_STRENGTH", "RUMBLE_TRIGGERS", "SHADER_CACHE",
     "SHADER_MEMO", "SHARED_FONTS", "SHARPNESS", "SHOTS", "SHOTS_DIR", "SHOTS_FULL", "SPEED_PROBE", "SPIN", "SPIN_HANDOFF_US", "SPLIT_DRAWS", "SUBMIT_WAIT", "SPLIT_US", "SWKBD_ANSWER",
@@ -68,6 +70,8 @@ static const struct { const char *key, *section; } sections[] = {
     {"VOLUME", "audio"},
     {"MOTION", "input"}, {"RUMBLE_STRENGTH", "input"}, {"RUMBLE_CURVE", "input"}, {"RUMBLE_TRIGGERS", "input"},
     {"PAD_LAYOUT", "input"}, {"PROMPTS", "input"}, {"MOUSE_SENS", "input"}, {"INPUT_RECORD", "input"},
+    // 健身环参数和其它外设设置一起写入 input 节。
+    {"RINGCON_SQUEEZE_RANGE", "input"}, {"RINGCON_PULL_RANGE", "input"}, {"RINGCON_SENSITIVITY", "input"},
     {"BIND_A", "input"}, {"BIND_B", "input"}, {"BIND_X", "input"}, {"BIND_Y", "input"}, {"BIND_LCLICK", "input"},
     {"BIND_RCLICK", "input"}, {"BIND_L", "input"}, {"BIND_R", "input"}, {"BIND_ZL", "input"}, {"BIND_ZR", "input"},
     {"BIND_PLUS", "input"}, {"BIND_MINUS", "input"}, {"BIND_LEFT", "input"}, {"BIND_UP", "input"},
@@ -120,6 +124,11 @@ static const CfgMeta metas[] = {
     {"RUMBLE_TRIGGERS", "0", "0|1", LIVE}, {"PAD_LAYOUT", "auto", "auto|nintendo|xbox", LIVE},
     {"PROMPTS", "auto", "auto|switch|xbox|playstation", RESTART},
     {"MOUSE_SENS", "1", "0..10", LIVE},
+    // 与驱动默认值一致；登记后“恢复全部默认设置”才能枚举并清除这些键。
+    // 灵敏度单位为千分比，1000 代表 100%。
+    {"RINGCON_SQUEEZE_RANGE", "1500", "50..8000", LIVE},
+    {"RINGCON_PULL_RANGE", "1800", "50..8000", LIVE},
+    {"RINGCON_SENSITIVITY", "1000", "250..2000", LIVE},
     {"MENU_LANG", "", "en|ru|pt-BR", LIVE},
     // Advanced: scheduling
     {"ASYNC_PREEMPT", "1", "0|1|2", RESTART}, {"REPLAY_ASYNC", "1", "0|1", RESTART},
@@ -265,7 +274,9 @@ const char *cfg_device_profile(void) { return profile_of() ? "deck" : "desktop";
 
 static const char *raw_get(const char *name) {
     const char *e = getenv(name);
-    if (e || strncmp(name, PREFIX, PREFIX_LEN)) return e;
+    // 空环境变量等同于未设置：空值不应遮蔽 xc3.ini 中已保存的值。
+    if (strncmp(name, PREFIX, PREFIX_LEN)) return e;   // 非 XC3 名称保持 getenv 原样语义
+    if (e && *e) return e;
     int n = __atomic_load_n(&n_entries, __ATOMIC_ACQUIRE);
     for (int i = 0; i < n; i++)
         if (!strcasecmp(entries[i].key, name + PREFIX_LEN)) return __atomic_load_n(&entries[i].value, __ATOMIC_ACQUIRE);
@@ -285,7 +296,10 @@ int cfg_is_set(const char *name) { return raw_get(name) != NULL; }
 
 unsigned cfg_version(void) { return __atomic_load_n(&version, __ATOMIC_ACQUIRE); }
 
-int cfg_from_env(const char *name) { return getenv(name) != NULL; }
+int cfg_from_env(const char *name) {
+    const char *e = getenv(name);
+    return e && *e;
+}
 
 void cfg_set(const char *name, const char *value) {
     if (strncmp(name, PREFIX, PREFIX_LEN) || !value) return;
@@ -317,7 +331,8 @@ int cfg_reset(const char *const *keys, int n) {
         snprintf(key, sizeof key, "%s", keys[k]);
         const char *name = norm_key(key);
         snprintf(var, sizeof var, PREFIX "%s", name);
-        if (getenv(var)) continue;   // the environment wins; the file line stays
+        const char *env = getenv(var);
+        if (env && *env) continue;   // 非空环境变量优先；空值按未设置处理，允许移除 ini 值
         int i = 0;
         while (i < n_entries && strcmp(entries[i].key, name)) i++;
         if (i == n_entries) {   // no value in memory ("key =" in the file): the line still has to go
@@ -350,7 +365,7 @@ void cfg_each_active(void (*cb)(const char *key, const char *value, int from_env
         char var[80];
         snprintf(var, sizeof var, PREFIX "%s", known[i]);
         const char *e = getenv(var);
-        if (e) cb(known[i], e, 1, ctx);
+        if (e && *e) cb(known[i], e, 1, ctx);
     }
 }
 
@@ -642,7 +657,9 @@ static void load_ini(void) {
     for (int i = 0; i < n_entries; i++) {
         char var[128];
         snprintf(var, sizeof var, PREFIX "%s", entries[i].key);
-        if (getenv(var)) rt_log("cfg: %s is set in the environment and overrides xc3.ini", var);
+        const char *env = getenv(var);
+        if (env && *env)
+            rt_log("cfg: %s is set in the environment and overrides xc3.ini", var);
     }
 }
 

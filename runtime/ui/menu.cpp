@@ -731,40 +731,28 @@ static void tab_controls(float scale) {
 
 static void tab_ringcon(float scale) {
     RingconHidStatus status = {};
-    RingconHidSide left = {}, right = {};
     ringcon_hid_status(&status);
-    ringcon_hid_side(RINGCON_SIDE_LEFT, &left);
-    ringcon_hid_side(RINGCON_SIDE_RIGHT, &right);
     opt_begin("##ringcon", scale);
     ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1), "%s", menu_text(UI_RINGCON_STATUS));
     ImGui::Separator();
     ImGui::Text("%s: %s", menu_text(UI_RINGCON_LEFT_JOYCON),
-                menu_text(left.connected ? UI_RINGCON_CONNECTED : UI_RINGCON_DISCONNECTED));
+                menu_text(status.left_connected ? UI_RINGCON_CONNECTED : UI_RINGCON_DISCONNECTED));
     ImGui::Text("%s: %s", menu_text(UI_RINGCON_RIGHT_JOYCON),
-                menu_text(right.connected ? UI_RINGCON_CONNECTED : UI_RINGCON_DISCONNECTED));
+                menu_text(status.right_connected ? UI_RINGCON_CONNECTED : UI_RINGCON_DISCONNECTED));
     ImGui::Text("%s", menu_text(status.ring_ready ? UI_RINGCON_RING_READY : UI_RINGCON_RING_MISSING));
 
     ImGui::Spacing();
-    ImGui::Text("%s", menu_text(UI_RINGCON_BUTTONS));
-    ImGui::TextDisabled("%s", menu_text(UI_RINGCON_BUTTON_NOTE));
-    static const struct { const char *name; int bit; } buttons[] = {
-        {"A", 0}, {"B", 1}, {"X", 2}, {"Y", 3}, {"StickL", 4}, {"StickR", 5},
-        {"L", 6}, {"R", 7}, {"ZL", 8}, {"ZR", 9}, {"Plus", 10}, {"Minus", 11},
-        {"Left", 12}, {"Up", 13}, {"Right", 14}, {"Down", 15},
-    };
-    if (ImGui::BeginTable("##ringcon_buttons", 3, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg)) {
-        ImGui::TableSetupColumn(menu_text(UI_RINGCON_BUTTON_FUNCTIONS));
-        ImGui::TableSetupColumn(menu_text(UI_RINGCON_LEFT_JOYCON));
-        ImGui::TableSetupColumn(menu_text(UI_RINGCON_RIGHT_JOYCON));
-        ImGui::TableHeadersRow();
-        for (const auto &button : buttons) {
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn(); ImGui::TextUnformatted(button.name);
-            ImGui::TableNextColumn(); ImGui::TextUnformatted((left.buttons & (1ull << button.bit)) ? "●" : "—");
-            ImGui::TableNextColumn(); ImGui::TextUnformatted((right.buttons & (1ull << button.bit)) ? "●" : "—");
-        }
-        ImGui::EndTable();
-    }
+    static int idle_calibration_result;
+    // 断开、红外切换或重新校准使力度失效时，撤下旧成功提示，避免误认为当前零点仍有效。
+    if (!status.force_valid && idle_calibration_result > 0) idle_calibration_result = 0;
+    if (ImGui::Button(menu_text(UI_RINGCON_CALIBRATE_IDLE)))
+        idle_calibration_result = ringcon_hid_calibrate_idle() ? 1 : -1;
+    if (idle_calibration_result > 0)
+        ImGui::TextDisabled("%s", menu_text(UI_RINGCON_CALIBRATE_SUCCESS));
+    else if (idle_calibration_result < 0)
+        ImGui::TextDisabled("%s", menu_text(UI_RINGCON_CALIBRATE_NO_DATA));
+    else
+        ImGui::TextDisabled("%s", menu_text(UI_RINGCON_CALIBRATE_HINT));
 
     ImGui::Spacing();
     ImGui::Text("%s", menu_text(UI_RINGCON_FORCE));
@@ -781,21 +769,35 @@ static void tab_ringcon(float scale) {
     int squeeze = status.squeeze_range > 0 ? status.squeeze_range : 1500;
     int pull = status.pull_range > 0 ? status.pull_range : 1800;
     int sensitivity = status.sensitivity > 0 ? status.sensitivity / 10 : 100;
-    bool locked = cfg_from_env("XC3_RINGCON_SQUEEZE_RANGE") || cfg_from_env("XC3_RINGCON_PULL_RANGE") ||
-                  cfg_from_env("XC3_RINGCON_SENSITIVITY");
-    ImGui::BeginDisabled(locked);
+    const char *squeeze_env = getenv("XC3_RINGCON_SQUEEZE_RANGE");
+    const char *pull_env = getenv("XC3_RINGCON_PULL_RANGE");
+    const char *sensitivity_env = getenv("XC3_RINGCON_SENSITIVITY");
+    bool locked = (squeeze_env && *squeeze_env) || (pull_env && *pull_env) ||
+                  (sensitivity_env && *sensitivity_env);
+    // 原生蓝牙驱动目前仅支持 Windows；其它平台保留诊断页，但禁止无效的参数编辑。
+#ifdef _WIN32
+    const bool native_supported = true;
+#else
+    const bool native_supported = false;
+#endif
+    ImGui::BeginDisabled(locked || !native_supported);
     if (ImGui::SliderInt(menu_text(UI_RINGCON_SQUEEZE_RANGE), &squeeze, 50, 8000)) {
-        ringcon_hid_set_config(squeeze, pull, sensitivity);
+        // 仅修改行程时保留原始千分比，避免将配置中的 100.5% 等精度截断。
+        ringcon_hid_set_config(squeeze, pull, status.sensitivity > 0 ? status.sensitivity : 1000);
         char value[24]; snprintf(value, sizeof value, "%d", squeeze); cfg_set("XC3_RINGCON_SQUEEZE_RANGE", value);
+        opt_save_soon();   // 与其它菜单设置共用延迟保存，避免只修改健身环时未写入配置。
     }
     if (ImGui::SliderInt(menu_text(UI_RINGCON_PULL_RANGE), &pull, 50, 8000)) {
-        ringcon_hid_set_config(squeeze, pull, sensitivity);
+        // 仅修改行程时保留原始千分比，避免将配置中的 100.5% 等精度截断。
+        ringcon_hid_set_config(squeeze, pull, status.sensitivity > 0 ? status.sensitivity : 1000);
         char value[24]; snprintf(value, sizeof value, "%d", pull); cfg_set("XC3_RINGCON_PULL_RANGE", value);
+        opt_save_soon();
     }
     if (ImGui::SliderInt(menu_text(UI_RINGCON_SENSITIVITY), &sensitivity, 25, 200, "%d%%")) {
         ringcon_hid_set_config(squeeze, pull, sensitivity * 10);
         char value[24]; snprintf(value, sizeof value, "%d", sensitivity * 10);
         cfg_set("XC3_RINGCON_SENSITIVITY", value);
+        opt_save_soon();
     }
     ImGui::EndDisabled();
     if (locked) ImGui::TextDisabled("%s", menu_text(UI_MENU_SET_BY_ENV));
@@ -859,6 +861,10 @@ static void reset_all(void) {
     int n = 0;
     for (const CfgMeta *m; n < 128 && (m = cfg_meta_at(n)); n++) keys[n] = m->key;
     int done = cfg_reset(keys, n);
+    // 驱动缓存了行程/灵敏度；仅删除 ini 键不会让正在运行的驱动自动恢复默认。
+    // cfg_int 仍优先读取环境变量，因此保留用户通过环境变量锁定的设置。
+    ringcon_hid_set_config(cfg_int("XC3_RINGCON_SQUEEZE_RANGE"), cfg_int("XC3_RINGCON_PULL_RANGE"),
+                           cfg_int("XC3_RINGCON_SENSITIVITY"));
     opt_save_soon();
     rt_log("menu: reset %d settings to their defaults", done);
 }
