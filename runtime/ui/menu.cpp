@@ -34,6 +34,7 @@ extern "C" {
 #include "ui/menu.h"
 #include "ui_text.h"
 #include "rfa_menu.h"
+#include "ringcon_hid.h"
 // host.h and vk.h pull in cpu.h, which is C only: the functions the menu needs from them, as declared there.
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void vk_queue_lock(void);
@@ -453,7 +454,7 @@ extern "C" void menu_vk_release(void) {
 // XC3_MENU_TEST_SET=<frame>:<key>=<value>[,<key>=<value>...][;<frame>:...]: cfg_set of each key (XC3_ prefix
 // optional) at that presented frame; changes live settings with no input, menu open or not. xc3.ini is written only by
 // the pseudo-key SAVE=1 (cfg_save, as a row change does; a failed write shows the menu's save note).
-enum { TAB_SCREEN, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_MENU, TAB_ADVANCED, TAB_COUNT };
+enum { TAB_SCREEN, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_RINGCON, TAB_MENU, TAB_ADVANCED, TAB_COUNT };
 enum { TEST_PAGE_FRAMES = 30, TEST_SETS = 16 };
 struct TestSet { uint64_t frame; char key[64], value[64]; };
 static struct {
@@ -728,6 +729,79 @@ static void tab_controls(float scale) {
     binds_after_page();
 }
 
+static void tab_ringcon(float scale) {
+    RingconHidStatus status = {};
+    RingconHidSide left = {}, right = {};
+    ringcon_hid_status(&status);
+    ringcon_hid_side(RINGCON_SIDE_LEFT, &left);
+    ringcon_hid_side(RINGCON_SIDE_RIGHT, &right);
+    opt_begin("##ringcon", scale);
+    ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1), "%s", menu_text(UI_RINGCON_STATUS));
+    ImGui::Separator();
+    ImGui::Text("%s: %s", menu_text(UI_RINGCON_LEFT_JOYCON),
+                menu_text(left.connected ? UI_RINGCON_CONNECTED : UI_RINGCON_DISCONNECTED));
+    ImGui::Text("%s: %s", menu_text(UI_RINGCON_RIGHT_JOYCON),
+                menu_text(right.connected ? UI_RINGCON_CONNECTED : UI_RINGCON_DISCONNECTED));
+    ImGui::Text("%s", menu_text(status.ring_ready ? UI_RINGCON_RING_READY : UI_RINGCON_RING_MISSING));
+
+    ImGui::Spacing();
+    ImGui::Text("%s", menu_text(UI_RINGCON_BUTTONS));
+    ImGui::TextDisabled("%s", menu_text(UI_RINGCON_BUTTON_NOTE));
+    static const struct { const char *name; int bit; } buttons[] = {
+        {"A", 0}, {"B", 1}, {"X", 2}, {"Y", 3}, {"StickL", 4}, {"StickR", 5},
+        {"L", 6}, {"R", 7}, {"ZL", 8}, {"ZR", 9}, {"Plus", 10}, {"Minus", 11},
+        {"Left", 12}, {"Up", 13}, {"Right", 14}, {"Down", 15},
+    };
+    if (ImGui::BeginTable("##ringcon_buttons", 3, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg)) {
+        ImGui::TableSetupColumn(menu_text(UI_RINGCON_BUTTON_FUNCTIONS));
+        ImGui::TableSetupColumn(menu_text(UI_RINGCON_LEFT_JOYCON));
+        ImGui::TableSetupColumn(menu_text(UI_RINGCON_RIGHT_JOYCON));
+        ImGui::TableHeadersRow();
+        for (const auto &button : buttons) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(button.name);
+            ImGui::TableNextColumn(); ImGui::TextUnformatted((left.buttons & (1ull << button.bit)) ? "●" : "—");
+            ImGui::TableNextColumn(); ImGui::TextUnformatted((right.buttons & (1ull << button.bit)) ? "●" : "—");
+        }
+        ImGui::EndTable();
+    }
+
+    ImGui::Spacing();
+    ImGui::Text("%s", menu_text(UI_RINGCON_FORCE));
+    if (status.force_valid) {
+        ImGui::Text("%s: %+0.3f", menu_text(UI_RINGCON_FORCE), (double)status.normalized);
+        ImGui::Text("%s: %d    %s: %d", menu_text(UI_RINGCON_RAW), (int)status.raw,
+                    menu_text(UI_RINGCON_IDLE), (int)status.idle);
+    } else {
+        ImGui::TextDisabled("%s", menu_text(UI_RINGCON_FORCE_INVALID));
+    }
+
+    // 量程直接控制驱动的归一化分母；灵敏度是额外倍率。修改即时生效并由 cfg_save 保存。
+    ImGui::Separator();
+    int squeeze = status.squeeze_range > 0 ? status.squeeze_range : 1500;
+    int pull = status.pull_range > 0 ? status.pull_range : 1800;
+    int sensitivity = status.sensitivity > 0 ? status.sensitivity / 10 : 100;
+    bool locked = cfg_from_env("XC3_RINGCON_SQUEEZE_RANGE") || cfg_from_env("XC3_RINGCON_PULL_RANGE") ||
+                  cfg_from_env("XC3_RINGCON_SENSITIVITY");
+    ImGui::BeginDisabled(locked);
+    if (ImGui::SliderInt(menu_text(UI_RINGCON_SQUEEZE_RANGE), &squeeze, 50, 8000)) {
+        ringcon_hid_set_config(squeeze, pull, sensitivity);
+        char value[24]; snprintf(value, sizeof value, "%d", squeeze); cfg_set("XC3_RINGCON_SQUEEZE_RANGE", value);
+    }
+    if (ImGui::SliderInt(menu_text(UI_RINGCON_PULL_RANGE), &pull, 50, 8000)) {
+        ringcon_hid_set_config(squeeze, pull, sensitivity);
+        char value[24]; snprintf(value, sizeof value, "%d", pull); cfg_set("XC3_RINGCON_PULL_RANGE", value);
+    }
+    if (ImGui::SliderInt(menu_text(UI_RINGCON_SENSITIVITY), &sensitivity, 25, 200, "%d%%")) {
+        ringcon_hid_set_config(squeeze, pull, sensitivity * 10);
+        char value[24]; snprintf(value, sizeof value, "%d", sensitivity * 10);
+        cfg_set("XC3_RINGCON_SENSITIVITY", value);
+    }
+    ImGui::EndDisabled();
+    if (locked) ImGui::TextDisabled("%s", menu_text(UI_MENU_SET_BY_ENV));
+    opt_end();
+}
+
 static void tab_menu(float scale) {
     opt_begin("##menu", scale);
     static const char *const lang_values[] = {"", "en", "ja", "fr", "de", "it", "es", "nl", "pt-BR", "ru", "ko",
@@ -904,7 +978,8 @@ static void tab_advanced(float scale) {
 }
 
 static const UiTextId kTabNames[TAB_COUNT] = {UI_MENU_TAB_SCREEN, UI_MENU_TAB_GAME, UI_MENU_TAB_SOUND,
-                                              UI_MENU_TAB_CONTROLS, UI_MENU_TAB_MENU, UI_MENU_TAB_ADVANCED};
+                                              UI_MENU_TAB_CONTROLS, UI_MENU_TAB_RINGCON, UI_MENU_TAB_MENU,
+                                              UI_MENU_TAB_ADVANCED};
 static int g_tab;               // the tab shown
 static int g_tab_request = -1;  // select this tab at the next layout; -1 none
 static int g_focus_page = -1;   // this tab's first row takes the cursor once it is shown; -1 none
@@ -956,6 +1031,7 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
             case TAB_GAME: tab_game(scale); break;
             case TAB_SOUND: tab_sound(scale); break;
             case TAB_CONTROLS: tab_controls(scale); break;
+            case TAB_RINGCON: tab_ringcon(scale); break;
             case TAB_MENU: tab_menu(scale); break;
             case TAB_ADVANCED: tab_advanced(scale); break;
             }

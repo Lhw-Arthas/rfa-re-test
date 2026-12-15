@@ -40,6 +40,20 @@ typedef struct {
     int32_t stick_x, stick_y; // 该侧摇杆（未连接时恒为 0）
 } RingconHidSide;
 
+// F1 Ring-Con 页使用的诊断快照。force_valid 代表零点已锁定并正在输出真实压力数据。
+typedef struct {
+    uint8_t left_connected, right_connected, ring_ready, force_valid;
+    int16_t raw, idle;
+    float normalized;          // 推压为正、拉伸为负，范围 -1..1
+    int32_t squeeze_range, pull_range;
+    int32_t sensitivity;        // 千分比，1000 = 100%
+} RingconHidStatus;
+
+// 读取 Ring-Con 页状态；所有字段由驱动快照填充，不阻塞设备线程。
+void ringcon_hid_status(RingconHidStatus *out);
+// 调整实时量程和灵敏度。范围限制由驱动再次校验；灵敏度以千分比传入。
+void ringcon_hid_set_config(int squeeze_range, int pull_range, int sensitivity);
+
 // 启动后台枚举/读取线程。幂等；重复调用只会在第一次真正创建线程。
 // 由 ipc_hid.c 在 HID 共享内存映射完成后调用，ipc_hidbus.c 也会在第一次启用
 // JoyPolling 时调用一次作为兜底。

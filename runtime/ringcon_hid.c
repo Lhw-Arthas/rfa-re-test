@@ -501,6 +501,7 @@ static int ringcon_reconnect_pending(const JoyDev *d) {
 // 之后作为“未单独校准”时的回退值与 F9 重置的目标值。
 static int g_default_squeeze = RINGCON_SQUEEZE_RANGE_DEFAULT;
 static int g_default_pull = RINGCON_PULL_RANGE_DEFAULT;
+static int g_sensitivity = 1000;             // 千分比；1000 表示默认灵敏度 100%
 static volatile int32_t g_defaults_loaded;   // 保证只读取/打印一次
 static volatile int32_t g_hotkey_hint_logged; // 首次连接成功时只打印一次热键提示
 
@@ -525,9 +526,12 @@ static void ringcon_defaults_load(void) {
     if (plat_xchg32(&g_defaults_loaded, 1)) return;
     g_default_squeeze = ringcon_range_env("XC3_RINGCON_SQUEEZE_RANGE", RINGCON_SQUEEZE_RANGE_DEFAULT);
     g_default_pull = ringcon_range_env("XC3_RINGCON_PULL_RANGE", RINGCON_PULL_RANGE_DEFAULT);
-    rt_log("[HLE_INFO] ringcon-hid: Ring-Con fixed travel: squeeze +%d (push), pull -%d (stretch) "
-           "(override with XC3_RINGCON_SQUEEZE_RANGE / XC3_RINGCON_PULL_RANGE; "
-           "no historical peak expansion)", g_default_squeeze, g_default_pull);
+    g_sensitivity = ringcon_range_env("XC3_RINGCON_SENSITIVITY", 1000);
+    if (g_sensitivity < 250) g_sensitivity = 250;
+    if (g_sensitivity > 2000) g_sensitivity = 2000;
+    rt_log("[HLE_INFO] ringcon-hid: Ring-Con fixed travel: squeeze +%d (push), pull -%d (stretch), sensitivity %d%% "
+           "(override with XC3_RINGCON_SQUEEZE_RANGE / XC3_RINGCON_PULL_RANGE / XC3_RINGCON_SENSITIVITY)",
+           g_default_squeeze, g_default_pull, g_sensitivity / 10);
 }
 
 // 首次检测到 Ring-Con 时打印最终绑定的（零冲突）热键提示。
@@ -1257,6 +1261,31 @@ static int ring_setup(JoyDev *d) {
     return 1;
 }
 
+// Ring-Con 外部轮询从未连接/重连转为成功时，只重置一次本轮力度校准状态。
+// 这样不会沿用上一次设备会话的零点、冻结计数或 F7 峰值；真实力度在后续报告中
+// 重新采到 4 帧静止值后才开放给游戏，避免把连接瞬间的握持/推压误当作零点。
+static void ringcon_force_reset_on_attach(void) {
+    plat_mutex_lock(&g_lock);
+    SideState *st = &g_side[RINGCON_SIDE_RIGHT];
+    st->ring_valid = 0;
+    st->ring_ready = 1;
+    st->ring_raw = 0;
+    st->ring_idle = 0;
+    st->ring_raw_seen = 0;
+    st->ring_cal_n = 0;
+    st->ring_cal_pos = 0;
+    st->ring_cal_logs = 0;
+    st->ring_calpeak_active = 0;
+    st->ring_calpeak_rise = 0;
+    st->ring_frozen_run = 0;
+    st->ring_frozen_last = 0;
+    if (st->squeeze_range <= 0) st->squeeze_range = g_default_squeeze;
+    if (st->pull_range <= 0) st->pull_range = g_default_pull;
+    plat_mutex_unlock(&g_lock);
+    rt_log("[HLE_INFO] ringcon-hid: Ring-Con polling became active; force zero/calibration state reset once, "
+           "release the ring until the neutral zero is locked before squeezing");
+}
+
 // 打开设备后的初始化：0x30 报告模式、IMU 打开、校准读取；右手柄再做 Ring-Con 初始化。
 static int joy_init(JoyDev *d) {
     uint8_t rep[0x30];
@@ -1281,6 +1310,7 @@ static int joy_init(JoyDev *d) {
 
     if (d->side == RINGCON_SIDE_RIGHT) {
         d->ring_enabled = ring_setup(d);
+        if (d->ring_enabled) ringcon_force_reset_on_attach();
         if (d->ring_enabled) {
             rt_log("[HLE_INFO] ringcon-hid: Ring-Con detected on the right Joy-Con (MCU polling enabled)");
             // 首次连接成功：打印最终绑定的热键（只打印一次，F6/F7/F9 与现有快捷键无冲突）。
@@ -3134,6 +3164,7 @@ static void device_thread(void *arg) {
                 d->next_ring_try_ns = kern_now_ns() + 1000000000ull;   // 失败后由下方每秒重试
                 if (ring_setup(d)) {
                     d->ring_enabled = 1;
+                    ringcon_force_reset_on_attach();
                     rt_log("[HLE_INFO] ringcon-hid: Ring-Con MCU polling re-initialized by the frozen-force watchdog");
                     plat_mutex_lock(&g_lock);
                     g_side[RINGCON_SIDE_RIGHT].ring_ready = 1;
@@ -3152,6 +3183,7 @@ static void device_thread(void *arg) {
                 d->next_ring_try_ns = now + 1000000000ull;
                 if (ring_setup(d)) {
                     d->ring_enabled = 1;
+                    ringcon_force_reset_on_attach();
                     rt_log("[HLE_INFO] ringcon-hid: Ring-Con detected on the right Joy-Con (MCU polling enabled)");
                     // 晚插入/热插拔场景同样补一次热键提示（内部原子标志保证只打印一次）。
                     ringcon_log_hotkey_hint();
@@ -3271,6 +3303,9 @@ int ringcon_hid_force(int16_t *raw, float *normalized) {
             }
             if (f > 1.0f) f = 1.0f;
             if (f < -1.0f) f = -1.0f;
+            f *= (float)g_sensitivity / 1000.0f;
+            if (f > 1.0f) f = 1.0f;
+            if (f < -1.0f) f = -1.0f;
             *normalized = f;
         }
     }
@@ -3302,6 +3337,50 @@ int ringcon_hid_any_connected(void) {
     any = g_side[RINGCON_SIDE_LEFT].connected || g_side[RINGCON_SIDE_RIGHT].connected;
     plat_mutex_unlock(&g_lock);
     return any;
+}
+
+void ringcon_hid_status(RingconHidStatus *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    ringcon_hid_start();
+    plat_mutex_lock(&g_lock);
+    SideState *left = &g_side[RINGCON_SIDE_LEFT];
+    SideState *right = &g_side[RINGCON_SIDE_RIGHT];
+    out->left_connected = (uint8_t)left->connected;
+    out->right_connected = (uint8_t)right->connected;
+    out->ring_ready = (uint8_t)right->ring_ready;
+    out->force_valid = (uint8_t)(right->connected && right->ring_ready && right->ring_valid);
+    out->raw = right->ring_raw;
+    out->idle = right->ring_idle;
+    out->squeeze_range = right->squeeze_range > 0 ? right->squeeze_range : g_default_squeeze;
+    out->pull_range = right->pull_range > 0 ? right->pull_range : g_default_pull;
+    out->sensitivity = g_sensitivity;
+    if (out->force_valid) {
+        int32_t delta = (int32_t)right->ring_raw - right->ring_idle;
+        int32_t range = delta >= 0 ? out->squeeze_range : out->pull_range;
+        float value = range > 0 ? (float)delta / (float)range : 0.0f;
+        value *= (float)g_sensitivity / 1000.0f;
+        out->normalized = value > 1.0f ? 1.0f : value < -1.0f ? -1.0f : value;
+    }
+    plat_mutex_unlock(&g_lock);
+}
+
+void ringcon_hid_set_config(int squeeze_range, int pull_range, int sensitivity) {
+    if (squeeze_range < RINGCON_RANGE_MIN) squeeze_range = RINGCON_RANGE_MIN;
+    if (squeeze_range > RINGCON_RANGE_MAX) squeeze_range = RINGCON_RANGE_MAX;
+    if (pull_range < RINGCON_RANGE_MIN) pull_range = RINGCON_RANGE_MIN;
+    if (pull_range > RINGCON_RANGE_MAX) pull_range = RINGCON_RANGE_MAX;
+    if (sensitivity < 250) sensitivity = 250;
+    if (sensitivity > 2000) sensitivity = 2000;
+    ringcon_hid_start();
+    plat_mutex_lock(&g_lock);
+    g_default_squeeze = squeeze_range;
+    g_default_pull = pull_range;
+    g_sensitivity = sensitivity;
+    // 立即覆盖右手柄当前行程；后续零点重锁/F9 也以菜单当前值为基准。
+    g_side[RINGCON_SIDE_RIGHT].squeeze_range = squeeze_range;
+    g_side[RINGCON_SIDE_RIGHT].pull_range = pull_range;
+    plat_mutex_unlock(&g_lock);
 }
 
 // ---- 红外相机对外接口（Windows） --------------------------------------------------------
@@ -3378,6 +3457,10 @@ int ringcon_hid_motion_read(int side, MotionState *out, int max, uint64_t now_ns
 void ringcon_hid_motion_restart(int side) { (void)side; }
 
 int ringcon_hid_any_connected(void) { return 0; }
+void ringcon_hid_status(RingconHidStatus *out) { if (out) memset(out, 0, sizeof *out); }
+void ringcon_hid_set_config(int squeeze_range, int pull_range, int sensitivity) {
+    (void)squeeze_range; (void)pull_range; (void)sensitivity;
+}
 
 // 非 Windows：没有原生红外相机通道；irs 服务继续走“相机不可用”的降级分支。
 int ringcon_hid_ir_begin(unsigned tera_mode, unsigned mcu_major, unsigned mcu_minor) {
