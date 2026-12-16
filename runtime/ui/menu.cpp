@@ -743,6 +743,19 @@ static void tab_ringcon(float scale) {
 
     ImGui::Spacing();
     static int idle_calibration_result;
+    // 菜单触发与 F5 完全相同的异步冷重连；不能在 Present/UI 线程直接关闭 HID。
+#ifndef _WIN32
+    ImGui::BeginDisabled();
+#endif
+    if (ImGui::Button(menu_text(UI_RINGCON_RECONNECT))) {
+        ringcon_hid_reconnect();
+        idle_calibration_result = 0;
+    }
+#ifndef _WIN32
+    ImGui::EndDisabled();
+#endif
+    ImGui::TextWrapped("%s", menu_text(UI_RINGCON_RECONNECT_HINT));
+    ImGui::Spacing();
     // 断开、红外切换或重新校准使力度失效时，撤下旧成功提示，避免误认为当前零点仍有效。
     if (!status.force_valid && idle_calibration_result > 0) idle_calibration_result = 0;
     if (ImGui::Button(menu_text(UI_RINGCON_CALIBRATE_IDLE)))

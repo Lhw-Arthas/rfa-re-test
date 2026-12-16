@@ -572,6 +572,13 @@ static int ringcon_hotkey_down(HWND w, int vk) {
     return (GetAsyncKeyState(vk) & 0x8000) != 0;   // bit 15：当前是否按下
 }
 
+// F5 与菜单按钮共用的请求入口：只广播序号，不从 UI/报告回调直接关闭设备句柄。
+// 不在这里调用 start，避免设备初始化期间热键回调重复进入 plat_once。
+static void ringcon_request_reconnect(void) {
+    plat_add32(&g_reconnect_seq, 1);
+    rt_log("[HLE_INFO] ringcon-hid: [menu/F5] manual Joy-Con + Ring-Con reconnect requested");
+}
+
 // 右设备线程可能在定义之前调用；调用时须持有 g_lock。
 static int ringcon_calibrate_idle_locked(int16_t *idle_out);
 
@@ -615,10 +622,7 @@ static void ringcon_hotkeys_poll(JoyDev *d) {
     // F5 一键冷重连：这里只递增全局序号并打印触发日志；真正的关闭句柄与重新枚举
     // 由左右两个设备线程在各自的安全点完成（见 device_thread 的循环开头）。
     // 这样即使热键是在 ring_setup 的等待窗口里检测到的，也不会递归重入握手。
-    if (e_rec) {
-        plat_add32(&g_reconnect_seq, 1);
-        rt_log("[HLE_INFO] ringcon-hid: [F5] manual Joy-Con + Ring-Con reconnect triggered");
-    }
+    if (e_rec) ringcon_request_reconnect();
 
     int warn_no_raw = 0;      // F6/F7：还没有收到过真实压力值
     int warn_no_idle = 0;     // F7：还没有静止零点
@@ -3464,6 +3468,11 @@ void ringcon_hid_start(void) {
     plat_once(&once, start_once, NULL);
 }
 
+void ringcon_hid_reconnect(void) {
+    ringcon_hid_start();
+    ringcon_request_reconnect();
+}
+
 int ringcon_hid_side(int side, RingconHidSide *out) {
     if (!out) return 0;
     memset(out, 0, sizeof *out);
@@ -3709,6 +3718,8 @@ int ringcon_hid_motion_read(int side, MotionState *out, int max, uint64_t now_ns
 void ringcon_hid_motion_restart(int side) { (void)side; }
 
 int ringcon_hid_any_connected(void) { return 0; }
+// 非 Windows 没有原生 HID 设备线程；保留接口供跨平台菜单链接，按钮在 UI 中禁用。
+void ringcon_hid_reconnect(void) {}
 void ringcon_hid_status(RingconHidStatus *out) { if (out) memset(out, 0, sizeof *out); }
 void ringcon_hid_set_config(int squeeze_range, int pull_range, int sensitivity) {
     (void)squeeze_range; (void)pull_range; (void)sensitivity;
