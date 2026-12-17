@@ -13,8 +13,8 @@
 //   原版的 1 是 State::cFinish 返回标题，不能用于关闭菜单）。游戏读到 ExitReason 后
 //   ov_web.c 立即 signaling 退出事件并撤掉菜单，游戏随后走 WaitForExit/Finalize。
 //
-// All visible text comes from ui_text.c through the runtime menu language. The menu font atlas merges the glyphs required
-// by its selected catalog, so non-Latin labels remain readable when a translation is present.
+// 所有可见文字均从 ui_text.c 的运行时语言目录读取；菜单字体图集会合并所需字形，
+// 因此已有翻译的非拉丁文字也能正常显示。
 #include <atomic>
 #include <stdio.h>
 #include <string.h>
@@ -31,6 +31,7 @@ static RfaMenuValues g_init;      // Start 时 URL 里的原始值（用于“�
 static RfaMenuValues g_cur;       // 当前控件值（控件只在 Present 线程修改）
 static std::atomic<int> g_active; // 1 = 会话进行中；在 begin/end 与布局之间同步
 static bool g_done;               // 已请求退出，等待游戏 Finalize
+static int g_leg_mode_pending = -1; // 腿部模式切换需先确认；-1 表示当前没有待确认值
 
 extern "C" int rfa_menu_active(void) { return g_active.load(std::memory_order_acquire); }
 
@@ -43,6 +44,7 @@ extern "C" void rfa_menu_begin(const RfaMenuValues *v, const char *url) {
         memset(&g_cur, 0, sizeof g_cur);
     }
     g_done = false;
+    g_leg_mode_pending = -1;
     (void)url;
     g_active.store(1, std::memory_order_release);
 }
@@ -56,8 +58,8 @@ static void send_int(const char *key, int value) {
     if (n > 0) rfa_web_queue(buf, n);
 }
 
-// 游戏内部与网页的 FitBattle 值互换：网页 1 <-> 游戏 2，网页 2 <-> 游戏 1。
-// URL 字段 [36] 已经是网页值，因此这里直接原样回传即可。
+// FitBattle 网页枚举为 0=不设置、1=全部运动、2=左右互换运动；游戏存档中的
+// 1/2 顺序相反，但 URL data[36] 已由原版网页转换，因此宿主菜单直接使用网页值。
 
 static int weight_of(const RfaMenuValues &v) { return v.weight_unit ? v.weight_b : v.weight_a; }
 
@@ -75,12 +77,13 @@ static void apply_all(const RfaMenuValues &v) {
     send_int("SeVolume", v.se);
     send_int("RingVibrationLevel", v.ring_vib);
     send_int("LegVibrationLevel", v.leg_vib);
-    send_int("LegModeChange", v.leg_mode);
+    if (g_cur.leg_mode != v.leg_mode || v.leg_mode != g_init.leg_mode)
+        send_int("LegModeChange", v.leg_mode);
     send_int("SetExerciseLoad", v.exercise_load);   // 0 基，游戏/存档内部值
     send_int("Age", v.age);
     send_int("Weight", weight_of(v));
-    // 语音语言/模式会触发音频重载或试听，未改动时不要无谓地重发。
-    if (g_cur.voice_on != g_init.voice_on) send_int("VoiceMode", v.voice_on);
+    // 原版 VoiceMode 是 Ring-Con 语音类型：0 男声，1 女声，不是语音指导开关。
+    if (g_cur.voice_gender != g_init.voice_gender) send_int("VoiceMode", v.voice_gender);
     if (g_cur.voice_language != g_init.voice_language)
         send_int("VoiceLanguage", v.voice_language);
     if (g_cur.fit_battle != g_init.fit_battle) send_int("FitBattle", v.fit_battle);
@@ -96,13 +99,51 @@ static void slider(const char *label, int *v, int lo, int hi, const char *key) {
     if (ImGui::SliderInt(label, v, lo, hi)) send_int(key, *v);
 }
 
-// 0/1 开关：用 Checkbox 表现。
-static void toggle(const char *label, int *v, const char *key) {
-    bool b = *v != 0;
-    if (ImGui::Checkbox(label, &b)) {
-        *v = b ? 1 : 0;
-        send_int(key, *v);
+// 原版切换普通/静音跑步模式前会提示：腿部固定带需要重新校准。
+// 等玩家确认后才发送 LegModeChange，避免不小心改变训练动作识别模式。
+static void leg_mode_toggle(const char *label) {
+    bool silent = g_cur.leg_mode != 0;
+    if (ImGui::Checkbox(label, &silent)) {
+        g_leg_mode_pending = silent ? 1 : 0;
+        ImGui::OpenPopup("##rfa_leg_mode_confirm");
     }
+
+    if (ImGui::BeginPopupModal("##rfa_leg_mode_confirm", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (g_cur.leg_mode_state != 0)
+            ImGui::TextWrapped("%s", menu_text(UI_RFA_LEG_MODE_WARNING));
+        if (ImGui::Button(menu_text(UI_MENU_CONTINUE))) {
+            g_cur.leg_mode = g_leg_mode_pending;
+            apply_all(g_cur);
+            // data[15] 表示另一跑步模式是否已有存档：非 ON_SAVE 时原网页退出到
+            // ExitReason7，由游戏创建/切换该模式并处理腿部固定带校准；有存档时
+            // 原网页留在菜单中，不能无条件退出。
+            if (g_cur.leg_mode_state != 0) {
+                g_done = true;
+                rfa_web_finish(7);
+            } else {
+                // 存档状态允许原地保存；原版网页也不会因这次切换退出。
+                // 后续“不保存”仍可撤销其它设置，但不撤销已即时提交的跑步模式。
+                g_init.leg_mode = g_cur.leg_mode;
+            }
+            g_leg_mode_pending = -1;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(menu_text(UI_ACCOUNT_CANCEL))) {
+            g_leg_mode_pending = -1;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
+// 校准按钮对应原版网页退出原因，不是 Ring-Con/腿带驱动的宿主零点校准：
+// 原因 3 返回游戏内 Ring-Con 校准流程，原因 4 返回腿部固定带校准流程。
+static void calibration_button(const char *label, int exit_reason) {
+    if (!ImGui::Button(label)) return;
+    apply_all(g_cur);
+    g_done = true;
+    rfa_web_finish(exit_reason);
 }
 
 // 支撑开关（bit0..3）：原版网页也是四个独立的 0/1 消息。
@@ -114,6 +155,29 @@ static void support_toggle(const char *label, int bit, const char *key) {
         g_cur.support_mask = (int)m;
         send_int(key, b ? 1 : 0);
     }
+}
+
+// 原版振动级别不是连续百分比：仅有 0=关、1=弱、2=强三档。
+static void vibration_level(const char *label, int *value, const char *key) {
+    int current = *value;
+    const char *items[] = {menu_text(UI_MENU_OFF), menu_text(UI_RFA_VIBRATION_WEAK),
+                           menu_text(UI_RFA_VIBRATION_STRONG)};
+    if (ImGui::Combo(label, &current, items, 3)) {
+        *value = current;
+        send_int(key, current);
+    }
+}
+
+// 原版网页的语音语言枚举：默认、日/英/法/德/西欧/西美/意/荷/韩/中文。
+// 使用各语言的自称名，避免把内部枚举编号误当成语言名称显示。
+static const char *voice_language_label(int index) {
+    static const char *const names[] = {
+        nullptr, "日本語", "English", "Français", "Deutsch", "Español (EU)",
+        "Español (US)", "Italiano", "Nederlands", "한국어", "中文",
+    };
+    if (index == 0) return menu_text(UI_RFA_VOICE_LANG_DEFAULT);
+    if (index < 0 || index >= (int)(sizeof names / sizeof names[0])) return menu_text(UI_RFA_VOICE_LANG_DEFAULT);
+    return names[index];
 }
 
 extern "C" void rfa_menu_layout(uint32_t w, uint32_t h, float scale) {
@@ -151,10 +215,11 @@ extern "C" void rfa_menu_layout(uint32_t w, uint32_t h, float scale) {
         }
 
         if (ImGui::CollapsingHeader(menu_text(UI_RFA_CONTROLLERS), ImGuiTreeNodeFlags_DefaultOpen)) {
-            int vib_hi = ImMax(3, ImMax(g_cur.ring_vib, g_cur.leg_vib));
-            slider(menu_text(UI_RFA_RING_VIBRATION), &g_cur.ring_vib, 0, vib_hi, "RingVibrationLevel");
-            slider(menu_text(UI_RFA_LEG_VIBRATION), &g_cur.leg_vib, 0, vib_hi, "LegVibrationLevel");
-            toggle(menu_text(UI_RFA_LEG_MODE), &g_cur.leg_mode, "LegModeChange");
+            vibration_level(menu_text(UI_RFA_RING_VIBRATION), &g_cur.ring_vib, "RingVibrationLevel");
+            vibration_level(menu_text(UI_RFA_LEG_VIBRATION), &g_cur.leg_vib, "LegVibrationLevel");
+            leg_mode_toggle(menu_text(UI_RFA_LEG_MODE));
+            calibration_button(menu_text(UI_RFA_RING_CALIBRATION), 3);
+            calibration_button(menu_text(UI_RFA_LEG_CALIBRATION), 4);
         }
 
         if (ImGui::CollapsingHeader(menu_text(UI_RFA_PROFILE), ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -166,43 +231,66 @@ extern "C" void rfa_menu_layout(uint32_t w, uint32_t h, float scale) {
                 g_cur.exercise_load = load_ui - 1;
                 send_int("SetExerciseLoad", g_cur.exercise_load);
             }
-            int age_hi = ImMax(120, g_cur.age);
-            if (ImGui::SliderInt(menu_text(UI_RFA_AGE_NOT_SET), &g_cur.age, 0, age_hi))
+            if (ImGui::SliderInt(menu_text(UI_RFA_AGE_NOT_SET), &g_cur.age, 0, 99))
                 send_int("Age", g_cur.age);
-            const char *unit = g_cur.weight_unit == 1 ? "lb" : g_cur.weight_unit == 2 ? "unit" : "kg";
-            int weight = weight_of(g_cur);
-            int weight_hi = g_cur.weight_unit == 1 ? 440 : 220;
-            weight_hi = ImMax(weight_hi, weight);
-            char label[64];
-            snprintf(label, sizeof label, menu_text(UI_RFA_WEIGHT), unit);
-            // 游戏用两条独立的 setter 更新公制/英制字段；原版网页只发一个数值，
-            // 游戏会根据当前单位选择对应字段，所以这里也只需要发一个 Weight 命令。
-            if (ImGui::SliderInt(label, &weight, 1, weight_hi)) {
-                if (g_cur.weight_unit)
-                    g_cur.weight_b = weight;
-                else
-                    g_cur.weight_a = weight;
-                send_int("Weight", weight);
+
+            // 原版上限：kg 299、lb 699；stone/pound 用总磅数存储，再拆成 st + lb 显示。
+            if (g_cur.weight_unit == 2) {
+                int stone = weight_of(g_cur) / 14;
+                int pound = weight_of(g_cur) % 14;
+                char stone_label[64], pound_label[64];
+                snprintf(stone_label, sizeof stone_label, menu_text(UI_RFA_WEIGHT), "st");
+                snprintf(pound_label, sizeof pound_label, menu_text(UI_RFA_WEIGHT), "lb");
+                if (ImGui::SliderInt(stone_label, &stone, 1, 49, "%d st")) {
+                    g_cur.weight_b = stone * 14 + pound;
+                    send_int("Weight", g_cur.weight_b);
+                }
+                if (ImGui::SliderInt(pound_label, &pound, 0, 13, "%d lb")) {
+                    g_cur.weight_b = stone * 14 + pound;
+                    send_int("Weight", g_cur.weight_b);
+                }
+            } else {
+                const char *unit = g_cur.weight_unit == 1 ? "lb" : "kg";
+                int weight = weight_of(g_cur);
+                int min_weight = g_cur.weight_unit == 1 ? 21 : 11;
+                int max_weight = g_cur.weight_unit == 1 ? 699 : 299;
+                char label[64];
+                snprintf(label, sizeof label, menu_text(UI_RFA_WEIGHT), unit);
+                if (ImGui::SliderInt(label, &weight, min_weight, max_weight)) {
+                    if (g_cur.weight_unit == 1)
+                        g_cur.weight_b = weight;
+                    else
+                        g_cur.weight_a = weight;
+                    send_int("Weight", weight);
+                }
             }
-            char modes[96];
-            snprintf(modes, sizeof modes, "%s%c%s%c%s%c", menu_text(UI_RFA_OFF), 0, menu_text(UI_RFA_MODE_1), 0,
-                     menu_text(UI_RFA_MODE_2), 0);
-            if (ImGui::Combo(menu_text(UI_RFA_FIT_BATTLE), &g_cur.fit_battle, modes))
+            // 使用字符串数组，完整保留较长的原版翻译，不拼接进定长缓冲区。
+            const char *modes[] = {menu_text(UI_RFA_OFF), menu_text(UI_RFA_MODE_1),
+                                   menu_text(UI_RFA_MODE_2)};
+            if (ImGui::Combo(menu_text(UI_RFA_FIT_BATTLE), &g_cur.fit_battle, modes, 3))
                 send_int("FitBattle", g_cur.fit_battle);
         }
 
         if (ImGui::CollapsingHeader(menu_text(UI_RFA_VOICE), ImGuiTreeNodeFlags_DefaultOpen)) {
-            toggle(menu_text(UI_RFA_VOICE_GUIDANCE), &g_cur.voice_on, "VoiceMode");
-            if (g_cur.voice_lang_count > 0 || g_cur.voice_language > 0) {
-                // 原版 URL 的 [35] 是“可选语音语言状态”：0 表示没有可选语言，
-                // 1/2/3 表示可用数量。不要把它当成上界开放，否则会多给出一档
-                // 可能越界的索引；同时保证当前的存档值仍在滑条范围内。
-                int hi = ImMax(g_cur.voice_language,
-                               g_cur.voice_lang_count > 0 ? g_cur.voice_lang_count - 1 : 0);
-                if (ImGui::SliderInt(menu_text(UI_RFA_VOICE_LANGUAGE_INDEX), &g_cur.voice_language, 0, hi,
-                                     menu_text(UI_RFA_INDEX_FMT)))
-                    send_int("VoiceLanguage", g_cur.voice_language);
-                ImGui::TextDisabled(menu_text(UI_RFA_VOICE_STATE_FMT), g_cur.voice_lang_count);
+            int language = ImClamp(g_cur.voice_language, 0, 10);
+            if (ImGui::BeginCombo(menu_text(UI_RFA_VOICE_LANGUAGE_INDEX), voice_language_label(language))) {
+                for (int i = 0; i <= 10; ++i) {
+                    bool selected = i == language;
+                    if (ImGui::Selectable(voice_language_label(i), selected)) {
+                        language = i;
+                        g_cur.voice_language = i;
+                        // VoiceLanguage 修改存档设置；PreviewVoiceLanguage 立即试听新语言。
+                        send_int("VoiceLanguage", i);
+                        send_int("PreviewVoiceLanguage", i);
+                    }
+                    if (selected) ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+            const char *genders[] = {menu_text(UI_RFA_VOICE_MALE), menu_text(UI_RFA_VOICE_FEMALE)};
+            if (ImGui::Combo(menu_text(UI_RFA_VOICE_GENDER), &g_cur.voice_gender, genders, 2)) {
+                // 调整时试听 PreviewVoiceType；保存快照时使用原版 VoiceMode 持久化。
+                send_int("PreviewVoiceType", g_cur.voice_gender);
             }
         }
 

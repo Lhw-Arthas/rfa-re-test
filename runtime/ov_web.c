@@ -36,7 +36,6 @@
 #define RFA_URL_MAX 8192          // 原版 ShowOfflineHtmlPageArg 的栈缓冲区是 8192 字节
 #define RFA_MSG_MAX 64            // 设置命令去重后最多十几条；64 足够宽裕
 #define RFA_MSG_LEN 64            // 例如 "RingVibrationLevel2" 只有 23 字节
-
 static PlatMutex g_lock = PLAT_MUTEX_INIT;
 static int g_active;              // 1 = Web 会话进行中（Start 到 Finalize）
 static int g_ui_open;             // 1 = 本次会话打开了宿主 ImGui 菜单
@@ -104,11 +103,12 @@ void rfa_web_queue(const char *msg, int len) {
 // 顺序必须与原版网页一致：先 "ExitReason<n>" 设置游戏的 v22，再 "exit" 触发退出握手。
 void rfa_web_finish(int reason) {
     char buf[32];
-    // 原版 ExitReason 语义（由 cPause 场景状态机确认）：
-    //   1 -> State::cFinish（结束/返回标题，会走 closing-save 流程）
-    //   其它值（0/2..11）-> State::cToClose（关闭菜单，返回原场景）
-    // 因此普通“关闭菜单”默认用 0，绝不能再用 1。可用
-    // XC3_RFA_EXIT_REASON=<n> 在运行时试验其它值，无需重新编译。
+    // 原版 ExitReason 语义（网页 exitType 与 cPause 状态机）：
+    //   1 -> State::cFinish（结束/返回标题，会走 closing-save 流程）；
+    //   3 -> 关闭网页后进入 Ring-Con 校准，4 -> 关闭网页后进入腿部固定带校准；
+    //   7 -> 腿部模式变更流程（静音/普通模式切换后重新校准）；
+    //   其它值（0/2、5..6、8..11）-> State::cToClose（普通关闭或对应的本地菜单动作）。
+    // 普通“关闭菜单”默认用 0，绝不能再用 1。XC3_RFA_EXIT_REASON=<n> 仍可用于运行时试验。
     const char *env = getenv("XC3_RFA_EXIT_REASON");
     if (env && *env) {
         int v = atoi(env);
@@ -148,7 +148,7 @@ static int clamp_int(int x, int lo, int hi) { return x < lo ? lo : x > hi ? hi :
 //   [12] 训练记录：总计
 //   [13] Ring-Con 振动强度（sub_71002C5180(ctrl, 0)）
 //   [14] 腿部固定带振动强度（sub_71002C5180(ctrl, 1)）
-//   [15] Joy-Con 分配模式
+//   [15] 普通/静音跑步模式存档状态：0=ON_SAVE、1=NO_NOMAL、2=NO_SILENT
 //   [16] 腿部固定带模式开关（sub_71002B9DB0 != 0）
 //   [17] 体重单位（sub_71002BA1A0：0/1/2）
 //   [18] 体重 +108 字段（公制时使用）
@@ -161,10 +161,11 @@ static int clamp_int(int x, int lo, int hi) { return x < lo ? lo : x > hi ? hi :
 //   [28] 训练记录标志（是否有 result==3）
 //   [29] 菜单上下文参数 a3
 //   [30] 账号生日年份（sub_7100255A80，来自 LoadCachedNintendoAccountInfo）
-//   [31][32] 腿部模式状态
-//   [33] 语音模式是否为 1（sub_71002BA510 == 1）
-//   [34] 语音语言（sub_71002BA560，+472 字段）
-//   [35] 可选语音语言状态（0-3）
+//   [31] 简单游戏联网公开设置
+//   [32] 游戏外记录公开设置
+//   [33] Ring-Con 语音类型（VoiceMode）：0=男声，1=女声
+//   [34] 语音语言枚举（0=默认，最高 10）
+//   [35] StaffCredit 选择（0=无、1=主、2=额外、3=大师）
 //   [36] FitBattle 网页值（游戏内部 1/2 会互换，这里已经是网页值）
 static void parse_url(const char *url, RfaMenuValues *v) {
     long f[64];
@@ -202,32 +203,34 @@ static void parse_url(const char *url, RfaMenuValues *v) {
     v->bgm = clamp_int(FIELD(6, 100), 0, 100);
     v->se = clamp_int(FIELD(7, 100), 0, 100);     // [7] 是效果音（+676）
     v->voice = clamp_int(FIELD(8, 100), 0, 100);  // [8] 是语音（+680）
-    v->ring_vib = FIELD(13, 2);   // 范围由游戏决定，先原样保留
-    v->leg_vib = FIELD(14, 2);
+    v->ring_vib = clamp_int(FIELD(13, 2), 0, 2); // 原版只有关/弱/强三档
+    v->leg_vib = clamp_int(FIELD(14, 2), 0, 2);
+    v->leg_mode_state = clamp_int(FIELD(15, 2), 0, 2);
     v->leg_mode = FIELD(16, 0) ? 1 : 0;
     v->weight_unit = clamp_int(FIELD(17, 0), 0, 2);
-    v->weight_a = clamp_int(FIELD(18, 60), 0, 999);
-    v->weight_b = clamp_int(FIELD(19, 130), 0, 999);
+    v->weight_a = clamp_int(FIELD(18, 60), 0, 299);  // kg
+    v->weight_b = clamp_int(FIELD(19, 130), 0, 699); // lb 或 stone×14+lb
     v->language = FIELD(20, 0);
+    // 原网页 URL 顺序：Shoulder、Stomach、Waist、Knee。
     v->support_mask = (FIELD(22, 0) ? 1 : 0) | (FIELD(23, 0) ? 2 : 0) |
                       (FIELD(24, 0) ? 4 : 0) | (FIELD(25, 0) ? 8 : 0);
     v->high_setting = FIELD(26, 0);
-    v->age = clamp_int(FIELD(27, 30), 0, 120);
-    v->voice_on = FIELD(33, 0) ? 1 : 0;
-    v->voice_language = FIELD(34, 0);
-    v->voice_lang_count = clamp_int(FIELD(35, 0), 0, 3);
+    v->age = clamp_int(FIELD(27, 30), 0, 99);
+    v->voice_gender = FIELD(33, 0) ? 1 : 0;
+    v->voice_language = clamp_int(FIELD(34, 0), 0, 10);
+    v->staff_credit = clamp_int(FIELD(35, 0), 0, 3);
     v->fit_battle = clamp_int(FIELD(36, 0), 0, 2);
 #undef FIELD
 
     // 把解析结果打进日志：用户下一次运行就能直接从 xc3.log 核对下标是否与
     // 自己的存档一致（这是后续修正字段含义的唯一可靠依据）。
     rt_log("[RFA_MENU] data[%d] outgame=%d load=%d(display %d) bgm=%d voice=%d se=%d ring=%d leg=%d "
-           "legmode=%d unit=%d wA=%d wB=%d lang=%d support=%d age=%d voiceon=%d voicelang=%d "
-           "langcount=%d fitbattle=%d",
+           "legmode_state=%d legmode=%d unit=%d wA=%d wB=%d lang=%d support=%d age=%d voicegender=%d voicelang=%d "
+           "staffcredit=%d fitbattle=%d",
            n, v->outgame, v->exercise_load, v->exercise_load + 1, v->bgm, v->voice, v->se, v->ring_vib,
-           v->leg_vib,
+           v->leg_vib, v->leg_mode_state,
            v->leg_mode, v->weight_unit, v->weight_a, v->weight_b, v->language, v->support_mask,
-           v->age, v->voice_on, v->voice_language, v->voice_lang_count, v->fit_battle);
+           v->age, v->voice_gender, v->voice_language, v->staff_credit, v->fit_battle);
 }
 
 // ---- nn::web::ShowOfflineHtmlPageArg ------------------------------------------------
@@ -289,11 +292,12 @@ static void ov_web_start(Cpu *c) {
 
     parse_url(url, &v);
 
+    // [33] 就是原版语音性别；不可再用玩家性别覆盖。
+    int is_tool_menu = strncmp(url, "ToolMenu.htdocs", 15) == 0;
+
     // 只有“个人菜单”页面才绘制原生设置页。rfa 里 nn::web 还可能被用来显示
     // 法务信息等离线页面（"htmlcontents.htdocs/..."）；这些页面本运行时无法
     // 显示，直接按“用户关闭了页面”处理，避免游戏卡在等待 Web Applet。
-    int is_tool_menu = strncmp(url, "ToolMenu.htdocs", 15) == 0;
-
     // 创建 guest 可见的 SystemEventType，并交给 SDK 的 CreateSystemEvent 初始化。
     // 该事件对应原版 Web Applet 的“退出事件”：Start 时未置位，网页退出后置位。
     // kern_bind_system_event 必须在 guest 线程上调用，本函数正是 guest 线程。
@@ -451,6 +455,7 @@ static void ov_web_try_receive(Cpu *c) {
     size_t cap = (size_t)arg_x(c, 3);
     int got = 0;
     int exit_reason = 0;
+    if (out_size) *out_size = 0;
 
     plat_mutex_lock(&g_lock);
     if (g_active && g_count > 0 && buf && cap > 0) {
@@ -459,19 +464,19 @@ static void ov_web_try_receive(Cpu *c) {
         if (n + 1 > cap) n = cap - 1;
         memcpy(buf, g_q[at], n);
         buf[n] = 0;
-        if (out_size) *out_size = n;
         g_head = (g_head + 1) % RFA_MSG_MAX;
         g_count--;
+
+        // 性别直接使用原版 VoiceMode0/1，由游戏自己的消息分发器提交设置。
+        if (out_size) *out_size = n;
         got = 1;
-        // 游戏读到 ExitReason 后会把 v22 置为该值，下一次循环就进入退出块。
-        // 这里在“交付给游戏”之后置位退出事件，避免在 v22 还没设置时提前唤醒。
         exit_reason = n >= 10 && !memcmp(buf, "ExitReason", 10);
-        // 设置命令都很短，全部记录；只有好友/训练记录等 JSON 响应才限流。
         static volatile int32_t recvs;
         if (n < 48 || plat_xadd32(&recvs, 1) < 24)
             rt_log("[RFA_MENU] page -> game: %s", g_q[at]);
     }
     plat_mutex_unlock(&g_lock);
+
     if (exit_reason) signal_exit_once("ExitReason delivered to the game");
     ret_x(c, got ? 1 : 0);
 }

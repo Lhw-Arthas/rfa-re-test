@@ -370,12 +370,18 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_RFA_SOUND] = "Sound", [UI_RFA_BGM] = "BGM volume", [UI_RFA_VOICE_VOLUME] = "Voice volume",
     [UI_RFA_EFFECTS_VOLUME] = "Sound effects volume", [UI_RFA_CONTROLLERS] = "Controllers",
     [UI_RFA_RING_VIBRATION] = "Ring-Con vibration", [UI_RFA_LEG_VIBRATION] = "Leg strap vibration",
-    [UI_RFA_LEG_MODE] = "Leg strap mode", [UI_RFA_PROFILE] = "Profile and exercise",
+    [UI_RFA_LEG_MODE] = "Quiet running mode", [UI_RFA_RING_CALIBRATION] = "Calibrate Ring-Con",
+    [UI_RFA_LEG_CALIBRATION] = "Calibrate leg strap", [UI_RFA_LEG_MODE_WARNING] = "Changing running mode requires leg strap recalibration.",
+    [UI_RFA_PROFILE] = "Profile and exercise",
     [UI_RFA_EXERCISE_LOAD] = "Exercise load", [UI_RFA_AGE] = "Age", [UI_RFA_AGE_NOT_SET] = "Age (0 = not set)",
-    [UI_RFA_WEIGHT] = "Weight (%s)", [UI_RFA_FIT_BATTLE] = "Fit Battle", [UI_RFA_OFF] = "Off",
-    [UI_RFA_MODE_1] = "Mode 1", [UI_RFA_MODE_2] = "Mode 2", [UI_RFA_VOICE] = "Voice",
-    [UI_RFA_VOICE_GUIDANCE] = "Voice guidance", [UI_RFA_VOICE_LANGUAGE_INDEX] = "Voice language index",
+    [UI_RFA_WEIGHT] = "Weight (%s)", [UI_RFA_FIT_BATTLE] = "Fit Battle",
+    [UI_RFA_OFF] = "Don't complete exercises", [UI_RFA_MODE_1] = "Always complete the last exercise",
+    [UI_RFA_MODE_2] = "Complete exercises that switch sides", [UI_RFA_VOICE] = "Voice",
+    [UI_RFA_VOICE_GUIDANCE] = "Voice guidance", [UI_RFA_VOICE_LANGUAGE_INDEX] = "Voice language",
+    [UI_RFA_VOICE_LANG_DEFAULT] = "Default",
+    [UI_RFA_VIBRATION_WEAK] = "Weak", [UI_RFA_VIBRATION_STRONG] = "Strong",
     [UI_RFA_INDEX_FMT] = "Index %d", [UI_RFA_VOICE_STATE_FMT] = "The game reports voice-language state %d.",
+    [UI_RFA_VOICE_GENDER] = "Ring voice gender", [UI_RFA_VOICE_MALE] = "Male", [UI_RFA_VOICE_FEMALE] = "Female",
     [UI_RFA_SUPPORT] = "Support (avoid strain)", [UI_RFA_SHOULDER] = "Shoulder support",
     [UI_RFA_STOMACH] = "Stomach support", [UI_RFA_WAIST] = "Waist support", [UI_RFA_KNEE] = "Knee support",
     [UI_RFA_READ_ONLY] = "Read-only values", [UI_RFA_READ_ONLY_FMT] = "OutGame=%d  language=%d  HighSettingSlider=%d  data.valid=%d",
@@ -771,11 +777,16 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
     [UI_RFA_SOUND] = "Som", [UI_RFA_BGM] = "Volume da música", [UI_RFA_VOICE_VOLUME] = "Volume da voz",
     [UI_RFA_EFFECTS_VOLUME] = "Volume dos efeitos sonoros", [UI_RFA_CONTROLLERS] = "Controles",
     [UI_RFA_RING_VIBRATION] = "Vibração do Ring-Con", [UI_RFA_LEG_VIBRATION] = "Vibração da cinta de perna",
-    [UI_RFA_LEG_MODE] = "Modo da cinta de perna", [UI_RFA_PROFILE] = "Perfil e exercício",
+    [UI_RFA_LEG_MODE] = "Modo da cinta de perna", [UI_RFA_RING_CALIBRATION] = "Calibrar o Ring-Con",
+    [UI_RFA_LEG_CALIBRATION] = "Calibrar a cinta de perna",
+    [UI_RFA_LEG_MODE_WARNING] = "A mudança do modo de corrida exige recalibrar a cinta de perna. Deseja continuar?",
+    [UI_RFA_PROFILE] = "Perfil e exercício",
     [UI_RFA_EXERCISE_LOAD] = "Intensidade do exercício", [UI_RFA_AGE] = "Idade", [UI_RFA_AGE_NOT_SET] = "Idade (0 = não definida)",
-    [UI_RFA_WEIGHT] = "Peso (%s)", [UI_RFA_FIT_BATTLE] = "Fit Battle", [UI_RFA_OFF] = "Desligado",
-    [UI_RFA_MODE_1] = "Modo 1", [UI_RFA_MODE_2] = "Modo 2", [UI_RFA_VOICE] = "Voz",
-    [UI_RFA_VOICE_GUIDANCE] = "Orientação por voz", [UI_RFA_VOICE_LANGUAGE_INDEX] = "Índice do idioma de voz",
+    [UI_RFA_WEIGHT] = "Peso (%s)", [UI_RFA_FIT_BATTLE] = "Fit Battle",
+    [UI_RFA_OFF] = "Não completar exercícios", [UI_RFA_MODE_1] = "Sempre completar o último exercício",
+    [UI_RFA_MODE_2] = "Completar exercícios que alternam os lados", [UI_RFA_VOICE] = "Voz",
+    [UI_RFA_VOICE_GUIDANCE] = "Orientação por voz", [UI_RFA_VOICE_LANGUAGE_INDEX] = "Idioma de voz",
+    [UI_RFA_VOICE_LANG_DEFAULT] = "Padrão", [UI_RFA_VIBRATION_WEAK] = "Fraca", [UI_RFA_VIBRATION_STRONG] = "Forte",
     [UI_RFA_INDEX_FMT] = "Índice %d", [UI_RFA_VOICE_STATE_FMT] = "O jogo informa o estado do idioma de voz: %d.",
     [UI_RFA_SUPPORT] = "Apoios (evite esforço excessivo)", [UI_RFA_SHOULDER] = "Apoio para os ombros",
     [UI_RFA_STOMACH] = "Apoio para o abdômen", [UI_RFA_WAIST] = "Apoio para a cintura", [UI_RFA_KNEE] = "Apoio para os joelhos",
@@ -1130,12 +1141,18 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_RFA_SOUND] = "Звук", [UI_RFA_BGM] = "Громкость музыки", [UI_RFA_VOICE_VOLUME] = "Громкость голоса",
     [UI_RFA_EFFECTS_VOLUME] = "Громкость звуковых эффектов", [UI_RFA_CONTROLLERS] = "Контроллеры",
     [UI_RFA_RING_VIBRATION] = "Вибрация Ring-Con", [UI_RFA_LEG_VIBRATION] = "Вибрация ремня на ноге",
-    [UI_RFA_LEG_MODE] = "Режим ремня на ноге", [UI_RFA_PROFILE] = "Профиль и тренировка",
+    [UI_RFA_LEG_MODE] = "Тихий режим бега", [UI_RFA_RING_CALIBRATION] = "Калибровка Ring-Con",
+    [UI_RFA_LEG_CALIBRATION] = "Калибровка ремня на ноге",
+    [UI_RFA_LEG_MODE_WARNING] = "При смене режима бега потребуется повторно откалибровать ремень. Продолжить?",
+    [UI_RFA_PROFILE] = "Профиль и тренировка",
     [UI_RFA_EXERCISE_LOAD] = "Нагрузка тренировки", [UI_RFA_AGE] = "Возраст", [UI_RFA_AGE_NOT_SET] = "Возраст (0 = не указан)",
-    [UI_RFA_WEIGHT] = "Вес (%s)", [UI_RFA_FIT_BATTLE] = "Fit Battle", [UI_RFA_OFF] = "Выкл.",
-    [UI_RFA_MODE_1] = "Режим 1", [UI_RFA_MODE_2] = "Режим 2", [UI_RFA_VOICE] = "Голос",
-    [UI_RFA_VOICE_GUIDANCE] = "Голосовые подсказки", [UI_RFA_VOICE_LANGUAGE_INDEX] = "Индекс языка озвучки",
+    [UI_RFA_WEIGHT] = "Вес (%s)", [UI_RFA_FIT_BATTLE] = "Fit Battle",
+    [UI_RFA_OFF] = "Не выполнять упражнения", [UI_RFA_MODE_1] = "Всегда выполнять последнее упражнение",
+    [UI_RFA_MODE_2] = "Выполнять упражнения со сменой стороны", [UI_RFA_VOICE] = "Голос",
+    [UI_RFA_VOICE_GUIDANCE] = "Голосовые подсказки", [UI_RFA_VOICE_LANGUAGE_INDEX] = "Язык голоса",
+    [UI_RFA_VOICE_LANG_DEFAULT] = "По умолчанию", [UI_RFA_VIBRATION_WEAK] = "Слабая", [UI_RFA_VIBRATION_STRONG] = "Сильная",
     [UI_RFA_INDEX_FMT] = "Индекс %d", [UI_RFA_VOICE_STATE_FMT] = "Игра сообщает состояние языка озвучки: %d.",
+    [UI_RFA_VOICE_GENDER] = "Пол голоса Ring", [UI_RFA_VOICE_MALE] = "Мужской", [UI_RFA_VOICE_FEMALE] = "Женский",
     [UI_RFA_SUPPORT] = "Поддержка (избегайте перенапряжения)", [UI_RFA_SHOULDER] = "Поддержка плеч",
     [UI_RFA_STOMACH] = "Поддержка живота", [UI_RFA_WAIST] = "Поддержка талии", [UI_RFA_KNEE] = "Поддержка коленей",
     [UI_RFA_READ_ONLY] = "Поля только для чтения", [UI_RFA_READ_ONLY_FMT] = "OutGame=%d  язык=%d  HighSettingSlider=%d  data.valid=%d",
@@ -1148,7 +1165,7 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
                  leg_vibration, leg_mode, profile, exercise_load, age, age_not_set, weight, fit_battle, off, mode_1, \
                  mode_2, voice, voice_guidance, voice_language_index, index_fmt, voice_state_fmt, support, shoulder, \
                  stomach, waist, knee, read_only, read_only_fmt, read_only_note, waiting, save_close, discard_close, \
-                 gamepad_hint) \
+                 gamepad_hint, voice_gender, voice_male, voice_female) \
     [UI_RFA_TITLE] = title, [UI_RFA_SUBTITLE] = subtitle, [UI_RFA_DESCRIPTION] = description, [UI_RFA_SOUND] = sound, \
     [UI_RFA_BGM] = bgm, [UI_RFA_VOICE_VOLUME] = voice_volume, [UI_RFA_EFFECTS_VOLUME] = effects_volume, \
     [UI_RFA_CONTROLLERS] = controllers, [UI_RFA_RING_VIBRATION] = ring_vibration, \
@@ -1160,7 +1177,14 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_RFA_VOICE_STATE_FMT] = voice_state_fmt, [UI_RFA_SUPPORT] = support, [UI_RFA_SHOULDER] = shoulder, \
     [UI_RFA_STOMACH] = stomach, [UI_RFA_WAIST] = waist, [UI_RFA_KNEE] = knee, [UI_RFA_READ_ONLY] = read_only, \
     [UI_RFA_READ_ONLY_FMT] = read_only_fmt, [UI_RFA_READ_ONLY_NOTE] = read_only_note, [UI_RFA_WAITING] = waiting, \
-    [UI_RFA_SAVE_CLOSE] = save_close, [UI_RFA_DISCARD_CLOSE] = discard_close, [UI_RFA_GAMEPAD_HINT] = gamepad_hint
+    [UI_RFA_SAVE_CLOSE] = save_close, [UI_RFA_DISCARD_CLOSE] = discard_close, [UI_RFA_GAMEPAD_HINT] = gamepad_hint, \
+    [UI_RFA_VOICE_GENDER] = voice_gender, [UI_RFA_VOICE_MALE] = voice_male, [UI_RFA_VOICE_FEMALE] = voice_female
+
+#define RFA_CALIBRATION_TEXT(ring_calibration, leg_calibration, leg_mode_warning, voice_lang_default, vibration_weak, \
+                              vibration_strong) \
+    [UI_RFA_RING_CALIBRATION] = ring_calibration, [UI_RFA_LEG_CALIBRATION] = leg_calibration, \
+    [UI_RFA_LEG_MODE_WARNING] = leg_mode_warning, [UI_RFA_VOICE_LANG_DEFAULT] = voice_lang_default, \
+    [UI_RFA_VIBRATION_WEAK] = vibration_weak, [UI_RFA_VIBRATION_STRONG] = vibration_strong
 
 // Shared menu entries whose labels are language-independent (technical names, controller symbols and numeric formats).
 #define MENU_COMMON \
@@ -1360,13 +1384,15 @@ static const char *const text_ja[UI_TEXT_COUNT] = {
     RFA_TEXT("リングフィット アドベンチャー - マイメニュー", "（ホスト描画、ToolMenu.htdocs の代替）",
              "変更は編集時にゲームへ送信されます。「保存して閉じる」は変更を保持し、「破棄して閉じる」はメニューを開いた時の値に戻します。",
              "サウンド", "BGM 音量", "ボイス音量", "効果音の音量", "コントローラー", "リングコンの振動",
-             "レッグバンドの振動", "レッグバンドのモード", "プロフィールと運動", "運動負荷", "年齢", "年齢（0 = 未設定）",
-             "体重（%s）", "フィットバトル", "オフ", "モード 1", "モード 2", "ボイス", "ボイスガイド",
-             "ボイス言語インデックス", "インデックス %d", "ゲームのボイス言語状態: %d", "サポート（無理をしない）",
+             "レッグバンドの振動", "静音ランニングモード", "プロフィールと運動", "運動負荷", "年齢", "年齢（0 = 未設定）",
+             "体重（%s）", "フィットバトル", "設定なし", "すべての運動を最後までおこなう", "左右のある運動のみ最後までおこなう", "ボイス", "ボイスガイド",
+             "ボイス言語", "インデックス %d", "ゲームのボイス言語状態: %d", "サポート（無理をしない）",
              "肩のサポート", "お腹のサポート", "腰のサポート", "ひざのサポート", "読み取り専用の値",
              "OutGame=%d  言語=%d  HighSettingSlider=%d  data.valid=%d",
              "リングフィット アドベンチャー 1.2.0 - 元のメニューはオフラインのウェブページです。この画面はそこで編集する設定を表示します。",
-             "ゲームがメニューを閉じるのを待っています...", "保存して閉じる", "破棄して閉じる", "ゲームパッドでボタンを選択してください")
+             "ゲームがメニューを閉じるのを待っています...", "保存して閉じる", "破棄して閉じる", "ゲームパッドでボタンを選択してください",
+             "リングの音声の性別", "男性", "女性"),
+    RFA_CALIBRATION_TEXT("リングコンを校正", "レッグバンドを校正", "ランニングモードを変更すると、レッグバンドの再校正が必要です。続行しますか？", "既定", "弱", "強")
 };
 
 static const char *const text_fr[UI_TEXT_COUNT] = {
@@ -1541,13 +1567,15 @@ static const char *const text_fr[UI_TEXT_COUNT] = {
     RFA_TEXT("Ring Fit Adventure - Menu personnel", "(affiché par l’hôte, remplace ToolMenu.htdocs)",
              "Les modifications sont envoyées au jeu pendant leur édition. « Enregistrer et fermer » les conserve ; « Annuler et fermer » rétablit les valeurs présentes à l’ouverture du menu.",
              "Son", "Volume de la musique", "Volume des voix", "Volume des effets sonores", "Manettes", "Vibration du Ring-Con",
-             "Vibration de la sangle de jambe", "Mode de la sangle de jambe", "Profil et exercice", "Intensité de l’exercice",
-             "Âge", "Âge (0 = non défini)", "Poids (%s)", "Combat de fitness", "Désactivé", "Mode 1", "Mode 2", "Voix",
-             "Guidage vocal", "Indice de langue des voix", "Indice %d", "Le jeu indique l’état de langue des voix %d.",
+             "Vibration de la sangle de jambe", "Mode de course silencieux", "Profil et exercice", "Intensité de l’exercice",
+             "Âge", "Âge (0 = non défini)", "Poids (%s)", "Combat de fitness", "Ne pas terminer le dernier exercice.", "Toujours terminer le dernier exercice.", "Terminer les exercices qui changent de côté.", "Voix",
+             "Guidage vocal", "Langue des voix", "Indice %d", "Le jeu indique l’état de langue des voix %d.",
              "Aide (éviter les efforts)", "Aide pour les épaules", "Aide pour le ventre", "Aide pour la taille", "Aide pour les genoux",
              "Valeurs en lecture seule", "OutGame=%d  langue=%d  HighSettingSlider=%d  data.valid=%d",
              "Ring Fit Adventure 1.2.0 - le menu d’origine est une page Web hors ligne ; cette page reprend les réglages qu’elle modifie.",
-             "En attente de la fermeture du menu par le jeu...", "Enregistrer et fermer", "Annuler et fermer", "Utilisez la manette pour sélectionner un bouton")
+             "En attente de la fermeture du menu par le jeu...", "Enregistrer et fermer", "Annuler et fermer", "Utilisez la manette pour sélectionner un bouton",
+             "Genre de voix Ring", "Masculin", "Féminin"),
+    RFA_CALIBRATION_TEXT("Calibrer le Ring-Con", "Calibrer la sangle de jambe", "Changer de mode de course nécessite de recalibrer la sangle de jambe. Continuer ?", "Par défaut", "Faible", "Élevée")
 };
 
 static const char *const text_de[UI_TEXT_COUNT] = {
@@ -1630,13 +1658,15 @@ static const char *const text_de[UI_TEXT_COUNT] = {
     RFA_TEXT("Ring Fit Adventure – Persönliches Menü", "(vom Host dargestellt, ersetzt ToolMenu.htdocs)",
              "Änderungen werden beim Bearbeiten an das Spiel gesendet. „Speichern und schließen“ übernimmt sie; „Verwerfen und schließen“ stellt die Werte vom Öffnen des Menüs wieder her.",
              "Sound", "Musiklautstärke", "Sprachlautstärke", "Effektlautstärke", "Controller", "Ring-Con-Vibration",
-             "Beinschlaufenvibration", "Beinschlaufenmodus", "Profil und Training", "Trainingsbelastung", "Alter", "Alter (0 = nicht festgelegt)",
-             "Gewicht (%s)", "Fitnesskampf", "Aus", "Modus 1", "Modus 2", "Stimme", "Sprachführung", "Index der Sprachversion",
+             "Beinschlaufenvibration", "Leiser Laufmodus", "Profil und Training", "Trainingsbelastung", "Alter", "Alter (0 = nicht festgelegt)",
+             "Gewicht (%s)", "Fitnesskampf", "Bei Gegner-K.O. sofort Abbruch", "Alle Übungen", "Nur Übungen mit Seitenwechsel", "Stimme", "Sprachführung", "Sprachversion",
              "Index %d", "Das Spiel meldet den Sprachstatus %d.", "Unterstützung (Überlastung vermeiden)", "Schulterstütze",
              "Bauchstütze", "Taillenstütze", "Kniestütze", "Schreibgeschützte Werte",
              "OutGame=%d  Sprache=%d  HighSettingSlider=%d  data.valid=%d",
              "Ring Fit Adventure 1.2.0 – das ursprüngliche Menü ist eine Offline-Webseite; diese Seite bildet die dort bearbeiteten Einstellungen ab.",
-             "Warten, bis das Spiel das Menü schließt …", "Speichern und schließen", "Verwerfen und schließen", "Wähle mit dem Controller eine Schaltfläche aus")
+             "Warten, bis das Spiel das Menü schließt …", "Speichern und schließen", "Verwerfen und schließen", "Wähle mit dem Controller eine Schaltfläche aus",
+             "Ring-Stimmgeschlecht", "Männlich", "Weiblich"),
+    RFA_CALIBRATION_TEXT("Ring-Con kalibrieren", "Beinschlaufe kalibrieren", "Beim Wechsel des Laufmodus muss die Beinschlaufe neu kalibriert werden. Fortfahren?", "Standard", "Schwach", "Stark")
 };
 
 static const char *const text_it[UI_TEXT_COUNT] = {
@@ -1693,13 +1723,15 @@ static const char *const text_it[UI_TEXT_COUNT] = {
     RFA_TEXT("Ring Fit Adventure - Menu personale", "(visualizzato dall’host, sostituisce ToolMenu.htdocs)",
              "Le modifiche vengono inviate al gioco mentre le modifichi. «Salva e chiudi» le mantiene; «Annulla e chiudi» ripristina i valori presenti all’apertura del menu.",
              "Audio", "Volume musica", "Volume voce", "Volume effetti sonori", "Controller", "Vibrazione Ring-Con",
-             "Vibrazione della fascia per la gamba", "Modalità fascia per la gamba", "Profilo ed esercizio", "Carico dell’esercizio",
-             "Età", "Età (0 = non impostata)", "Peso (%s)", "Battaglia fitness", "Disattivato", "Modalità 1", "Modalità 2", "Voce",
-             "Guida vocale", "Indice lingua voce", "Indice %d", "Il gioco segnala lo stato della lingua voce %d.",
+             "Vibrazione della fascia per la gamba", "Modalità corsa silenziosa", "Profilo ed esercizio", "Carico dell’esercizio",
+             "Età", "Età (0 = non impostata)", "Peso (%s)", "Battaglia fitness", "Non completare gli esercizi.", "Completa sempre l'ultimo esercizio.", "Completa gli esercizi che richiedono di cambiare lato.", "Voce",
+             "Guida vocale", "Lingua voce", "Indice %d", "Il gioco segnala lo stato della lingua voce %d.",
              "Supporto (evita sforzi eccessivi)", "Supporto spalle", "Supporto addome", "Supporto vita", "Supporto ginocchia",
              "Valori di sola lettura", "OutGame=%d  lingua=%d  HighSettingSlider=%d  data.valid=%d",
              "Ring Fit Adventure 1.2.0 - il menu originale è una pagina web offline; questa pagina mostra le impostazioni che modifica.",
-             "In attesa che il gioco chiuda il menu...", "Salva e chiudi", "Annulla e chiudi", "Usa il controller per selezionare un pulsante")
+             "In attesa che il gioco chiuda il menu...", "Salva e chiudi", "Annulla e chiudi", "Usa il controller per selezionare un pulsante",
+             "Genere della voce Ring", "Maschile", "Femminile"),
+    RFA_CALIBRATION_TEXT("Calibra Ring-Con", "Calibra fascia per la gamba", "Cambiare modalità di corsa richiede di ricalibrare la fascia per la gamba. Continuare?", "Predefinito", "Lieve", "Forte")
 };
 
 static const char *const text_es[UI_TEXT_COUNT] = {
@@ -1753,13 +1785,15 @@ static const char *const text_es[UI_TEXT_COUNT] = {
     RFA_TEXT("Ring Fit Adventure - Menú personal", "(renderizado por el host, sustituye a ToolMenu.htdocs)",
              "Los cambios se envían al juego mientras los editas. «Guardar y cerrar» los conserva; «Descartar y cerrar» restaura los valores que había al abrir el menú.",
              "Sonido", "Volumen de música", "Volumen de voz", "Volumen de efectos de sonido", "Mandos", "Vibración del Ring-Con",
-             "Vibración de la cinta de pierna", "Modo de la cinta de pierna", "Perfil y ejercicio", "Carga del ejercicio",
-             "Edad", "Edad (0 = sin definir)", "Peso (%s)", "Combate de acondicionamiento", "Desactivado", "Modo 1", "Modo 2", "Voz",
-             "Guía por voz", "Índice del idioma de voz", "Índice %d", "El juego indica el estado del idioma de voz %d.",
+             "Vibración de la cinta de pierna", "Modo de carrera silenciosa", "Perfil y ejercicio", "Carga del ejercicio",
+             "Edad", "Edad (0 = sin definir)", "Peso (%s)", "Combate de acondicionamiento", "No completar el último ejercicio", "Completar siempre el último ejercicio", "Completar ejercicios con cambio de lado", "Voz",
+             "Guía por voz", "Idioma de voz", "Índice %d", "El juego indica el estado del idioma de voz %d.",
              "Apoyo (evita sobreesfuerzos)", "Apoyo para los hombros", "Apoyo para el abdomen", "Apoyo para la cintura", "Apoyo para las rodillas",
              "Valores de solo lectura", "OutGame=%d  idioma=%d  HighSettingSlider=%d  data.valid=%d",
              "Ring Fit Adventure 1.2.0: el menú original es una página web sin conexión; esta página refleja los ajustes que modifica.",
-             "Esperando a que el juego cierre el menú...", "Guardar y cerrar", "Descartar y cerrar", "Usa el mando para seleccionar un botón")
+             "Esperando a que el juego cierre el menú...", "Guardar y cerrar", "Descartar y cerrar", "Usa el mando para seleccionar un botón",
+             "Género de voz Ring", "Masculino", "Femenino"),
+    RFA_CALIBRATION_TEXT("Calibrar Ring-Con", "Calibrar la cinta de pierna", "Cambiar el modo de carrera requiere recalibrar la cinta de pierna. ¿Continuar?", "Predeterminado", "Baja", "Alta")
 };
 
 static const char *const text_nl[UI_TEXT_COUNT] = {
@@ -1812,13 +1846,15 @@ static const char *const text_nl[UI_TEXT_COUNT] = {
     RFA_TEXT("Ring Fit Adventure - Persoonlijk menu", "(door host weergegeven, vervangt ToolMenu.htdocs)",
              "Wijzigingen worden tijdens het bewerken naar de game verzonden. ‘Opslaan en sluiten’ behoudt ze; ‘Verwerpen en sluiten’ herstelt de waarden van toen het menu werd geopend.",
              "Geluid", "Muziekvolume", "Stemvolume", "Volume van geluidseffecten", "Controllers", "Ring-Con-trilling",
-             "Trilling van de beenband", "Beenbandmodus", "Profiel en oefening", "Trainingsbelasting", "Leeftijd", "Leeftijd (0 = niet ingesteld)",
-             "Gewicht (%s)", "Fitgevecht", "Uit", "Modus 1", "Modus 2", "Stem", "Stembegeleiding", "Stemtaalindex",
+             "Trilling van de beenband", "Stille hardloopmodus", "Profiel en oefening", "Trainingsbelasting", "Leeftijd", "Leeftijd (0 = niet ingesteld)",
+             "Gewicht (%s)", "Fitgevecht", "Oefeningen niet afmaken", "Alle oefeningen", "Oefeningen waar je van kant wisselt", "Stem", "Stembegeleiding", "Stemtaal",
              "Index %d", "De game meldt stemtaalstatus %d.", "Ondersteuning (overbelasting voorkomen)", "Schouderondersteuning",
              "Buikondersteuning", "Tailleondersteuning", "Knieondersteuning", "Alleen-lezenwaarden",
              "OutGame=%d  taal=%d  HighSettingSlider=%d  data.valid=%d",
              "Ring Fit Adventure 1.2.0 - het oorspronkelijke menu is een offline webpagina; deze pagina toont de instellingen die het wijzigt.",
-             "Wachten tot de game het menu sluit...", "Opslaan en sluiten", "Verwerpen en sluiten", "Gebruik de gamepad om een knop te selecteren")
+             "Wachten tot de game het menu sluit...", "Opslaan en sluiten", "Verwerpen en sluiten", "Gebruik de gamepad om een knop te selecteren",
+             "Geslacht Ring-stem", "Mannelijk", "Vrouwelijk"),
+    RFA_CALIBRATION_TEXT("Ring-Con kalibreren", "Beenband kalibreren", "Bij wijzigen van de hardloopmodus moet de beenband opnieuw worden gekalibreerd. Doorgaan?", "Standaard", "Zwak", "Sterk")
 };
 
 static const char *const text_ko[UI_TEXT_COUNT] = {
@@ -1987,12 +2023,14 @@ static const char *const text_ko[UI_TEXT_COUNT] = {
     RFA_TEXT("링 피트 어드벤처 - 개인 메뉴", "(호스트 렌더링, ToolMenu.htdocs 대체)",
              "편집하는 동안 변경 사항이 게임으로 전송됩니다. ‘저장 후 닫기’는 변경 사항을 유지하고, ‘취소 후 닫기’는 메뉴를 열었을 때의 값으로 복원합니다.",
              "사운드", "배경 음악 음량", "음성 음량", "효과음 음량", "컨트롤러", "링콘 진동", "레그 스트랩 진동",
-             "레그 스트랩 모드", "프로필 및 운동", "운동 강도", "나이", "나이 (0 = 설정 안 됨)", "체중 (%s)", "피트 배틀",
-             "끔", "모드 1", "모드 2", "음성", "음성 안내", "음성 언어 인덱스", "인덱스 %d", "게임 음성 언어 상태: %d.",
+             "조용히 달리기", "프로필 및 운동", "운동 강도", "나이", "나이 (0 = 설정 안 됨)", "체중 (%s)", "피트 배틀",
+             "설정하지 않기", "모든 운동을 끝까지 마치기", "좌우가 구분되어 있는 운동만 끝까지 마치기", "음성", "음성 안내", "음성 언어", "인덱스 %d", "게임 음성 언어 상태: %d.",
              "지원 (무리 방지)", "어깨 지원", "복부 지원", "허리 지원", "무릎 지원", "읽기 전용 값",
              "OutGame=%d  언어=%d  HighSettingSlider=%d  data.valid=%d",
              "링 피트 어드벤처 1.2.0 - 원래 메뉴는 오프라인 웹 페이지이며, 이 페이지는 해당 메뉴에서 편집하는 설정을 표시합니다.",
-             "게임이 메뉴를 닫을 때까지 기다리는 중...", "저장 후 닫기", "취소 후 닫기", "게임패드로 버튼을 선택하세요")
+             "게임이 메뉴를 닫을 때까지 기다리는 중...", "저장 후 닫기", "취소 후 닫기", "게임패드로 버튼을 선택하세요",
+             "링 음성 성별", "남성", "여성"),
+    RFA_CALIBRATION_TEXT("링콘 보정", "레그 스트랩 보정", "달리기 모드를 변경하면 레그 스트랩을 다시 보정해야 합니다. 계속할까요?", "기본", "약", "강")
 };
 
 static const char *const text_zh_hans[UI_TEXT_COUNT] = {
@@ -2155,12 +2193,14 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     RFA_TEXT("健身环大冒险 - 个人菜单", "（由主机渲染，替代 ToolMenu.htdocs）",
              "编辑时更改会立即发送到游戏。“保存并关闭”会保留更改；“放弃并关闭”会恢复打开菜单时的数值。",
              "音效", "背景音乐音量", "语音音量", "音效音量", "控制器", "Ring-Con 振动", "腿部固定带振动",
-             "腿部固定带模式", "个人资料与运动", "运动负荷", "年龄", "年龄（0 = 未设置）", "体重（%s）", "健身对战",
-             "关闭", "模式 1", "模式 2", "语音", "语音指导", "语音语言索引", "索引 %d", "游戏报告的语音语言状态：%d。",
+             "静音跑步模式", "个人资料与运动", "运动负荷", "年龄", "年龄（0 = 未设置）", "体重（%s）", "健身对战",
+             "不设置", "将所有运动进行到最后", "仅将需要左右互换的运动进行到最后", "语音", "语音指导", "语音语言", "索引 %d", "游戏报告的语音语言状态：%d。",
              "辅助（避免过度用力）", "肩部辅助", "腹部辅助", "腰部辅助", "膝部辅助", "只读数值",
              "OutGame=%d  语言=%d  HighSettingSlider=%d  data.valid=%d",
              "健身环大冒险 1.2.0 - 原菜单是离线网页；此页面显示并修改该菜单对应的设置。",
-             "正在等待游戏关闭菜单…", "保存并关闭", "放弃并关闭", "使用手柄选择按钮")
+             "正在等待游戏关闭菜单…", "保存并关闭", "放弃并关闭", "使用手柄选择按钮",
+             "灵环语音性别", "男", "女"),
+    RFA_CALIBRATION_TEXT("校准健身环", "校准腿部绑带", "切换跑步模式后需要重新校准腿部绑带。是否继续？", "默认", "弱", "强")
 };
 
 static const char *const text_zh_hant[UI_TEXT_COUNT] = {
@@ -2323,12 +2363,14 @@ static const char *const text_zh_hant[UI_TEXT_COUNT] = {
     RFA_TEXT("健身環大冒險 - 個人選單", "（由主機繪製，取代 ToolMenu.htdocs）",
              "編輯時變更會立即傳送至遊戲。「儲存並關閉」會保留變更；「捨棄並關閉」會還原開啟選單時的數值。",
              "音效", "背景音樂音量", "語音音量", "音效音量", "控制器", "Ring-Con 震動", "腿部固定帶震動",
-             "腿部固定帶模式", "個人資料與運動", "運動負荷", "年齡", "年齡（0 = 未設定）", "體重（%s）", "健身對戰",
-             "關閉", "模式 1", "模式 2", "語音", "語音指導", "語音語言索引", "索引 %d", "遊戲回報的語音語言狀態：%d。",
+             "靜音跑步模式", "個人資料與運動", "運動負荷", "年齡", "年齡（0 = 未設定）", "體重（%s）", "健身對戰",
+             "不設定", "將所有運動進行到最後", "只將需要左右互換的運動進行到最後", "語音", "語音指導", "語音語言", "索引 %d", "遊戲回報的語音語言狀態：%d。",
              "輔助（避免過度用力）", "肩部輔助", "腹部輔助", "腰部輔助", "膝部輔助", "唯讀數值",
              "OutGame=%d  語言=%d  HighSettingSlider=%d  data.valid=%d",
              "健身環大冒險 1.2.0 - 原始選單是離線網頁；此頁面顯示並修改該選單對應的設定。",
-             "正在等待遊戲關閉選單…", "儲存並關閉", "捨棄並關閉", "使用手把選擇按鈕")
+             "正在等待遊戲關閉選單…", "儲存並關閉", "捨棄並關閉", "使用手把選擇按鈕",
+             "靈環語音性別", "男", "女"),
+    RFA_CALIBRATION_TEXT("校準健身環", "校準腿部固定帶", "切換跑步模式後需要重新校準腿部固定帶。是否繼續？", "預設", "弱", "強")
 };
 
 static const char *const text_pt[UI_TEXT_COUNT] = {
